@@ -72,9 +72,12 @@ LinkState link_state(const fs::path& path) {
     if (!(attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return LinkState::Folder;
     return directory_opens(path) ? LinkState::Reachable : LinkState::Unreachable;
 }
-bool drive_gone(const fs::path& path) {
-    const auto drive = path.root_name().wstring();
-    return drive.size() == 2 && drive[1] == L':' && GetDriveTypeW((drive + L"\\").c_str()) == DRIVE_NO_ROOT_DIR;
+StorageProblem problem_for(StorageTarget target) {
+    switch (target) {
+        case StorageTarget::DriveMissing: return StorageProblem::DriveMissing;
+        case StorageTarget::NotFound: return StorageProblem::FoldersMissing;
+        default: return StorageProblem::DriveUnavailable;   // there, but can't be read right now
+    }
 }
 // \\?\ form: a macOS runtime folder can hold paths longer than MAX_PATH.
 std::wstring long_path(const fs::path& path) {
@@ -162,8 +165,36 @@ bool select_runtime_storage(const fs::path& root, const fs::path& destination, s
     }
 }
 
-RuntimeStorageHealth check_runtime_storage(const fs::path& root) {
+StorageTarget probe_storage_target(const fs::path& target) {
+    const auto drive = target.root_name().wstring();
+    if (drive.size() == 2 && drive[1] == L':' && GetDriveTypeW((drive + L"\\").c_str()) == DRIVE_NO_ROOT_DIR)
+        return StorageTarget::DriveMissing;
+    // A BitLocker-locked volume, an empty card reader or an offline share fails here, while a
+    // readable drive whose folder was deleted gets past it.
+    if (!drive.empty() && !directory_opens(drive + L"\\")) return StorageTarget::DriveUnavailable;
+    if (directory_opens(target)) return StorageTarget::Found;
+    if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES) return StorageTarget::Unreadable;
+    const DWORD e = GetLastError();
+    return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? StorageTarget::NotFound : StorageTarget::Unreadable;
+}
+
+const char* storage_problem_id(StorageProblem problem) {
+    switch (problem) {
+        case StorageProblem::DriveMissing: return "drive_missing";
+        case StorageProblem::DriveUnavailable: return "drive_unavailable";
+        case StorageProblem::FoldersMissing: return "folders_missing";
+        default: return "";
+    }
+}
+
+RuntimeStorageHealth check_runtime_storage(const fs::path& root,
+                                           const std::function<StorageTarget(const fs::path&)>& probe) {
     RuntimeStorageHealth health;
+    const auto classify = [&](const fs::path& target) {
+        const auto problem = problem_for(probe ? probe(target) : probe_storage_target(target));
+        // "Gone" only if nothing suggests the drive could come back.
+        if (health.problem == StorageProblem::None || health.problem == StorageProblem::FoldersMissing) health.problem = problem;
+    };
     try {
         health.location = runtime_storage_path(root);
         for (const char* link : kStorageLinks) {
@@ -171,26 +202,39 @@ RuntimeStorageHealth check_runtime_storage(const fs::path& root) {
             if (link_state(path) != LinkState::Unreachable) continue;
             health.unreachable.push_back(path);
             fs::path target;
-            if (read_junction_target(path, target) && drive_gone(target)) health.drive_missing = true;
+            classify(read_junction_target(path, target) ? target : health.location);
         }
         // A chosen folder that is gone, even with no links left, would still be used for free space.
         const bool chosen = folded(health.location) != folded(root / "runtime/reims-ctl");
         if (chosen && !directory_opens(health.location)) {
             health.unreachable.push_back(health.location);
-            if (drive_gone(health.location)) health.drive_missing = true;
+            classify(health.location);
         }
     } catch (...) {
         health.unreachable.push_back(root / kStorageLinks[0]);
+        if (health.problem == StorageProblem::None) health.problem = StorageProblem::DriveUnavailable;
     }
     health.ok = health.unreachable.empty();
-    if (!health.ok) {
-        const auto where = utf8(health.location);
-        health.message = health.drive_missing
-            ? "WSM's storage location (" + where + ") is on a drive that isn't connected. Reconnect the drive and "
-              "restart WSM, or reset storage to the default location: macOS then has to be set up again, and nothing "
-              "on that drive is deleted."
-            : "WSM's storage location (" + where + ") can't be opened: its folders were moved or deleted. Reset "
-              "storage to the default location to set macOS up again. Nothing else is deleted.";
+    if (health.ok) { health.problem = StorageProblem::None; return health; }
+    health.drive_missing = health.problem == StorageProblem::DriveMissing;
+    health.retry_first = health.problem != StorageProblem::FoldersMissing;
+    const auto where = utf8(health.location);
+    switch (health.problem) {
+        case StorageProblem::DriveMissing:
+            health.message = "WSM's storage location (" + where + ") is on a drive that isn't connected. Reconnect "
+                "the drive, then select Check again. Reset storage to the default location only if that drive "
+                "won't come back: macOS then has to be set up again, and nothing on that drive is deleted.";
+            break;
+        case StorageProblem::DriveUnavailable:
+            health.message = "WSM's storage location (" + where + ") is on a drive that can't be read right now. It "
+                "may be locked by BitLocker, still starting up, offline or not accessible to your account. Unlock or "
+                "reconnect it, then select Check again. Your macOS runtime is probably still there: reset storage to "
+                "the default location only if that drive won't come back. Nothing on that drive is deleted.";
+            break;
+        default:
+            health.message = "WSM's storage location (" + where + ") can't be found: the drive is there, but its "
+                "WSM folders were moved or deleted. Reset storage to the default location to set macOS up again. "
+                "Nothing else is deleted.";
     }
     return health;
 }

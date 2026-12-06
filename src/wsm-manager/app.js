@@ -830,23 +830,35 @@ async function checkStorage() {
 // Storage chosen on a drive that is gone (#148): a lasting notice with a way back to the default
 // location, rather than a Manager that only says macOS isn't installed. Clears itself when the
 // drive comes back.
-async function checkStorageHealth() {
+// A locked or not-yet-mounted drive still holds the runtime (retry_first): Check again comes first.
+let storageHealth = null;
+async function checkStorageHealth(announce) {
   let h; try { h = await api("/api/storage/health"); } catch { return; }
+  storageHealth = h;
   let note = $("storage-health");
-  if (!h || h.ok !== false) { if (note) note.remove(); return; }
+  if (!h || h.ok !== false) {
+    if (note) { note.remove(); if (announce === true) { toast("WSM's storage location can be opened again.", "ok"); refreshRuntime(); } }
+    return;
+  }
+  if (announce === true) toast("WSM's storage location still can't be opened.", "bad");
   if (!note) {
     note = document.createElement("div"); note.id = "storage-health"; note.className = "warn"; note.setAttribute("role", "alert");
+    const again = document.createElement("button"); again.className = "btn"; again.type = "button";
+    again.textContent = "Check again";
+    again.onclick = async () => { again.disabled = true; await checkStorageHealth(true); again.disabled = false; };
     const reset = document.createElement("button"); reset.className = "btn"; reset.type = "button";
     reset.textContent = "Use the default location";
     reset.onclick = async () => {
-      if (!confirm("Use WSM's default storage location? macOS then has to be set up again. Nothing on the other drive is deleted.")) return;
+      const retry = storageHealth && storageHealth.retry_first;
+      if (!confirm("Use WSM's default storage location? macOS then has to be set up again. Nothing on the other drive is deleted." +
+                   (retry ? "\n\nIf that drive is only locked or disconnected, select Cancel, unlock or reconnect it, then select Check again." : ""))) return;
       reset.disabled = true;
       const r = await api("/api/storage/reset", { method: "POST" }).catch(() => ({}));
       reset.disabled = false;
       if (r.ok && !r.error) { toast("Storage is back at the default location. Set up macOS again to continue.", "ok"); checkStorageHealth(); refreshRuntime(); }
       else toast(r.error || r.message || "The storage location couldn't be reset.", "bad");
     };
-    note.append(document.createElement("span"), document.createElement("br"), reset);
+    note.append(document.createElement("span"), document.createElement("br"), again, " ", reset);
     document.querySelector("#library .lib-head").after(note);
   }
   note.firstChild.textContent = h.message;

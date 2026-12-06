@@ -1190,6 +1190,7 @@ int main() {
             const auto where = health.location.u8string();
             resp = http_response(error.empty() ? 200 : 409, error.empty() ? "OK" : "Conflict",
                 std::string("{\"ok\":") + (health.ok ? "true" : "false") + ",\"drive_missing\":" + (health.drive_missing ? "true" : "false") +
+                ",\"problem\":\"" + wsm::runtime::storage_problem_id(health.problem) + "\",\"retry_first\":" + (health.retry_first ? "true" : "false") +
                 ",\"location\":\"" + json_escape_str(std::string(reinterpret_cast<const char*>(where.data()), where.size())) +
                 "\",\"message\":\"" + json_escape_str(health.message) + "\",\"error\":\"" + json_escape_str(error) + "\"}");
         } else if (method == "POST" && path == "/api/setup/storage") {

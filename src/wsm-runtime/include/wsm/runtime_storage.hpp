@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -19,14 +20,33 @@ inline constexpr const char* kStorageTargets[] = {"vms", "installers", "tmp"};
 
 // A storage location on a drive that was removed, reformatted or renamed leaves junctions that
 // point nowhere; every write through them fails, and wsmd used to crash at start (#148).
+// Why a storage folder can't be opened. Only NotFound means the folders are really gone: a
+// BitLocker-locked, not-yet-mounted or permission-denied drive still holds an intact runtime, and
+// resetting would cut WSM off from it.
+enum class StorageTarget {
+    Found,             // opens (the link itself is what's broken)
+    NotFound,          // the drive is readable and the folder isn't there
+    Unreadable,        // the folder is there but can't be opened (e.g. access denied)
+    DriveUnavailable,  // the drive letter exists but can't be read: locked, not ready, offline share
+    DriveMissing,      // no such drive letter
+};
+StorageTarget probe_storage_target(const std::filesystem::path& target);
+
+enum class StorageProblem { None, DriveMissing, DriveUnavailable, FoldersMissing };
+const char* storage_problem_id(StorageProblem problem);   // "", "drive_missing", "drive_unavailable", "folders_missing"
+
 struct RuntimeStorageHealth {
     bool ok = true;
-    bool drive_missing = false;                       // the target's drive isn't connected
+    StorageProblem problem = StorageProblem::None;
+    bool drive_missing = false;                       // problem == DriveMissing
+    bool retry_first = false;                         // the drive may come back: suggest Check again before a reset
     std::filesystem::path location;                   // the chosen storage folder, or the default
     std::vector<std::filesystem::path> unreachable;   // links (or the chosen folder) that can't be opened
     std::string message;                              // for the user; empty when ok
 };
-RuntimeStorageHealth check_runtime_storage(const std::filesystem::path& root);
+// probe replaces probe_storage_target (tests inject drive states).
+RuntimeStorageHealth check_runtime_storage(const std::filesystem::path& root,
+    const std::function<StorageTarget(const std::filesystem::path&)>& probe = {});
 
 // Replaces unreachable storage links with empty local folders, so WSM can set macOS up again.
 // Removes only the links themselves: their targets, reachable links and real folders are never

@@ -26,8 +26,19 @@ namespace wsm::runtime {
 namespace {
 
 constexpr const wchar_t* kHost = L"api.github.com";
-constexpr const wchar_t* kLatestPath = L"/repos/mxhm11cr/WSM/releases/latest";
-constexpr const char* kWingetId = "mxhm11cr.WSM";
+// Where this build's releases come from, as GitHub "owner/name". Empty in this fork: it shares
+// the original project's installer AppId, so installing an upstream release would replace it.
+// With no source WSM never checks for, offers or installs an update. A fork that publishes its
+// own releases passes /DWSM_RELEASE_REPO="owner/name" (and /DWSM_WINGET_ID="..." if it is on
+// winget) to the compiler.
+#ifndef WSM_RELEASE_REPO
+#define WSM_RELEASE_REPO ""
+#endif
+#ifndef WSM_WINGET_ID
+#define WSM_WINGET_ID ""
+#endif
+constexpr const char* kReleaseRepo = WSM_RELEASE_REPO;
+constexpr const char* kWingetId = WSM_WINGET_ID;
 
 // A fork that signs its releases puts its key here (packaging\sign-update.ps1 -NewKey prints it),
 // or passes /DWSM_UPDATE_PUBLIC_KEY="..." to the compiler. Empty: releases need no signature,
@@ -371,8 +382,20 @@ bool verify_installer(const std::wstring& file, const std::string& asset_name, c
 
 UpdateTrust update_trust() { return {kUpdatePublicKey, kUpdatePublisher}; }
 
+bool release_source_valid(const std::string& repo) {
+    const size_t slash = repo.find('/');
+    if (slash == std::string::npos || slash == 0 || slash + 1 == repo.size() || repo.find('/', slash + 1) != std::string::npos)
+        return false;
+    for (char c : repo)
+        if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_' || c == '.' || c == '/')) return false;
+    return true;
+}
+
+std::string release_source() { return release_source_valid(kReleaseRepo) ? kReleaseRepo : ""; }
+
 Updater::Updater(std::string wsm_root) : root_(std::move(wsm_root)) {
     st_.current = kWsmVersion;
+    st_.enabled = !release_source().empty();
     std::error_code ec;
     st_.automatic = fs::exists(root_ + "\\runtime\\config\\auto-update", ec);
     std::ifstream last(root_ + "\\runtime\\config\\update-checked");
@@ -395,7 +418,8 @@ std::string Updater::state_json() const {
       << (s.available ? "true" : "false") << ",\"checking\":" << (s.checking ? "true" : "false")
       << ",\"installing\":" << (s.installing ? "true" : "false") << ",\"automatic\":" << (s.automatic ? "true" : "false")
       << ",\"winget\":" << (s.winget ? "true" : "false") << ",\"checked_at\":" << s.checked_at
-      << ",\"error\":\"" << jesc(s.error) << "\"}";
+      << ",\"error\":\"" << jesc(s.error) << "\",\"enabled\":" << (s.enabled ? "true" : "false")
+      << ",\"source\":\"" << jesc(kReleaseRepo) << "\"}";
     return o.str();
 }
 
@@ -409,12 +433,14 @@ void Updater::set_automatic(bool on) {
 }
 
 bool Updater::detect_winget() const {
+    if (!*kWingetId) return false;
     std::string out;
     const int rc = run_capture(L"winget list --id " + widen(kWingetId) + L" -e --accept-source-agreements --disable-interactivity", out, 60000);
     return rc == 0 && out.find(kWingetId) != std::string::npos;
 }
 
 void Updater::check_async() {
+    if (!st_.enabled) return;   // set once in the constructor
     if (busy_.exchange(true)) return;
     if (worker_.joinable()) worker_.join();
     { std::lock_guard<std::mutex> l(mu_); st_.checking = true; st_.error.clear(); }
@@ -423,7 +449,8 @@ void Updater::check_async() {
 
 void Updater::check_now() {
     std::string body, error;
-    const bool got = https_get(std::wstring(L"https://") + kHost + kLatestPath, &body, L"", 4u << 20, error);
+    const bool got = https_get(std::wstring(L"https://") + kHost + L"/repos/" + widen(release_source()) + L"/releases/latest",
+                               &body, L"", 4u << 20, error);
     UpdateState next;
     {
         std::lock_guard<std::mutex> l(mu_);
@@ -481,7 +508,7 @@ void Updater::check_now() {
 
 void Updater::tick(bool runtime_stopped) {
     UpdateState s = state();
-    if (s.checking || s.installing) return;
+    if (!s.enabled || s.checking || s.installing) return;
     if (unix_now() - s.checked_at > 24 * 3600) { check_async(); return; }
     if (s.available && s.automatic && runtime_stopped) {
         std::string error;
@@ -491,6 +518,7 @@ void Updater::tick(bool runtime_stopped) {
 
 bool Updater::install(std::string& error) {
     UpdateState s = state();
+    if (!s.enabled) { error = kUpdatesOffMessage; return false; }
     if (!s.available) { error = "WSM is up to date."; return false; }
     if (s.installing) { error = "The update is already being installed."; return false; }
     { std::lock_guard<std::mutex> l(mu_); st_.installing = true; st_.error.clear(); }

@@ -1475,7 +1475,8 @@ int main() {
             // The installer replaces WSM's programs only while macOS is stopped: shut it down
             // the same way Settings > Shut down does, then hand over to the installer.
             std::string upd_err;
-            if (provisioner.busy() || installer.busy()) upd_err = "Wait until setup or the app installation has finished.";
+            if (!updater.state().enabled) upd_err = wsm::runtime::kUpdatesOffMessage;   // before macOS is shut down
+            else if (provisioner.busy() || installer.busy()) upd_err = "Wait until setup or the app installation has finished.";
             if (upd_err.empty() && runtime.status().pid) {
                 if (streamer.watching()) streamer.quick("sudo shutdown -h now", nullptr, 5000);
                 if (!runtime.shutdown(upd_err) && upd_err.empty()) upd_err = "macOS didn't shut down.";

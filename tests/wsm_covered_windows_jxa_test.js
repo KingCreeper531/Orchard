@@ -94,6 +94,8 @@ function win(wid, pid, x, y, w, h, extra) {
   check(covered([win(1, 666, 0, 0, 400, 400), win(2, 20, 0, 0, 100, 100)]).join() === "", "frozen session previews don't cover");
   check(covered([win(1, 10, 0, 0, 400, 400), win(2, 20, 0, 0, 100, 100, { kCGWindowLayer: 101 })]).join() === "", "only app windows are captured");
   check(covered([win(1, 10, 0, 0, 400, 400), win(2, 20, 0, 0, 1921, 500)]).join() === "", "bigger than the screen: left alone");
+  check(pick(scan([win(1, 10, 0, 0, 400, 400), win(2, 20, 0, 0, 3841, 500)], {}, 5120, 2880), 5120, 2880).length === 0, "over 3840 wide: left alone");
+  check(pick(scan([win(1, 10, 0, 0, 400, 400), win(2, 20, 0, 0, 3840, 2400)], {}, 5120, 2880), 5120, 2880).length === 1, "3840x2400: captured");
   const many = [win(1, 10, 0, 0, 1900, 1000)];
   for (let i = 0; i < 7; i++) many.push(win(100 + i, 20 + i, 10 * i, 10 * i, 300, 200));
   check(covered(many).join() === "100,101,102,103", "at most 4, front first");

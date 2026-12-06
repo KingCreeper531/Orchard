@@ -266,31 +266,32 @@ WindowStreamer::WindowStreamer(compositor::RootlessCompositor& compositor, std::
     // Experimental, off unless its flag file exists: covered parts of windows from images
     // macOS captures of each window by itself (covered_windows.hpp).
     if (covered::enabled(root_)) {
-        auto store = std::make_shared<covered::ImageStore>();
         auto log = [this](const std::string& s) {
             if (!s.empty()) std::ofstream(root_ + "\\logs\\window-stream.log", std::ios::app) << s << "\n";
         };
+        // Decoded on the store's own thread: this reader only checks a line's header and queues it.
+        auto store = std::make_shared<covered::ImageStore>(log, [this] { cap_kick_.store(true); cap_cv_.notify_one(); });
+        covered_ = store;   // also so the destructor stops its thread
         const bool ok =
-            add_guest_line_handler("I", covered::kMaxImagePayload, [this, store, log](const std::string& p) {
-                int sw, sh;
-                { std::lock_guard<std::mutex> lk(mu_); sw = screen_w_; sh = screen_h_; }
-                std::string msg;
-                if (store->on_image_line(p, sw, sh, now_ms(), msg) == covered::ImageStore::Status::Stored) {
-                    cap_kick_.store(true);
-                    cap_cv_.notify_one();
-                }
-                log(msg);
+            add_guest_line_handler("I", covered::kMaxImagePayload, [this, store](const std::string& p) {
+                store->on_image_line(p, [this](uint32_t wid, int& w, int& h) {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    auto it = wins_.find(wid);
+                    if (it == wins_.end()) return false;
+                    w = it->second.w; h = it->second.h;
+                    return true;
+                }, now_ms());
             }) &&
-            add_guest_line_handler("Icap", covered::kMaxReasonPayload, [store, log](const std::string& p) { log(store->on_cap_line(p)); });
-        if (ok) {
-            covered_ = store;
-            add_reporter_extension(covered::reporter_jxa());
-        }
+            add_guest_line_handler("Icap", covered::kMaxReasonPayload, [store](const std::string& p) { store->on_cap_line(p); });
+        if (ok) add_reporter_extension(covered::reporter_jxa());
         log(ok ? "Covered windows: experimental capture of covered windows is on" : "Covered windows: could not register its reporter lines");
     }
 }
 
-WindowStreamer::~WindowStreamer() { stop(); }
+WindowStreamer::~WindowStreamer() {
+    stop();
+    if (covered_) covered_->shutdown();   // its thread wakes the capture loop: stopped before members go
+}
 
 std::string WindowStreamer::ssh_base() const {
     return ssh_tool_command("ssh") + " -i " + quote_arg(ssh_private_key_path(root_)) +

@@ -105,9 +105,11 @@ const VIEWS = {
         <div class="fact"><dt>Runtime</dt><dd>${e.macos_name || "macOS Tahoe"}</dd></div>
         <div class="fact"><dt>Download</dt><dd>${reuse ? "Nothing" : gb(e.download_bytes || 0)}</dd></div>
         <div class="fact"><dt>Space needed</dt><dd>About ${gb(e.disk_needed_bytes || 40e9)} on ${e.drive || "F:"} during setup, about 20 GB afterwards</dd></div>
-        <div class="fact"><dt>Free space</dt><dd>${e.free_bytes ? gb(e.free_bytes) : "—"}</dd></div>
+        ${Array.isArray(e.checks) ? "" : `<div class="fact"><dt>Free space</dt><dd>${e.free_bytes ? gb(e.free_bytes) : "—"}</dd></div>`}
         ${DRIVE_KIND[e.drive_kind] ? `<div class="fact"><dt>Drive</dt><dd>${DRIVE_KIND[e.drive_kind]}</dd></div>` : ""}
       </dl>
+      <dl class="facts" id="checks" aria-label="Checks on this PC"></dl>
+      <div id="check-notes"></div>
       <div id="drive-speed"></div>
       <p class="fine" id="storage-path"></p>
       <button class="btn quiet" id="choose-storage" type="button">Choose storage location…</button>
@@ -139,23 +141,42 @@ const VIEWS = {
         }
       }
     };
-    if (e.emulated) {
-      const note = document.createElement("div"); note.className = "warn";
-      note.textContent = "This PC has an ARM processor. Windows can't run Intel macOS directly on it, so WSM emulates the processor: setup takes several hours and apps run several times slower than on an Intel or AMD PC.";
-      pane.appendChild(note);
+    // Every check setup makes before downloading anything, in one list (Provisioner::checks_json):
+    // a problem shows up here, not 20 GB into setup. Only "fail" blocks Install.
+    const checks = Array.isArray(e.checks) ? e.checks : [
+      ...(e.emulated ? [{ id: "virtualization", level: "warn", title: "Virtualization", detail: "This PC has an ARM processor. Windows can't run Intel macOS directly on it, so WSM emulates the processor: setup takes several hours and apps run several times slower than on an Intel or AMD PC." }] : []),
+      ...(whpxUnavailable ? [{ id: "virtualization", level: "fail", title: "Virtualization", detail: e.whpx_problem || "Windows Hypervisor Platform is not available. Turn it on in Windows Features and restart Windows. If it still does not work, check virtualization in BIOS/UEFI and ensure the Windows hypervisor can start." }] : []),
+      ...(lowSpace ? [{ id: "space", level: "fail", title: "Free space", detail: `There isn't enough free space on ${e.drive || "this drive"}: setup needs about ${gb(e.disk_needed_bytes || 40e9)} and ${gb(e.free_bytes || 0)} is free. Free some space or choose another storage location.` }] : []),
+    ];
+    const MARK = { ok: "✓ ", info: "✓ ", warn: "! ", fail: "✕ " };
+    for (const c of checks) {
+      const row = document.createElement("div"); row.className = "fact";
+      const dt = document.createElement("dt"); dt.textContent = c.title;
+      const dd = document.createElement("dd");
+      dd.textContent = (MARK[c.level] || "") + (c.level === "warn" ? "See the note below" : c.level === "fail" ? "Needs fixing before setup" : c.detail);
+      row.append(dt, dd);
+      document.getElementById("checks").appendChild(row);
+      if (c.level !== "warn" && c.level !== "fail") continue;
+      const box = document.createElement("div"); box.className = c.level === "fail" ? "err" : "warn";
+      box.textContent = c.detail;
+      if (c.id === "storage") {
+        // Storage chosen on a drive that is gone (#148): back to the default folders on request.
+        const reset = document.createElement("button"); reset.className = "btn"; reset.type = "button";
+        reset.textContent = "Use the default location";
+        reset.onclick = async () => {
+          reset.disabled = true;
+          const r = await api("/api/storage/reset", { method: "POST" });
+          if (r.ok && !r.error) { S.env = null; await go("review"); return; }
+          reset.disabled = false;
+          box.firstChild.textContent = r.error || r.message || "The storage location couldn't be reset.";
+        };
+        box.append(document.createElement("br"), reset);
+      }
+      document.getElementById("check-notes").appendChild(box);
     }
-    if (whpxUnavailable) {
-      const warning = document.createElement("div"); warning.className = "err";
-      warning.textContent = e.whpx_problem || "Windows Hypervisor Platform is not available. Turn it on in Windows Features and restart Windows. If it still does not work, check virtualization in BIOS/UEFI and ensure the Windows hypervisor can start.";
-      pane.appendChild(warning);
-    }
-    if (lowSpace) {
-      const warning = document.createElement("div"); warning.className = "err";
-      warning.textContent = `There isn't enough free space on ${e.drive || "this drive"}: setup needs about ${gb(e.disk_needed_bytes || 40e9)} and ${gb(e.free_bytes || 0)} is free. Free some space or choose another storage location.`;
-      pane.appendChild(warning);
-    }
-    foot(["Install", () => { S.accepted = true; startInstall(); }, true, lowSpace || whpxUnavailable],
-         ...(whpxUnavailable ? [["Check again", async () => { S.env = null; await go("review"); }]] : []),
+    const blocked = checks.some((c) => c.level === "fail");
+    foot(["Install", () => { S.accepted = true; startInstall(); }, true, blocked],
+         ...(blocked ? [["Check again", async () => { S.env = null; await go("review"); }]] : []),
          ["Back", () => go("runtime")]);
   },
 

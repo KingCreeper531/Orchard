@@ -67,3 +67,10 @@ add_test(NAME wsm_api_auth_tests COMMAND wsm_api_auth_tests)
 add_executable(wsm_guest_channel_tests wsm_guest_channel_tests.cpp)
 target_link_libraries(wsm_guest_channel_tests PRIVATE wsm-appman)
 add_test(NAME wsm_guest_channel_tests COMMAND wsm_guest_channel_tests)
+
+# Files dragged out of a Mac window to File Explorer: pasteboard reply, names, reverse share
+# mapping, limits, staging, the controller with fake guest hooks, and the OLE data object.
+add_executable(wsm_drag_out_tests wsm_drag_out_tests.cpp)
+target_link_libraries(wsm_drag_out_tests PRIVATE wsm-appman)
+target_compile_definitions(wsm_drag_out_tests PRIVATE WSM_TEST_SCRATCH="${CMAKE_CURRENT_BINARY_DIR}/drag_out_scratch")
+add_test(NAME wsm_drag_out_tests COMMAND wsm_drag_out_tests)

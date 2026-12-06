@@ -44,6 +44,9 @@ struct InputCallbacks {
     // Keyboard focus left the app windows for a Windows window (Start menu, Alt+Tab, Win+Shift+S
     // ...). Keys and buttons still held go up there, so the runtime never sees them released.
     std::function<void(uint64_t window_id)> on_focus_lost;
+    // Drag out (experimental): the left button is down in `window_id` and the pointer is over a
+    // Windows window that isn't one of WSM's. Once per press; null = never asked.
+    std::function<void(uint64_t window_id)> on_drag_exit;
 };
 
 // WindowDescriptor::style_flags bit for the Mac desktop window (#109): a normal Windows window
@@ -117,6 +120,11 @@ public:
     // fullscreen. Fullscreen frames are never shown larger than the scale its size gets on the
     // monitor (see fullscreen_target in window_viewport.hpp); 0 x 0: plain fit.
     void set_fullscreen_area(int width, int height);
+    // Drag out: on the window thread, if the left button is still down and the pointer is not on
+    // a WSM window, start() runs (false: stop here) and then an OLE drag of `paths` (existing
+    // Windows files, copy only) from `window_id`; done(started, dropped) afterwards, always.
+    bool begin_file_drag(uint64_t window_id, std::vector<std::wstring> paths, std::function<bool()> start,
+                         std::function<void(bool started, bool dropped)> done);
 
 private:
     struct Impl;

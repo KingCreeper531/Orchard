@@ -672,8 +672,10 @@ void WindowStreamer::start() {
 void WindowStreamer::stop() {
     if (!running_.load()) return;
     // The Mac desktop showed the Dock: hidden again for the app windows (wsm-trim.sh also does
-    // that on the next connect, should this not get through).
-    if (desktop_on_.exchange(false)) quick("defaults write com.apple.dock autohide-delay -float 86400; killall Dock", nullptr, 3000, false);
+    // that on the next connect, should this not get through). Not wanted any more first, or
+    // menubar_loop opened it again meanwhile.
+    desktop_wanted_.store(false);
+    if (desktop_on_.exchange(false) && watching_.load()) quick("defaults write com.apple.dock autohide-delay -float 86400; killall Dock", nullptr, 3000, false);
     if (!running_.exchange(false)) return;
     if (watch_proc_) TerminateProcess(static_cast<HANDLE>(watch_proc_), 0);
     in_cv_.notify_all();
@@ -1402,7 +1404,8 @@ void WindowStreamer::capture_loop() {
             for (auto it = frames_by_win_.begin(); it != frames_by_win_.end();)
                 it = alive(it->first) ? std::next(it) : frames_by_win_.erase(it);
         }
-        const bool desktop = desktop_on_.load();
+        // The Mac desktop, while macOS answers (no screendumps from a runtime that is gone).
+        const bool desktop = desktop_on_.load() && watching_.load();
         if (desktop != was_desktop) {
             // In or out of the Mac desktop: every window starts again from a whole frame.
             was_desktop = desktop;
@@ -1769,7 +1772,7 @@ void WindowStreamer::input_loop() {
 
 bool WindowStreamer::on_mouse_move(const proto::InputMouseMoveEvent& ev) {
     GuestWin g;   // the Mac desktop: origin 0,0 (the compositor maps to runtime screen points)
-    if (ev.window_id != kDesktopId && !lookup(ev.window_id, g)) return false;
+    if (ev.window_id == kDesktopId ? !watching_.load() : !lookup(ev.window_id, g)) return ev.window_id == kDesktopId;
     // Hover alone stays on VNC (no screendump churn), but right after a click, key or scroll
     // the pointer is usually walking through a menu or popover: keep frames fast meanwhile.
     queue_abs(g.x + ev.x, g.y + ev.y, now_ms() - last_press_ms_.load() < 2500);
@@ -1779,7 +1782,7 @@ bool WindowStreamer::on_mouse_move(const proto::InputMouseMoveEvent& ev) {
 bool WindowStreamer::on_mouse_button(const proto::InputMouseButtonEvent& ev) {
     GuestWin g;
     const bool desk = ev.window_id == kDesktopId;   // the whole screen: macOS raises what's clicked
-    if (!desk && !lookup(ev.window_id, g)) return false;
+    if (desk ? !watching_.load() : !lookup(ev.window_id, g)) return desk;
     if (ev.button > 2) return true;
     const uint32_t bit = 1u << ev.button;
     if (g.wid == kMenuBarWid && ev.pressed) menubar_click_ms_.store(now_ms());
@@ -1807,7 +1810,7 @@ bool WindowStreamer::on_mouse_button(const proto::InputMouseButtonEvent& ev) {
 bool WindowStreamer::on_scroll(const proto::InputScrollEvent& ev) {
     GuestWin g;
     const bool desk = ev.window_id == kDesktopId;
-    if (!desk && !lookup(ev.window_id, g)) return false;
+    if (desk ? !watching_.load() : !lookup(ev.window_id, g)) return desk;
     release_held_input(false);
     if (!desk && !focus_guest_window(g, true, g.x + ev.x, g.y + ev.y)) return true;
     queue_abs(g.x + ev.x, g.y + ev.y);
@@ -1869,6 +1872,7 @@ void WindowStreamer::on_focus_lost() {
 
 bool WindowStreamer::on_key(const proto::InputKeyEvent& ev) {
     if ((ev.window_id & kIdBase) == 0) return false;
+    if (ev.window_id == kDesktopId && !watching_.load()) return true;
     std::string q = vk_to_qcode(ev.vk_code);
     if (q.empty()) return true;
     // Windows' auto-repeat (another key-down ~30 times a second while held): macOS repeats keys
@@ -2058,8 +2062,18 @@ void WindowStreamer::menubar_loop() {
     int64_t hover_until = 0;
     int64_t last_fit = 0;
     int64_t edge_since = 0, edge_last = 0;   // pointer resting against the top edge (no room above the window)
+    int64_t desktop_lost = 0;                 // the Mac desktop is open but macOS stopped answering at
     while (running_.load()) {
         Sleep(40);
+        // macOS went away under the Mac desktop (shut down, put to sleep, crashed): it stays, frozen
+        // and taking no input, through a reconnect, and closes after 10 s of that; app windows
+        // were destroyed with the disconnect and come back with the runtime.
+        if (desktop_on_.load() && !watching_.load()) {
+            if (!desktop_lost) desktop_lost = now_ms();
+            if (now_ms() - desktop_lost > 10000) desktop_wanted_.store(false);
+        } else {
+            desktop_lost = 0;
+        }
         // The Mac desktop opens once macOS is up and closes when asked. While it is open WSM
         // moves no Mac windows and shows no menu bar strip: the user has the pointer.
         const bool want_desktop = desktop_wanted_.load();
@@ -2165,7 +2179,7 @@ void WindowStreamer::apply_desktop(bool on) {
     }
     cap_kick_.store(true);
     cap_cv_.notify_one();
-    desktop_dock();
+    if (watching_.load()) desktop_dock();   // else wsm-trim.sh hides it on the next connect
 }
 
 // The Dock is the desktop's way to open apps, but WSM keeps it out of reach (wsm-trim.sh: it
@@ -2323,6 +2337,7 @@ void WindowStreamer::set_host_fullscreen(const GuestWin& g, bool on) {
         const bool have_rect = compositor_.window_screen_rect(id, l, t, r, b);
         if (have_rect) { p.host_x = std::lround(l / k); p.host_y = std::lround(t / k); }
         std::lock_guard<std::mutex> lk(mu_);
+        if (host_fullscreen_.count(g.wid) && !have_rect) return;   // minimized or hidden: stays as it is
         if (!host_fullscreen_.count(g.wid)) {
             const auto off = pid_offset_.count(g.pid) ? pid_offset_[g.pid] : std::make_pair(0, 0);
             host_fullscreen_[g.wid] = {g.x, g.y, g.w, g.h, g.x + off.first, g.y + off.second};
@@ -2344,6 +2359,7 @@ void WindowStreamer::set_host_fullscreen(const GuestWin& g, bool on) {
 }
 
 void WindowStreamer::request_place(const Place& p) {
+    if (desktop_on_.load()) return;   // the user has the pointer on the Mac desktop
     {
         std::lock_guard<std::mutex> lk(mu_);
         place_req_[p.wid] = p;
@@ -2496,9 +2512,13 @@ void WindowStreamer::drag_place(const Place& p) {
     auto it = wins_.find(p.wid);
     if (it == wins_.end()) return;
     // Wherever macOS let it go (minimum sizes, the screen's edge): the Windows window keeps its
-    // origin and takes the size the app really has.
+    // origin and takes the size the app really has. Into or out of fullscreen the app's other
+    // windows take the new offset at once (in fullscreen they are placed relative to this one).
     pid_offset_[it->second.pid] = {hx - it->second.x, hy - it->second.y};
     it->second.last_hash = 0;
+    if (p.has_host)
+        for (auto& [wid, w] : wins_)
+            if (wid != kMenuBarWid && !w.menubar_child && w.pid == it->second.pid && wid != p.wid) sync_host_window(w);
     sync_host_window(it->second);
 }
 

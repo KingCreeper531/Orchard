@@ -218,6 +218,8 @@ private:
     struct SavedFrame { int x = 0, y = 0, w = 0, h = 0, host_x = 0, host_y = 0; };
     std::map<uint32_t, SavedFrame> host_fullscreen_;   // windows in WSM fullscreen: frame before (mu_)
     void set_host_fullscreen(const GuestWin& g, bool on);
+    // Top of the area a fullscreen Mac window fills: below the runtime's menu bar. Caller holds mu_.
+    int fullscreen_top() const { return menubar_h_ > 0 ? menubar_h_ : 30; }
     // macOS' own full screen (green button, Control+Command+F) puts the app in a Space of its own:
     // the Dock and macOS' menu bar slide in over it and every other window disappears (#156).
     // It is left again and WSM's fullscreen used instead. Caller holds mu_.

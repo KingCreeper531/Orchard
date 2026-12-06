@@ -18,4 +18,45 @@ inline bool viewport_point(WindowViewport view, int source_w, int source_h, int&
     y = std::clamp(static_cast<int>(std::floor((y - view.y) * source_h / view.height)), 0, source_h - 1);
     return inside;
 }
+
+// Runtime points a frame really shows: its pixels / density, never more than the window (a
+// window partly outside the runtime's screen only has that part's pixels). No frame yet: the window.
+inline float drawn_points(int bounds, unsigned surface, float density) {
+    if (!surface || density <= 0) return static_cast<float>(std::max(bounds, 0));
+    const float pts = surface / density;
+    return bounds > 0 ? std::min(pts, static_cast<float>(bounds)) : pts;
+}
+
+// The size (runtime points) a Mac window takes in WSM's fullscreen (#134): what the monitor shows
+// at the UI scale, so the app looks exactly as big as in its window and its sheets, panels and
+// menus (placed at the UI scale) line up. Only where the runtime's screen below its menu bar
+// (`area`) is smaller than that is it the limit: then the picture is enlarged to fill the
+// monitor, since macOS has no more points to give.
+struct PointSize { int width = 0, height = 0; };
+inline PointSize fullscreen_target(int monitor_w, int monitor_h, float ui_scale, int area_w, int area_h) {
+    if (monitor_w <= 0 || monitor_h <= 0 || area_w <= 0 || area_h <= 0) return {std::max(area_w, 0), std::max(area_h, 0)};
+    const float k = std::max(ui_scale, 0.25f);
+    return {std::min(static_cast<int>(std::lround(monitor_w / k)), area_w),
+            std::min(static_cast<int>(std::lround(monitor_h / k)), area_h)};
+}
+
+// A fullscreen window's frame in the monitor: fitted and centred, but never enlarged beyond the
+// scale its fullscreen target (`limit`, see fullscreen_target) gets there. A frame smaller than
+// the target (an app with a fixed or maximum size, or the old frame before the Mac window has
+// been dragged to its new size) is shown centred at that scale instead of being blown up to
+// fill the monitor; no limit (0): plain fit, as before.
+inline WindowViewport fullscreen_viewport(int client_w, int client_h, float source_w, float source_h,
+                                          float limit_w = 0, float limit_h = 0) {
+    if (client_w <= 0 || client_h <= 0 || source_w <= 0 || source_h <= 0) return {};
+    float scale = std::min(client_w / source_w, client_h / source_h);
+    if (limit_w > 0 && limit_h > 0) scale = std::min(scale, std::min(client_w / limit_w, client_h / limit_h));
+    const float w = source_w * scale, h = source_h * scale;
+    return {(client_w - w) / 2, (client_h - h) / 2, w, h};
+}
+
+// Pixels per runtime point of a view showing `source_w` points across.
+inline float viewport_scale(WindowViewport view, float source_w) {
+    return source_w > 0 ? view.width / source_w : 0.0f;
+}
+
 }

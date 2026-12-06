@@ -144,6 +144,7 @@ struct RootlessCompositor::Impl {
     std::atomic<float> ui_scale{1.0f};     // runtime points -> Windows pixels (requested)
     std::atomic<float> drawn_scale{1.0f};  // the scale the open windows are laid out with
     std::atomic<float> frame_density{1.0f}; // frame pixels per runtime point
+    std::atomic<int> fs_area_w{0}, fs_area_h{0}; // runtime screen below its menu bar, points (0 = not known)
     std::unordered_map<uint64_t, std::unique_ptr<WindowEntry>> windows;
     std::unordered_map<HWND, uint64_t> hwnd_to_id;
 
@@ -203,16 +204,50 @@ struct RootlessCompositor::Impl {
         return true;
     }
 
-    // Where the frame is drawn in the client area. Fullscreen: fitted and centred. Otherwise at
+    // A fullscreen window's frame in its monitor and the runtime points it covers (pw x ph).
+    // Drawing, input and the placement of the app's other windows all come from here (#134):
+    // they used the frame's pixels, the window's bounds and the parent's bounds, and disagreed
+    // whenever the frame was stale (just toggled, still being resized in the runtime) or cut off.
+    WindowViewport fullscreen_view(const WindowEntry& entry, int client_w, int client_h, float& pw, float& ph) {
+        const float d = std::max(0.25f, frame_density.load());
+        pw = drawn_points(entry.bounds.width, entry.surface_w, d);
+        ph = drawn_points(entry.bounds.height, entry.surface_h, d);
+        const auto limit = fullscreen_target(client_w, client_h, drawn_scale.load(), fs_area_w.load(), fs_area_h.load());
+        return fullscreen_viewport(client_w, client_h, pw, ph, static_cast<float>(limit.width), static_cast<float>(limit.height));
+    }
+
+    // The fullscreen window of the app `entry` belongs to (not `entry` itself), if any. Its menus,
+    // sheets and panels are shown through that window's transform: placed by the UI scale they
+    // were offset from it and drawn at another size whenever the fullscreen scale differed.
+    const WindowEntry* fullscreen_parent(const WindowEntry& entry) const {
+        if (entry.fullscreen) return nullptr;
+        for (const auto& [id, parent] : windows)
+            if (parent.get() != &entry && parent->fullscreen && parent->pid == entry.pid && parent->hwnd) return parent.get();
+        return nullptr;
+    }
+
+    // Pixels per runtime point a (not fullscreen) window is drawn with.
+    float entry_scale(const WindowEntry& entry) {
+        if (const WindowEntry* parent = fullscreen_parent(entry)) {
+            RECT client{}; GetClientRect(parent->hwnd, &client);
+            float pw = 0, ph = 0;
+            const float s = viewport_scale(fullscreen_view(*parent, client.right, client.bottom, pw, ph), pw);
+            if (s > 0) return s;
+        }
+        return drawn_scale.load();
+    }
+
+    // Where the frame is drawn in the client area. Fullscreen: see fullscreen_view. Otherwise at
     // its runtime size x UI scale, never stretched: while an edge is dragged the Windows window
     // runs ahead of the runtime's, and stretching showed squashed content (or, cut from a
     // stale rectangle, a strip of the macOS desktop). Left-edge drags align it to the right.
     WindowViewport frame_view(const WindowEntry& entry, int client_w, int client_h) {
         const int sw = entry.surface_w ? static_cast<int>(entry.surface_w) : entry.bounds.width;
         const int sh = entry.surface_h ? static_cast<int>(entry.surface_h) : entry.bounds.height;
-        if (entry.fullscreen || entry.bounds.width <= 0 || entry.bounds.height <= 0)
-            return window_viewport(client_w, client_h, sw, sh, entry.fullscreen);
-        const float k = drawn_scale.load();
+        if (entry.fullscreen) { float pw = 0, ph = 0; return fullscreen_view(entry, client_w, client_h, pw, ph); }
+        if (entry.bounds.width <= 0 || entry.bounds.height <= 0)
+            return window_viewport(client_w, client_h, sw, sh, false);
+        const float k = entry_scale(entry);
         const float d = std::max(0.25f, frame_density.load());
         // The frame at its true size (pixels / density x UI scale), top-left aligned; parts of
         // the window outside the runtime's screen stay empty instead of stretching the rest.
@@ -261,12 +296,18 @@ struct RootlessCompositor::Impl {
         auto it = windows.find(wid); if (it == windows.end()) return false;
         auto& entry = *it->second;
         RECT client{}; GetClientRect(entry.hwnd, &client);
-        const auto view = frame_view(entry, client.right, client.bottom);
         int mx = static_cast<int>(x), my = static_cast<int>(y);
         // Window-local runtime points: the view covers the drawn part of the window.
-        int src_w = entry.bounds.width, src_h = entry.bounds.height;
-        if (!entry.fullscreen) {
-            const float k = drawn_scale.load();
+        WindowViewport view;
+        int src_w = 1, src_h = 1;
+        if (entry.fullscreen) {
+            float pw = 0, ph = 0;
+            view = fullscreen_view(entry, client.right, client.bottom, pw, ph);
+            src_w = std::max(1, static_cast<int>(std::lround(pw)));
+            src_h = std::max(1, static_cast<int>(std::lround(ph)));
+        } else {
+            view = frame_view(entry, client.right, client.bottom);
+            const float k = entry_scale(entry);
             src_w = std::max(1, static_cast<int>(std::lround(view.width / k)));
             src_h = std::max(1, static_cast<int>(std::lround(view.height / k)));
         }
@@ -280,18 +321,17 @@ struct RootlessCompositor::Impl {
         RECT result{std::lround(entry.bounds.x * k), std::lround(entry.bounds.y * k), 0, 0};
         result.right = result.left + std::lround(entry.bounds.width * k);
         result.bottom = result.top + std::lround(entry.bounds.height * k);
-        if (!entry.menu) return result;
-        for (const auto& [id, parent] : windows) {
-            if (!parent->fullscreen || parent->pid != entry.pid) continue;
-            RECT client{}, screen{}; GetClientRect(parent->hwnd, &client); GetWindowRect(parent->hwnd, &screen);
-            const auto view = window_viewport(client.right, client.bottom, parent->bounds.width, parent->bounds.height, true);
-            const float scale = view.width / parent->bounds.width;
-            result.left = screen.left + static_cast<LONG>(view.x + (entry.bounds.x - parent->bounds.x) * scale);
-            result.top = screen.top + static_cast<LONG>(view.y + (entry.bounds.y - parent->bounds.y) * scale);
-            result.right = result.left + static_cast<LONG>(entry.bounds.width * scale);
-            result.bottom = result.top + static_cast<LONG>(entry.bounds.height * scale);
-            break;
-        }
+        const WindowEntry* parent = fullscreen_parent(entry);
+        if (!parent) return result;
+        RECT client{}, screen{}; GetClientRect(parent->hwnd, &client); GetWindowRect(parent->hwnd, &screen);
+        float pw = 0, ph = 0;
+        const auto view = fullscreen_view(*parent, client.right, client.bottom, pw, ph);
+        const float scale = viewport_scale(view, pw);
+        if (scale <= 0) return result;
+        result.left = screen.left + static_cast<LONG>(view.x + (entry.bounds.x - parent->bounds.x) * scale);
+        result.top = screen.top + static_cast<LONG>(view.y + (entry.bounds.y - parent->bounds.y) * scale);
+        result.right = result.left + static_cast<LONG>(entry.bounds.width * scale);
+        result.bottom = result.top + static_cast<LONG>(entry.bounds.height * scale);
         return result;
     }
 
@@ -326,19 +366,47 @@ struct RootlessCompositor::Impl {
         } else {
             entry.fullscreen = false;
             SetWindowLongPtrW(entry.hwnd, GWL_STYLE, entry.restored_style);
-            const auto display = display_rect(entry);
-            SetWindowPos(entry.hwnd, nullptr, entry.restored_rect.left, entry.restored_rect.top,
-                display.right - display.left, display.bottom - display.top, SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOOWNERZORDER);
+            // The size it had before, not bounds x UI scale: the runtime still has the Mac window
+            // at its fullscreen size until it has been dragged back, and that made the window as
+            // big as the runtime's screen x UI scale (past the monitor's edges) meanwhile.
+            const RECT& r = entry.restored_rect;
+            SetWindowPos(entry.hwnd, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOOWNERZORDER);
         }
         layout(entry);
         SetForegroundWindow(entry.hwnd);
-        for (auto& [id, child] : windows) if (child->menu && child->pid == entry.pid) {
+        place_followers(entry);
+        now = entry.fullscreen;
+        return true;
+    }
+
+    // The app's other windows follow its fullscreen window in or out (display_rect).
+    void place_followers(const WindowEntry& entry) {
+        for (auto& [id, child] : windows) {
+            if (child.get() == &entry || child->fullscreen || child->pid != entry.pid || !child->hwnd) continue;
             const auto rect = display_rect(*child);
+            child->applying = true;   // not a size Windows chose (WM_SIZE)
             SetWindowPos(child->hwnd, nullptr, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
-                SWP_NOZORDER | SWP_NOACTIVATE);
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            child->applying = false;
             layout(*child);
         }
-        now = entry.fullscreen;
+    }
+
+    // A fullscreen window covers its monitor again after the monitor's resolution or scaling
+    // changed, or it went to another monitor (#134: it kept the old monitor's rectangle, too small
+    // or cut off). True if it changed: the runtime then sizes the Mac window for it again.
+    bool refit_fullscreen(WindowEntry& entry) {
+        if (!entry.fullscreen || !entry.hwnd) return false;
+        MONITORINFO monitor{sizeof(monitor)};
+        if (!GetMonitorInfoW(MonitorFromWindow(entry.hwnd, MONITOR_DEFAULTTONEAREST), &monitor)) return false;
+        RECT cur{}; GetWindowRect(entry.hwnd, &cur);
+        const RECT& m = monitor.rcMonitor;
+        if (EqualRect(&cur, &m)) { layout(entry); return false; }
+        SetWindowPos(entry.hwnd, nullptr, m.left, m.top, m.right - m.left, m.bottom - m.top,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        layout(entry);
+        place_followers(entry);
         return true;
     }
 
@@ -504,7 +572,8 @@ struct RootlessCompositor::Impl {
                         // title bar: a press there in macOS moves the window).
                         std::lock_guard<std::recursive_mutex> lock(self->mutex);
                         auto it = self->windows.find(wid);
-                        if (it != self->windows.end() && !it->second->menu && !it->second->fullscreen) {
+                        if (it != self->windows.end() && !it->second->menu && !it->second->fullscreen &&
+                            !self->fullscreen_parent(*it->second)) {
                             RECT client{}; GetClientRect(hwnd, &client);
                             const int band = std::max(5, static_cast<int>(std::lround(4 * self->drawn_scale.load())));
                             const bool l = pt.x < band, r = pt.x >= client.right - band;
@@ -518,8 +587,10 @@ struct RootlessCompositor::Impl {
                     }
                     if (!self->map_point(wid, pt.x, pt.y)) return HTCLIENT;
                     int ht = self->callbacks.hit_caption(wid, pt.x, pt.y);
+                    // Fullscreen, and its app's other windows on top of it: macOS moves them.
                     { std::lock_guard<std::recursive_mutex> lock(self->mutex);
-                      if (self->windows.at(wid)->fullscreen && ht == HTCAPTION) return HTCLIENT; }
+                      const auto& e = *self->windows.at(wid);
+                      if ((e.fullscreen || self->fullscreen_parent(e)) && ht == HTCAPTION) return HTCLIENT; }
                     return ht ? ht : HTCLIENT;
                 }
                 break;
@@ -630,7 +701,8 @@ struct RootlessCompositor::Impl {
                 {
                     std::lock_guard<std::recursive_mutex> lock(self->mutex);
                     auto it = self->windows.find(wid);
-                    if (it == self->windows.end() || it->second->menu || it->second->fullscreen) break;
+                    if (it == self->windows.end() || it->second->menu || it->second->fullscreen ||
+                        self->fullscreen_parent(*it->second)) break;
                     auto& e = *it->second;
                     if (!e.sizing_edge) { e.sizing_edge = edge; phase = 0; }
                     e.anchor_right = edge == WMSZ_LEFT || edge == WMSZ_BOTTOMLEFT;
@@ -664,7 +736,8 @@ struct RootlessCompositor::Impl {
                   if (it != self->windows.end()) {
                       self->layout(*it->second);
                       const auto& e = *it->second;
-                      windows_size = !e.applying && !e.in_move && !e.fullscreen && !e.menu && wParam != SIZE_MINIMIZED;
+                      windows_size = !e.applying && !e.in_move && !e.fullscreen && !e.menu && wParam != SIZE_MINIMIZED &&
+                                     !self->fullscreen_parent(e);
                   } }
                 if (windows_size && self->callbacks.on_window_action) {
                     proto::WindowActionEvent ev{};
@@ -675,6 +748,23 @@ struct RootlessCompositor::Impl {
                     ev.arg2 = std::lround(HIWORD(lParam) / k);
                     self->callbacks.on_window_action(ev);
                 }
+                break;
+            }
+            case WM_DPICHANGED:
+            case WM_DISPLAYCHANGE: {
+                bool refit = false;
+                { std::lock_guard<std::recursive_mutex> lock(self->mutex);
+                  auto it = self->windows.find(wid);
+                  if (it != self->windows.end()) refit = self->refit_fullscreen(*it->second); }
+                if (refit && self->callbacks.on_window_action) {
+                    proto::WindowActionEvent ev{};
+                    ev.window_id = wid;
+                    ev.action = static_cast<uint32_t>(proto::WindowActionKind::Maximize);
+                    self->callbacks.on_window_action(ev);
+                }
+                // WM_DPICHANGED's suggested rectangle is for DPI-scaled windows; these follow the
+                // UI scale (Settings > Mac app size) instead.
+                if (msg == WM_DPICHANGED) return 0;
                 break;
             }
             case WM_MOUSEMOVE:
@@ -878,6 +968,11 @@ float RootlessCompositor::ui_scale() const { return impl_->drawn_scale.load(); }
 
 void RootlessCompositor::set_frame_density(float pixels_per_point) {
     if (pixels_per_point > 0.1f && pixels_per_point < 8.0f) impl_->frame_density.store(pixels_per_point);
+}
+
+void RootlessCompositor::set_fullscreen_area(int width, int height) {
+    impl_->fs_area_w.store(std::max(width, 0));
+    impl_->fs_area_h.store(std::max(height, 0));
 }
 
 void RootlessCompositor::set_fullscreen(uint64_t window_id, bool on) {

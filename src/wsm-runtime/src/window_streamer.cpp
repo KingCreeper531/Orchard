@@ -1,5 +1,6 @@
 #include "wsm/child_processes.hpp"
 #include "wsm/window_streamer.hpp"
+#include "wsm/window_viewport.hpp"
 #include "wsm/setup_assistant.hpp"
 #include "wsm/ssh_private_key.hpp"
 #include "wsm/ssh_tools.hpp"
@@ -1447,10 +1448,11 @@ void WindowStreamer::capture_loop() {
             dx0 = 0; dy0 = 0; dx1 = fw; dy1 = fh;
         }
 
-        int sw, sh;
-        { std::lock_guard<std::mutex> lk(mu_); sw = screen_w_; sh = screen_h_; }
+        int sw, sh, fs_top;
+        { std::lock_guard<std::mutex> lk(mu_); sw = screen_w_; sh = screen_h_; fs_top = fullscreen_top(); }
         double sx = static_cast<double>(fw) / sw, sy = static_cast<double>(fh) / sh;
         compositor_.set_frame_density(static_cast<float>(sx));
+        compositor_.set_fullscreen_area(sw, sh - fs_top);
         if (dy0 < static_cast<int>(48 * sy) && fw > 200 && fh > 100) {
             // The runtime's menu bar: its height (rows the colour of its top row), and the
             // app's menus between the Apple logo and the first long gap (the status icons are
@@ -2144,10 +2146,16 @@ bool WindowStreamer::on_window_action(const proto::WindowActionEvent& ev) {
     }
     if (ev.action == static_cast<uint32_t>(proto::WindowActionKind::Move)) {
         // Moved natively on Windows: the runtime window stays put; remember the new offset
-        // so later geometry updates from the runtime keep the Windows position.
+        // so later geometry updates from the runtime keep the Windows position. Not for the
+        // other windows of an app in WSM's fullscreen: the compositor places them over it.
         if (app_layer(g.layer)) {
             std::lock_guard<std::mutex> lk(mu_);
-            pid_offset_[g.pid] = {ev.arg1 - g.x, ev.arg2 - g.y};
+            bool follows = false;
+            for (const auto& [wid, saved] : host_fullscreen_) {
+                auto w = wins_.find(wid);
+                follows |= wid != g.wid && w != wins_.end() && w->second.pid == g.pid;
+            }
+            if (!follows) pid_offset_[g.pid] = {ev.arg1 - g.x, ev.arg2 - g.y};
         }
         return true;
     }
@@ -2202,17 +2210,25 @@ void WindowStreamer::set_host_fullscreen(const GuestWin& g, bool on) {
     p.wid = g.wid;
     p.has_host = true;
     if (on) {
-        // Fill the runtime's screen below its menu bar, shown 1:1 on the monitor. Menus and
-        // sheets of the app then open where the monitor shows them.
+        // As many points as the monitor shows at the UI scale, up to the runtime's screen below
+        // its menu bar (#134). Always the whole runtime screen made the fullscreen scale
+        // monitor / runtime screen instead: a 1080p monitor at 150 % showed apps smaller than
+        // in their window, a 1440p one at 100 % zoomed, and sheets and panels (placed at the UI
+        // scale) no longer lined up. Again when the window is already fullscreen: its monitor
+        // changed (the compositor refits it), the saved frame stays.
         int l = 0, t = 0, r = 0, b = 0;
         const float k = compositor_.ui_scale();
-        if (compositor_.window_screen_rect(id, l, t, r, b)) { p.host_x = std::lround(l / k); p.host_y = std::lround(t / k); }
+        const bool have_rect = compositor_.window_screen_rect(id, l, t, r, b);
+        if (have_rect) { p.host_x = std::lround(l / k); p.host_y = std::lround(t / k); }
         std::lock_guard<std::mutex> lk(mu_);
-        if (host_fullscreen_.count(g.wid)) return;
-        const auto off = pid_offset_.count(g.pid) ? pid_offset_[g.pid] : std::make_pair(0, 0);
-        host_fullscreen_[g.wid] = {g.x, g.y, g.w, g.h, g.x + off.first, g.y + off.second};
-        const int top = menubar_h_ > 0 ? menubar_h_ : 30;
-        p.x = 0; p.y = top; p.w = screen_w_; p.h = screen_h_ - top;
+        if (!host_fullscreen_.count(g.wid)) {
+            const auto off = pid_offset_.count(g.pid) ? pid_offset_[g.pid] : std::make_pair(0, 0);
+            host_fullscreen_[g.wid] = {g.x, g.y, g.w, g.h, g.x + off.first, g.y + off.second};
+        }
+        const int top = fullscreen_top();
+        const auto target = have_rect ? compositor::fullscreen_target(r - l, b - t, k, screen_w_, screen_h_ - top)
+                                      : compositor::PointSize{screen_w_, screen_h_ - top};
+        p.x = 0; p.y = top; p.w = target.width; p.h = target.height;
     } else {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = host_fullscreen_.find(g.wid);

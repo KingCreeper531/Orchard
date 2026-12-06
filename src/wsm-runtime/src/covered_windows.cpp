@@ -48,12 +48,12 @@ const char* const kJxa = R"JXA(
     return res;
   }
   // App windows that a window of another app, or its shadow, overlaps (the host's rule), front
-  // to back, at most MAX_WINDOWS. Windows bigger than the screen are left to today's fill.
+  // to back, at most MAX_WINDOWS. Windows bigger than the screen (or 3840x2400) keep today's fill.
   function pick(list, sw, sh) {
     var res = [];
     for (var i = 1; i < list.length && res.length < MAX_WINDOWS; i++) {
       var a = list[i];
-      if (!appLayer(a.layer) || a.w > sw || a.h > sh) continue;
+      if (!appLayer(a.layer) || a.w > sw || a.h > sh || a.w > 3840 || a.h > 2400) continue;   // the host's caps
       for (var j = 0; j < i; j++) {
         var c = list[j];
         if (c.pid === a.pid) continue;
@@ -99,7 +99,7 @@ const char* const kJxa = R"JXA(
       var rep = $.NSBitmapImageRep.alloc.initWithCGImage(img);
       if (nil(rep)) return { fail: "no-bitmap", fatal: true };
       var w = Number(rep.pixelsWide), h = Number(rep.pixelsHigh);
-      if (!(w > 0 && h > 0) || w > 2 * a.w + 4 || h > 2 * a.h + 4) return { fail: "size" };
+      if (!(w > 0 && h > 0) || w > a.w + 2 || h > a.h + 2) return { fail: "size" };   // the host takes 1x only
       if (blank(rep, w, h)) return { fail: "blank-image", fatal: true };
       var jpg = rep.representationUsingTypeProperties(3 /* JPEG */, $({ NSImageCompressionFactor: 0.7 }));
       if (nil(jpg)) return { fail: "no-jpeg", fatal: true };
@@ -246,7 +246,7 @@ bool b64_decode_strict(const std::string& in, std::string& out) {
     return true;
 }
 
-bool parse_image_payload(const std::string& payload, int max_w, int max_h, ImageLine& out, std::string* why) {
+bool parse_image_header(const std::string& payload, int max_w, int max_h, uint32_t& wid_out, int& w_out, int& h_out, std::string* why) {
     auto fail = [&](const char* m) { if (why) *why = m; return false; };
     if (payload.size() > kMaxImagePayload) return fail("too long");
     size_t a = payload.find(' ');
@@ -255,20 +255,31 @@ bool parse_image_payload(const std::string& payload, int max_w, int max_h, Image
     if (c == std::string::npos) return fail("not <wid> <w> <h> <data>");
     uint64_t wid = 0, w = 0, h = 0;
     if (!parse_uint(payload.substr(0, a), 0xFFFFFFFFull, wid) || wid == 0) return fail("bad window id");
-    const uint64_t cap_w = static_cast<uint64_t>(std::clamp(max_w, 0, kMaxDim));
-    const uint64_t cap_h = static_cast<uint64_t>(std::clamp(max_h, 0, kMaxDim));
+    const uint64_t cap_w = static_cast<uint64_t>(std::clamp(max_w, 0, kMaxW));
+    const uint64_t cap_h = static_cast<uint64_t>(std::clamp(max_h, 0, kMaxH));
     if (!parse_uint(payload.substr(a + 1, b - a - 1), cap_w, w) || w == 0 ||
         !parse_uint(payload.substr(b + 1, c - b - 1), cap_h, h) || h == 0) return fail("bad size");
     if (w * h > kMaxPixels) return fail("too many pixels");
     const size_t n = payload.size() - c - 1;
-    if (n == 0 || n > kMaxImageB64) return fail("bad data length");
+    if (n == 0 || n > kMaxImageB64 || n % 4) return fail("bad data length");
+    wid_out = static_cast<uint32_t>(wid);
+    w_out = static_cast<int>(w);
+    h_out = static_cast<int>(h);
+    return true;
+}
+
+bool parse_image_payload(const std::string& payload, int max_w, int max_h, ImageLine& out, std::string* why) {
+    auto fail = [&](const char* m) { if (why) *why = m; return false; };
+    uint32_t wid = 0;
+    int w = 0, h = 0;
+    if (!parse_image_header(payload, max_w, max_h, wid, w, h, why)) return false;
     std::string jpeg;
-    if (!b64_decode_strict(payload.substr(c + 1), jpeg)) return fail("bad base64");
+    if (!b64_decode_strict(payload.substr(payload.rfind(' ') + 1), jpeg)) return fail("bad base64");
     if (jpeg.size() < 4 || static_cast<unsigned char>(jpeg[0]) != 0xFF || static_cast<unsigned char>(jpeg[1]) != 0xD8 ||
         static_cast<unsigned char>(jpeg[2]) != 0xFF) return fail("not a JPEG");
-    out.wid = static_cast<uint32_t>(wid);
-    out.w = static_cast<int>(w);
-    out.h = static_cast<int>(h);
+    out.wid = wid;
+    out.w = w;
+    out.h = h;
     out.jpeg = std::move(jpeg);
     return true;
 }
@@ -284,7 +295,7 @@ std::string sanitize_reason(const std::string& payload) {
 
 bool decode_jpeg_bgra(const std::string& jpeg, int expect_w, int expect_h, std::vector<uint8_t>& bgra, std::string* why) {
     auto fail = [&](const char* m) { if (why) *why = m; return false; };
-    if (expect_w <= 0 || expect_h <= 0 || expect_w > kMaxDim || expect_h > kMaxDim ||
+    if (expect_w <= 0 || expect_h <= 0 || expect_w > kMaxW || expect_h > kMaxH ||
         static_cast<uint64_t>(expect_w) * static_cast<uint64_t>(expect_h) > kMaxPixels) return fail("bad size");
     if (jpeg.empty() || jpeg.size() > kMaxImageB64) return fail("bad data length");
     const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -325,9 +336,7 @@ bool decode_jpeg_bgra(const std::string& jpeg, int expect_w, int expect_h, std::
 
 bool image_fits(int img_w, int img_h, int win_w, int win_h) {
     if (img_w <= 0 || img_h <= 0 || win_w <= 0 || win_h <= 0) return false;
-    for (int k = 1; k <= 2; ++k)
-        if (std::abs(img_w - k * win_w) <= 2 * k && std::abs(img_h - k * win_h) <= 2 * k) return true;
-    return false;
+    return std::abs(img_w - win_w) <= 2 && std::abs(img_h - win_h) <= 2;
 }
 
 void composite_rect(uint8_t* crop, int crop_w, int crop_h, int off_x, int off_y, int win_px_w, int win_px_h,
@@ -350,15 +359,38 @@ void composite_rect(uint8_t* crop, int crop_w, int crop_h, int off_x, int off_y,
     }
 }
 
-void ImageStore::store_locked(uint32_t wid, Image img) {
-    if (!images_.count(wid)) {
-        while (images_.size() >= kMaxStored && !order_.empty()) {
-            images_.erase(order_.front());
-            fresh_.erase(order_.front());
-            order_.pop_front();
-        }
+ImageStore::ImageStore(Log log, std::function<void()> on_stored, bool worker)
+    : log_(std::move(log)), on_stored_(std::move(on_stored)), use_worker_(worker) {}
+
+ImageStore::~ImageStore() { shutdown(); }
+
+void ImageStore::shutdown() {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        stopping_ = true;
+        pending_.clear();
+        pending_order_.clear();
     }
+    cv_.notify_all();
+    if (worker_.joinable() && worker_.get_id() != std::this_thread::get_id()) worker_.join();
+}
+
+void ImageStore::erase_locked(uint32_t wid) {
+    auto it = images_.find(wid);
+    if (it == images_.end()) return;
+    bytes_ -= it->second.bgra.size();
+    images_.erase(it);
     order_.erase(std::remove(order_.begin(), order_.end(), wid), order_.end());
+    fresh_.erase(wid);
+}
+
+void ImageStore::store_locked(uint32_t wid, Image img) {
+    erase_locked(wid);
+    // Oldest out until the new one fits: at most kMaxStored windows and kMaxStoredBytes.
+    while (!order_.empty() && (images_.size() >= kMaxStored || bytes_ + img.bgra.size() > kMaxStoredBytes))
+        erase_locked(order_.front());
+    if (img.bgra.size() > kMaxStoredBytes) return;
+    bytes_ += img.bgra.size();
     order_.push_back(wid);
     images_[wid] = std::move(img);
     fresh_[wid] = true;
@@ -369,49 +401,117 @@ void ImageStore::put(uint32_t wid, Image img) {
     store_locked(wid, std::move(img));
 }
 
-ImageStore::Status ImageStore::on_image_line(const std::string& payload, int screen_w, int screen_h, int64_t now_ms, std::string& log) {
-    log.clear();
+void ImageStore::reject(const std::string& why) {
+    std::string line;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        while (!decodes_.empty() && now_ms - decodes_.front() >= 1000) decodes_.pop_front();
-        if (decodes_.size() >= static_cast<size_t>(kMaxDecodesPerSecond)) return Status::Throttled;
-        decodes_.push_back(now_ms);
+        if (rejections_logged_ >= 5) return;
+        ++rejections_logged_;
+        line = "Covered windows: dropped an image from macOS (" + why + ")";
     }
-    auto reject = [&](const std::string& why) {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (rejections_logged_ < 5) {
-            ++rejections_logged_;
-            log = "Covered windows: dropped an image from macOS (" + why + ")";
-        }
-        return Status::Rejected;
-    };
-    ImageLine line;
-    std::string why;
-    // Screen size from the guest's own "S" line: capped again by kMaxDim / kMaxPixels.
-    if (!parse_image_payload(payload, screen_w, screen_h, line, &why)) return reject(why);
-    Image img;
-    if (!decode_jpeg_bgra(line.jpeg, line.w, line.h, img.bgra, &why)) return reject(why);
-    img.w = line.w;
-    img.h = line.h;
-    std::lock_guard<std::mutex> lk(mu_);
-    if (!logged_first_) {
-        logged_first_ = true;
-        log = "Covered windows: first image from macOS (window " + std::to_string(line.wid) + ", " +
-              std::to_string(line.w) + "x" + std::to_string(line.h) + ", " + std::to_string(payload.size()) + " bytes)";
-    }
-    store_locked(line.wid, std::move(img));
-    return Status::Stored;
+    say(line);
 }
 
-std::string ImageStore::on_cap_line(const std::string& payload) {
-    std::lock_guard<std::mutex> lk(mu_);
-    // The reporter has stopped capturing: no image it sent earlier gets newer, so none is used.
-    images_.clear();
-    order_.clear();
-    fresh_.clear();
-    if (logged_cap_) return {};
-    logged_cap_ = true;
-    return "Covered windows: macOS can't capture windows (" + sanitize_reason(payload) + "); covered parts keep the old fill";
+ImageStore::Status ImageStore::on_image_line(const std::string& payload, const WindowSize& window_size, int64_t now_ms) {
+    uint32_t wid = 0;
+    int w = 0, h = 0, win_w = 0, win_h = 0;
+    std::string why;
+    // The window's own size bounds the image (the line's numbers are checked against it before
+    // anything is decoded); the window must be one the host knows.
+    if (!parse_image_header(payload, kMaxW, kMaxH, wid, w, h, &why)) { reject(why); return Status::Rejected; }
+    if (!window_size || !window_size(wid, win_w, win_h)) { reject("unknown window"); return Status::Rejected; }
+    if (w > win_w + 2 || h > win_h + 2) { reject("bigger than its window"); return Status::Rejected; }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (stopping_) return Status::Rejected;
+        while (!accepted_.empty() && now_ms - accepted_.front() >= 1000) accepted_.pop_front();
+        if (accepted_.size() >= static_cast<size_t>(kMaxDecodesPerSecond)) return Status::Throttled;
+        accepted_.push_back(now_ms);
+        // Newest per window wins; at most kMaxStored windows wait (oldest dropped).
+        if (!pending_.count(wid)) {
+            while (pending_.size() >= kMaxStored && !pending_order_.empty()) {
+                pending_.erase(pending_order_.front());
+                pending_order_.pop_front();
+            }
+            pending_order_.push_back(wid);
+        }
+        pending_[wid] = Pending{payload, std::min(win_w + 2, kMaxW), std::min(win_h + 2, kMaxH)};
+        if (use_worker_ && !worker_.joinable()) {
+            worker_ = std::thread([this] {
+                std::unique_lock<std::mutex> lk2(mu_);
+                while (!stopping_) {
+                    cv_.wait(lk2, [&] { return stopping_ || !pending_.empty(); });
+                    if (stopping_) break;
+                    lk2.unlock();
+                    process_pending();
+                    lk2.lock();
+                }
+            });
+        }
+    }
+    cv_.notify_one();
+    return Status::Queued;
+}
+
+size_t ImageStore::process_pending() {
+    size_t stored = 0;
+    for (;;) {
+        uint32_t wid = 0;
+        Pending p;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (stopping_ || pending_order_.empty()) break;
+            wid = pending_order_.front();
+            pending_order_.pop_front();
+            auto it = pending_.find(wid);
+            if (it == pending_.end()) continue;
+            p = std::move(it->second);
+            pending_.erase(it);
+        }
+        ImageLine line;
+        std::string why;
+        Image img;
+        if (!parse_image_payload(p.payload, p.max_w, p.max_h, line, &why) ||
+            !decode_jpeg_bgra(line.jpeg, line.w, line.h, img.bgra, &why)) {
+            reject(why);
+            continue;
+        }
+        img.w = line.w;
+        img.h = line.h;
+        std::string first;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (stopping_) break;
+            if (!logged_first_) {
+                logged_first_ = true;
+                first = "Covered windows: first image from macOS (window " + std::to_string(line.wid) + ", " +
+                        std::to_string(line.w) + "x" + std::to_string(line.h) + ", " + std::to_string(p.payload.size()) + " bytes)";
+            }
+            store_locked(line.wid, std::move(img));
+        }
+        ++stored;
+        say(first);
+        if (on_stored_) on_stored_();
+    }
+    return stored;
+}
+
+void ImageStore::on_cap_line(const std::string& payload) {
+    std::string line;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        // The reporter has stopped capturing: no image it sent earlier gets newer, so none is used.
+        images_.clear();
+        order_.clear();
+        fresh_.clear();
+        bytes_ = 0;
+        pending_.clear();
+        pending_order_.clear();
+        if (logged_cap_) return;
+        logged_cap_ = true;
+        line = "Covered windows: macOS can't capture windows (" + sanitize_reason(payload) + "); covered parts keep the old fill";
+    }
+    say(line);
 }
 
 bool ImageStore::take_fresh(uint32_t wid) {
@@ -424,8 +524,7 @@ bool ImageStore::take_fresh(uint32_t wid) {
 
 void ImageStore::uncovered(uint32_t wid) {
     std::lock_guard<std::mutex> lk(mu_);
-    if (images_.erase(wid)) order_.erase(std::remove(order_.begin(), order_.end(), wid), order_.end());
-    fresh_.erase(wid);
+    erase_locked(wid);
 }
 
 } // namespace wsm::runtime::covered

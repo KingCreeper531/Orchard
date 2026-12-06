@@ -995,11 +995,14 @@ int main() {
             ShellExecuteW(nullptr, L"open", manager.c_str(), nullptr, manager.parent_path().c_str(), SW_SHOWNORMAL);
         } else if (tray_action == static_cast<int>(wsm::runtime::TrayAction::Desktop)) {
             // The Mac desktop (#109): wakes macOS if needed; the window opens once it is up.
+            // Not while macOS is being set up or can't start: it would pop up whenever it next did.
             ++foreground_requests;
             std::string start_err;
             const bool was_running = runtime.status().state == wsm::runtime::RtState::Running;
-            if (!provisioner.busy() && runtime.ensure_running(start_err) && (!was_running || !streamer.watching())) streamer.kick();
-            streamer.set_desktop(true);
+            if (!provisioner.busy() && runtime.ensure_running(start_err)) {
+                if (!was_running || !streamer.watching()) streamer.kick();
+                streamer.set_desktop(true);
+            }
         } else if (tray_action == static_cast<int>(wsm::runtime::TrayAction::StopRuntime)) {
             if (!provisioner.busy()) {
                 if (streamer.watching()) streamer.quick("sudo shutdown -h now", nullptr, 5000);
@@ -1662,22 +1665,26 @@ int main() {
             // The Mac desktop (#109). POST "on" / "off" / "toggle"; "on" wakes macOS like opening
             // an app, and the window opens once it is up ("open" says whether it is already).
             bool ok = true;
+            std::string start_err;
             if (method == "POST") {
                 const std::string value = extract_http_body(req);
-                const bool on = value == "toggle" ? !streamer.desktop_wanted() : value == "on";
+                bool on = value == "toggle" ? !streamer.desktop_wanted() : value == "on";
                 ok = value == "on" || value == "off" || value == "toggle";
                 if (ok && on) {
+                    // Not while macOS is being set up or can't start: it would pop up whenever it next did.
                     ++foreground_requests;
-                    std::string start_err;
                     const bool was_running = runtime.status().state == wsm::runtime::RtState::Running;
-                    runtime.ensure_running(start_err);
-                    if (!was_running || !streamer.watching()) streamer.kick();
+                    if (provisioner.busy()) start_err = "macOS is still being set up.";
+                    else if (!runtime.ensure_running(start_err)) { if (start_err.empty()) start_err = "macOS couldn't start."; }
+                    else if (!was_running || !streamer.watching()) streamer.kick();
+                    if (!start_err.empty()) on = false;
                 }
-                if (ok) streamer.set_desktop(on);
+                if (ok && start_err.empty()) streamer.set_desktop(on);
             }
-            resp = ok ? http_response(200, "OK", std::string("{\"ok\":true,\"wanted\":") + (streamer.desktop_wanted() ? "true" : "false") +
-                                                 ",\"open\":" + (streamer.desktop_open() ? "true" : "false") + "}")
-                      : http_response(400, "Bad Request", "{\"ok\":false}");
+            if (!ok) resp = http_response(400, "Bad Request", "{\"ok\":false}");
+            else if (!start_err.empty()) resp = http_response(409, "Conflict", "{\"ok\":false,\"error\":\"" + json_escape_str(start_err) + "\"}");
+            else resp = http_response(200, "OK", std::string("{\"ok\":true,\"wanted\":") + (streamer.desktop_wanted() ? "true" : "false") +
+                                                 ",\"open\":" + (streamer.desktop_open() ? "true" : "false") + "}");
         } else if (method == "GET" && path == "/api/stream/latency") {
             resp = http_response(200, "OK", streamer.latency_json());
         } else if (method == "POST" && path == "/api/stream/key") {

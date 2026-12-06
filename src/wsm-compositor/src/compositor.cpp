@@ -405,7 +405,7 @@ struct RootlessCompositor::Impl {
     // changed, or it went to another monitor (#134: it kept the old monitor's rectangle, too small
     // or cut off). True if it changed: the runtime then sizes the Mac window for it again.
     bool refit_fullscreen(WindowEntry& entry) {
-        if (!entry.fullscreen || !entry.hwnd) return false;
+        if (!entry.fullscreen || !entry.hwnd || IsIconic(entry.hwnd) || !IsWindowVisible(entry.hwnd)) return false;
         MONITORINFO monitor{sizeof(monitor)};
         if (!GetMonitorInfoW(MonitorFromWindow(entry.hwnd, MONITOR_DEFAULTTONEAREST), &monitor)) return false;
         RECT cur{}; GetWindowRect(entry.hwnd, &cur);
@@ -975,6 +975,7 @@ struct RootlessCompositor::Impl {
             }
             if (!entry.in_move) entry.anchor_right = false;   // an edge drag has settled
             layout(entry);
+            if (entry.fullscreen) place_followers(entry);     // the Mac window grew or shrank under them
             if (!entry.visible) ShowWindow(entry.hwnd, SW_HIDE);
             else if (!IsWindowVisible(entry.hwnd)) ShowWindow(entry.hwnd, SW_SHOWNOACTIVATE);
         }

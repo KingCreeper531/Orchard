@@ -1,4 +1,5 @@
 #include "wsm/child_processes.hpp"
+#include "wsm/drag_out.hpp"
 #include "wsm/window_streamer.hpp"
 #include "wsm/window_viewport.hpp"
 #include "wsm/runtime_idle.hpp"
@@ -692,6 +693,7 @@ void WindowStreamer::start() {
     vnc_thread_ = std::thread(&WindowStreamer::vnc_loop, this);
     input_thread_ = std::thread(&WindowStreamer::input_loop, this);
     setup_thread_ = std::thread(&WindowStreamer::setup_assistant_loop, this);
+    start_drag_out();   // only with runtime\config\experimental-drag-out
 }
 
 void WindowStreamer::stop() {
@@ -1810,6 +1812,7 @@ void WindowStreamer::input_loop() {
 bool WindowStreamer::on_mouse_move(const proto::InputMouseMoveEvent& ev) {
     GuestWin g;   // the Mac desktop: origin 0,0 (the compositor maps to runtime screen points)
     if (ev.window_id == kDesktopId ? !watching_.load() : !lookup(ev.window_id, g)) return ev.window_id == kDesktopId;
+    if (drag_out_ && drag_out_->swallow_input()) return true;   // Windows owns the drag now
     // Hover alone stays on VNC (no screendump churn), but right after a click, key or scroll
     // the pointer is usually walking through a menu or popover: keep frames fast meanwhile.
     queue_abs(g.x + ev.x, g.y + ev.y, now_ms() - last_press_ms_.load() < 2500);
@@ -1821,6 +1824,7 @@ bool WindowStreamer::on_mouse_button(const proto::InputMouseButtonEvent& ev) {
     const bool desk = ev.window_id == kDesktopId;   // the whole screen: macOS raises what's clicked
     if (desk ? !watching_.load() : !lookup(ev.window_id, g)) return desk;
     if (ev.button > 2) return true;
+    if (drag_out_ && ev.button == 0 && drag_out_->on_left_button(ev.window_id, ev.pressed != 0, g.x + ev.x, g.y + ev.y)) return true;
     const uint32_t bit = 1u << ev.button;
     if (g.wid == kMenuBarWid && ev.pressed) menubar_click_ms_.store(now_ms());
     release_held_input(false, {}, static_cast<int>(ev.button));

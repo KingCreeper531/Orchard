@@ -1,5 +1,6 @@
 add_library(wsm-compositor STATIC
     src/compositor.cpp
+    src/file_drag.cpp
 )
 
 target_include_directories(wsm-compositor PUBLIC
@@ -12,4 +13,6 @@ target_link_libraries(wsm-compositor PUBLIC
     dxgi
     dcomp
     user32
+    ole32
+    shell32
 )

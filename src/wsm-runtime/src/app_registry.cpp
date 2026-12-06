@@ -13,13 +13,6 @@ namespace wsm::runtime {
 
 namespace {
 
-uint32_t bswap32(uint32_t v) noexcept {
-    return ((v & 0x000000FFu) << 24) |
-           ((v & 0x0000FF00u) << 8)  |
-           ((v & 0x00FF0000u) >> 8)  |
-           ((v & 0xFF000000u) >> 24);
-}
-
 std::string json_escape(const std::string& s) {
     std::string out;
     out.reserve(s.size() + 8);
@@ -36,63 +29,15 @@ std::string json_escape(const std::string& s) {
     return out;
 }
 
-// Lightweight XML Info.plist <key>K</key><string>V</string> extractor
-std::string extract_plist_string(const std::string& xml, const std::string& key) {
-    std::string needle = "<key>" + key + "</key>";
-    auto pos = xml.find(needle);
-    if (pos == std::string::npos) return {};
-    auto s_open = xml.find("<string>", pos + needle.size());
-    if (s_open == std::string::npos) return {};
-    auto s_close = xml.find("</string>", s_open + 8);
-    if (s_close == std::string::npos) return {};
-    return xml.substr(s_open + 8, s_close - (s_open + 8));
+// Info.plist string values, XML or binary (app_compat.cpp)
+std::string extract_plist_string(const std::string& plist, const std::string& key) {
+    return plist_string(plist, key);
 }
 
 } // namespace
 
 BinaryArch inspect_macho_architecture(const std::string& file_path) {
-    std::ifstream f(file_path, std::ios::binary);
-    if (!f) return BinaryArch::Unknown;
-
-    uint32_t magic = 0;
-    f.read(reinterpret_cast<char*>(&magic), sizeof(magic));
-    if (!f) return BinaryArch::Unknown;
-
-    constexpr uint32_t CPU_TYPE_X86_64 = 0x01000007u;
-    constexpr uint32_t CPU_TYPE_ARM64  = 0x0100000Cu;
-
-    // MH_MAGIC_64 (little-endian on x86_64/arm64)
-    if (magic == 0xFEEDFACFu) {
-        uint32_t cputype = 0;
-        f.read(reinterpret_cast<char*>(&cputype), sizeof(cputype));
-        if (cputype == CPU_TYPE_X86_64) return BinaryArch::X86_64;
-        if (cputype == CPU_TYPE_ARM64)  return BinaryArch::Arm64;
-        return BinaryArch::Unknown;
-    }
-
-    // FAT_MAGIC / FAT_CIGAM (Universal binary)
-    if (magic == 0xCAFEBABEu || magic == 0xBEBAFECA) {
-        bool swap = (magic == 0xBEBAFECA);
-        uint32_t nfat = 0;
-        f.read(reinterpret_cast<char*>(&nfat), sizeof(nfat));
-        if (swap) nfat = bswap32(nfat);
-        if (nfat > 16) return BinaryArch::Unknown;
-
-        bool has_x64 = false;
-        bool has_arm64 = false;
-        for (uint32_t i = 0; i < nfat; ++i) {
-            uint32_t arch_hdr[5] = {};
-            f.read(reinterpret_cast<char*>(arch_hdr), sizeof(arch_hdr));
-            if (!f) break;
-            uint32_t cputype = swap ? bswap32(arch_hdr[0]) : arch_hdr[0];
-            if (cputype == CPU_TYPE_X86_64) has_x64 = true;
-            if (cputype == CPU_TYPE_ARM64)  has_arm64 = true;
-        }
-        if (has_x64 && has_arm64) return BinaryArch::Universal;
-        if (has_x64) return BinaryArch::X86_64;
-        if (has_arm64) return BinaryArch::Arm64;
-    }
-    return BinaryArch::Unknown;
+    return macho_arch_of_file(std::filesystem::path(file_path));
 }
 
 std::string arch_to_string(BinaryArch a) {
@@ -141,7 +86,7 @@ bool inspect_macos_app(const std::string& path, AppBundleInfo& out, std::string&
             out.arch = inspect_macho_architecture(out.executable_path);
         }
 
-        // Fallback for binary Info.plist (bplist00, used by Safari & Apple system apps):
+        // Fallback when the plist names no readable executable:
         // scan Contents/MacOS/* directly for the primary Mach-O executable and Contents/Resources/*.icns for icon
         if (out.executable_path.empty() || out.arch == BinaryArch::Unknown) {
             std::error_code ec;
@@ -440,7 +385,11 @@ std::string AppRegistry::to_json() const {
             << "    \"bundle_path\": \"" << json_escape(a.bundle_path) << "\",\n"
             << "    \"executable_path\": \"" << json_escape(a.executable_path) << "\",\n"
             << "    \"arch\": \"" << arch_to_string(a.arch) << "\",\n"
-            << "    \"requires_arm64_translation\": " << (a.requires_arm64_translation ? "true" : "false") << "\n"
+            << "    \"requires_arm64_translation\": " << (a.requires_arm64_translation ? "true" : "false") << ",\n";
+        // Can't run in the runtime (#62). Derived on every write; load() doesn't read it back.
+        const AppVerdict v = app_verdict(a.arch, a.min_macos);
+        oss << "    \"unsupported\": \"" << verdict_code(v) << "\",\n"
+            << "    \"unsupported_message\": \"" << json_escape(verdict_message(v, a.name, a.min_macos)) << "\"\n"
             << "  }" << (i + 1 < apps_.size() ? "," : "") << "\n";
     }
     oss << "]\n";

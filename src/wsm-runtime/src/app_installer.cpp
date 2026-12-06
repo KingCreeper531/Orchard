@@ -4,6 +4,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <cctype>
 #include <cstring>
 #include <filesystem>
@@ -140,6 +141,47 @@ bool png_to_ico(const std::string& png_path, const std::string& ico_path) {
     return static_cast<bool>(out);
 }
 
+AppPreflight preflight_app(const std::string& raw) {
+    AppPreflight r;
+    std::string path = raw;
+    while (!path.empty() && (path.back() == '\r' || path.back() == '\n' || path.back() == ' ' || path.back() == '"')) path.pop_back();
+    while (!path.empty() && (path.front() == '"' || path.front() == ' ')) path.erase(0, 1);
+    std::error_code ec;
+    fs::path app = path.empty() ? fs::path() : resolve_local(path);
+    if (app.empty() || !fs::is_directory(app, ec)) return r;
+    // A folder holding the app (an unpacked .zip) is installed like the app itself.
+    if (!fs::exists(app / "Contents" / "Info.plist", ec)) {
+        fs::path inner;
+        for (const auto& e : fs::directory_iterator(app, ec)) {
+            if (e.is_directory(ec) && lower(e.path().extension().string()) == ".app") { inner = e.path(); break; }
+        }
+        if (inner.empty()) return r;
+        app = inner;
+    }
+    std::ifstream in(app / "Contents" / "Info.plist", std::ios::binary);
+    if (!in) return r;
+    const std::string plist((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    r.name = plist_string(plist, "CFBundleDisplayName");
+    if (r.name.empty()) r.name = plist_string(plist, "CFBundleName");
+    if (r.name.empty()) r.name = utf8_stem(narrow_utf8(app.wstring()));
+    r.min_macos = plist_string(plist, "LSMinimumSystemVersion");
+    const std::string exe = plist_string(plist, "CFBundleExecutable");
+    if (!exe.empty()) r.arch = macho_arch_of_file(app / "Contents" / "MacOS" / fs::path(widen(exe, CP_UTF8)));
+    r.inspected = true;
+    r.verdict = app_verdict(r.arch, r.min_macos);
+    r.message = verdict_message(r.verdict, r.name, r.min_macos);
+    return r;
+}
+
+std::string preflight_json(const AppPreflight& p) {
+    std::ostringstream o;
+    o << "{\"ok\":true,\"inspected\":" << (p.inspected ? "true" : "false")
+      << ",\"verdict\":\"" << verdict_code(p.verdict) << "\",\"arch\":\"" << jesc(arch_to_string(p.arch))
+      << "\",\"name\":\"" << jesc(p.name) << "\",\"min_macos\":\"" << jesc(p.min_macos)
+      << "\",\"message\":\"" << jesc(p.message) << "\"}";
+    return o.str();
+}
+
 AppInstaller::AppInstaller(std::string wsm_root, RuntimeHost& runtime, WindowStreamer& streamer,
                            AppRegistry& registry, std::mutex& registry_mu)
     : root_(std::move(wsm_root)), runtime_(runtime), streamer_(streamer), registry_(registry), registry_mu_(registry_mu) {}
@@ -196,7 +238,8 @@ std::string AppInstaller::status_json() const {
     o << "{\"job\":" << s.job << ",\"running\":" << (s.running ? "true" : "false")
       << ",\"done\":" << (s.done ? "true" : "false") << ",\"ok\":" << (s.ok ? "true" : "false")
       << ",\"percent\":" << s.percent << ",\"stage\":\"" << jesc(s.stage) << "\",\"error\":\"" << jesc(s.error)
-      << "\",\"file\":\"" << jesc(s.file) << "\",\"opens\":" << (s.opens ? "true" : "false") << ",\"apps\":[";
+      << "\",\"file\":\"" << jesc(s.file) << "\",\"opens\":" << (s.opens ? "true" : "false")
+      << ",\"warning\":\"" << jesc(s.warning) << "\",\"apps\":[";
     for (size_t i = 0; i < s.app_ids.size(); ++i)
         o << (i ? "," : "") << "{\"id\":\"" << jesc(s.app_ids[i]) << "\",\"name\":\"" << jesc(s.app_names[i]) << "\"}";
     o << "]}";
@@ -296,7 +339,8 @@ void AppInstaller::run(uint64_t, std::string path, bool open_after, bool builtin
     install_cmd = "zsh ~/Library/Caches/WSM/wsm-install.sh ~/" + inbox + "/" + remote_name + " ~/Library/Caches/WSM/icons; "
                   "rc=$?; rm -f ~/" + inbox + "/" + remote_name + "; exit $rc";
     }
-    struct Found { std::string id, name, ver, app, png; };
+    // archs, min_macos and macos (the runtime's sw_vers) come from newer wsm-install.sh only.
+    struct Found { std::string id, name, ver, app, png, archs, min_macos, macos; };
     std::vector<Found> found;
     std::string last_error;
     int rc = streamer_.guest_exec(
@@ -307,7 +351,10 @@ void AppInstaller::run(uint64_t, std::string path, bool open_after, bool builtin
             else if (line.rfind("ERROR ", 0) == 0) last_error = line.substr(6);
             else if (line.rfind("APP ", 0) == 0) {
                 auto f = split(line.substr(4), '\t');
-                if (f.size() >= 5 && !f[0].empty()) found.push_back({f[0], f[1], f[2], f[3], f[4]});
+                if (f.size() >= 5 && !f[0].empty()) {
+                    f.resize(8);
+                    found.push_back({f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]});
+                }
             }
         });
     if (rc != 0 || found.empty()) {
@@ -319,7 +366,8 @@ void AppInstaller::run(uint64_t, std::string path, bool open_after, bool builtin
 
     // 4. Icons, registry, shortcuts.
     set(85, "Adding to Start menu and Desktop");
-    std::vector<std::string> ids, names;
+    std::vector<std::string> ids, names, warnings;
+    std::string open_id;     // the first app that can run; one that can't would only fail to open
     for (auto& a : found) {
         std::string png = root_ + "\\runtime\\apps\\icons\\" + a.id + ".png";
         std::string ico = root_ + "\\runtime\\apps\\icons\\" + a.id + ".ico";
@@ -333,7 +381,15 @@ void AppInstaller::run(uint64_t, std::string path, bool open_after, bool builtin
         info.bundle_path = a.app;                         // path inside the runtime
         info.executable_path = a.app;
         info.icon_path = fs::exists(png, ec) ? png : std::string();
-        info.arch = BinaryArch::Universal;
+        info.min_macos = a.min_macos;
+        info.arch = arch_from_names(a.archs);
+        info.requires_arm64_translation = info.arch == BinaryArch::Arm64;
+        // Kept in the library either way (it's in macOS now), marked as unable to run (#62).
+        const AppVerdict verdict = app_verdict(info.arch, a.min_macos, a.macos.empty() ? kRuntimeMacosVersion : a.macos);
+        if (verdict != AppVerdict::Ok)
+            warnings.push_back(verdict_message(verdict, a.name, a.min_macos, a.macos.empty() ? kRuntimeMacosVersion : a.macos));
+        else if (open_id.empty())
+            open_id = a.id;
         {
             std::lock_guard<std::mutex> lk(registry_mu_);
             registry_.upsert(info);
@@ -348,17 +404,20 @@ void AppInstaller::run(uint64_t, std::string path, bool open_after, bool builtin
         std::lock_guard<std::mutex> lk(mu_);
         st_.app_ids = ids;
         st_.app_names = names;
+        for (const auto& w : warnings) st_.warning += (st_.warning.empty() ? "" : " ") + w;
+        if (open_after && open_id.empty()) st_.opens = false;
     }
 
     // 5. Open it.
-    if (open_after) {
-        set(95, "Opening " + names.front());
+    if (open_after && !open_id.empty()) {
+        set(95, "Opening " + names[static_cast<size_t>(std::find(ids.begin(), ids.end(), open_id) - ids.begin())]);
         std::string lerr;
-        streamer_.launch_app(ids.front(), lerr);
+        streamer_.launch_app(open_id, lerr);
     }
     std::lock_guard<std::mutex> lk(mu_);
     st_.percent = 100;
     st_.stage = names.size() == 1 ? (names.front() + (builtin ? " is ready" : " is installed")) : (std::to_string(names.size()) + " apps installed");
+    if (names.size() == 1 && !warnings.empty()) st_.stage = names.front() + " was added, but can't run in WSM";
     st_.running = false;
     st_.done = true;
     st_.ok = true;

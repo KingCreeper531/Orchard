@@ -6,7 +6,8 @@
 #   wsm-install.sh <file> <icon-dir>
 #
 # Output (stdout), one line per installed app:
-#   APP <bundle id>\t<name>\t<version>\t<app path>\t<icon png>
+#   APP <bundle id>\t<name>\t<version>\t<app path>\t<icon png>\t<archs>\t<min macOS>\t<this macOS>
+# WSM decides from the last three whether the app can run here (#62); it keeps the app either way.
 # Progress/errors go to stderr as "STAGE <text>" / "ERROR <text>".
 setopt NULL_GLOB
 f="$1"; icons="${2:-$HOME/Library/Caches/WSM/icons}"
@@ -21,13 +22,20 @@ fail() { echo "ERROR $*" >&2; exit 1; }
 
 typeset -a installed
 
+# Architectures of a Mach-O file, e.g. "arm64 x86_64". file(1) ships with macOS; lipo is a
+# Command Line Tools shim that a fresh runtime lacks (it would ask to install them).
+mach_archs() {
+    [[ -f "$1" ]] || return 0
+    file -bL "$1" 2>/dev/null | grep -oE 'x86_64h?|arm64e?|i386' | sort -u | tr '\n' ' ' | sed 's/ *$//'
+}
+
 # Make an installed app launchable in the runtime. Apps "appeared but never opened" when:
 #  - quarantine flags survived (Gatekeeper then blocks the first open with a hidden prompt),
 #  - the bundle came from Windows as a folder and lost its executable bits,
-#  - its code signature no longer matched (patched or partially copied apps are killed at launch),
-#  - it contains only Apple-silicon code, which this Intel runtime can't run.
+#  - its code signature no longer matched (patched or partially copied apps are killed at launch).
+# Apps with only Apple-silicon code are kept: WSM lists them as unable to run and says why.
 fixup_app() {
-    local a="$1" plist="$1/Contents/Info.plist" exe bin archs
+    local a="$1" plist="$1/Contents/Info.plist" exe bin
     [[ -f "$plist" ]] || return 0
     sudo xattr -dr com.apple.quarantine "$a" 2>/dev/null
     sudo xattr -dr com.apple.provenance "$a" 2>/dev/null
@@ -36,11 +44,6 @@ fixup_app() {
     [[ -n "$exe" && -f "$bin" ]] || return 0
     [[ -x "$bin" ]] || sudo chmod -R a+rX,u+w "$a" 2>/dev/null
     [[ -x "$bin" ]] || sudo chmod a+x "$a"/Contents/MacOS/* 2>/dev/null
-    archs=$(lipo -archs "$bin" 2>/dev/null)
-    if [[ -n "$archs" && "$archs" != *x86_64* ]]; then
-        echo "ERROR ${a:t:r} is built only for Apple silicon Macs ($archs) and can't run in WSM" >&2
-        return 2
-    fi
     # Apple's own apps (Xcode: a 10 GB bundle whose deep check takes many minutes) are trusted
     # as shipped; others are checked and re-signed ad hoc only when their signature is broken.
     local bid=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$plist" 2>/dev/null)
@@ -153,6 +156,7 @@ fi
 (( ${#installed} )) || fail "nothing was installed"
 
 stage "Finishing"
+macos=$(sw_vers -productVersion 2>/dev/null)
 typeset -a runnable
 for a in ${(u)installed}; do
     if [[ "$f" != --builtin ]]; then
@@ -170,6 +174,9 @@ for a in ${runnable}; do
     [[ -z "$name" ]] && name="${a:t:r}"
     ver=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$plist" 2>/dev/null)
     [[ -z "$id" ]] && continue
+    exe=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$plist" 2>/dev/null)
+    archs=""; [[ -n "$exe" ]] && archs=$(mach_archs "$a/Contents/MacOS/$exe")
+    minos=$(/usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" "$plist" 2>/dev/null)
     png="$icons/$id.png"
     # Prefer an app's own .icns: sips does not need a fully started graphical session.
     iconfile=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$plist" 2>/dev/null)
@@ -201,5 +208,5 @@ JXA
     kill "$icon_watchdog" 2>/dev/null || true
     wait "$icon_watchdog" 2>/dev/null || true
     fi
-    printf 'APP %s\t%s\t%s\t%s\t%s\n' "$id" "$name" "$ver" "$a" "$png"
+    printf 'APP %s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$name" "$ver" "$a" "$png" "$archs" "$minos" "$macos"
 done

@@ -255,6 +255,13 @@ int compare_versions(const std::string& a, const std::string& b) {
         const long p = i < x.size() ? x[i] : 0, q = i < y.size() ? y[i] : 0;
         if (p != q) return p < q ? -1 : 1;
     }
+    // Same numbers: a pre-release ("0.2.7-dev") comes before its release ("0.2.7"), so a
+    // development build is offered the real release. Build metadata ("+abc") doesn't count.
+    auto pre = [](const std::string& v) {
+        const auto dash = v.find('-'), plus = v.find('+');
+        return dash != std::string::npos && (plus == std::string::npos || dash < plus);
+    };
+    if (pre(a) != pre(b)) return pre(a) ? -1 : 1;
     return 0;
 }
 

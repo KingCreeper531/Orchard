@@ -1,6 +1,10 @@
-; Build with ISCC /DStageDir="..." /DMyAppVersion="0.2.6" WSM-Setup.iss
+; Build with ISCC /DStageDir="..." /DMyAppVersion="0.2.7-dev" WSM-Setup.iss
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.6"
+  #define MyAppVersion "0.2.7-dev"
+#endif
+; The numeric part (0.2.7-dev -> 0.2.7.0) for the file version fields, which take only digits.
+#ifndef MyFileVersion
+  #define MyFileVersion "0.2.7.0"
 #endif
 #ifndef AppIdValue
   #define AppIdValue "{{FC777B63-3C0A-4B29-9E05-817D50AA8BA9}"
@@ -16,6 +20,7 @@
 AppId={#AppIdValue}
 AppName=WSM
 AppVersion={#MyAppVersion}
+VersionInfoVersion={#MyFileVersion}
 AppPublisher=mxhm11cr
 DefaultDirName={localappdata}\Programs\WSM
 DefaultGroupName=WSM

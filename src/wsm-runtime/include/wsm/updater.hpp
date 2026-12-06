@@ -25,6 +25,7 @@
 namespace wsm::runtime {
 
 // -1, 0 or 1 like strcmp, for dotted versions such as "0.2.4" or "v0.10.1" (non-digits ignored).
+// A pre-release ("0.2.7-dev", "0.3.0-beta") is older than the same version without one.
 int compare_versions(const std::string& a, const std::string& b);
 
 // ---- update signatures

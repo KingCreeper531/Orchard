@@ -64,7 +64,9 @@ int main() {
     CHECK(synchronized_input_batches({"Mfirst", "Mlast"}) == std::vector<std::string>{"last"});
     CHECK(compare_versions("0.2.5", "0.2.4") == 1 && compare_versions("v0.2.4", "0.2.4") == 0);
     CHECK(compare_versions("0.10.0", "0.9.9") == 1 && compare_versions("0.2", "0.2.1") == -1);
-    CHECK(compare_versions("0.3.0-beta", "0.3.0") == 0);
+    CHECK(compare_versions("0.3.0-beta", "0.3.0") == -1 && compare_versions("v0.2.7", "0.2.7-dev") == 1);
+    CHECK(compare_versions("0.2.7-dev", "0.2.6") == 1 && compare_versions("0.2.7-dev", "0.2.7-rc1") == 0);
+    CHECK(compare_versions("0.2.7+abc", "0.2.7") == 0 && compare_versions("0.2.6", "0.2.7-dev") == -1);
     CHECK(pick_free_ssh_port(0) > 0);
     {
         const std::string up = "{\"type\":\"btn\",\"data\":{\"down\":true,\"button\":\"wheel-up\"}},{\"type\":\"btn\",\"data\":{\"down\":false,\"button\":\"wheel-up\"}}";

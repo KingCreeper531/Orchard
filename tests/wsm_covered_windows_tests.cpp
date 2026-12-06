@@ -220,8 +220,9 @@ int main(int argc, char** argv) {
         for (uint32_t w = 1; w <= 10; ++w) s.put(w + 1000, ImageStore::Image{1, 1, {1, 2, 3, 255}});
         CHECK(s.size() == kMaxStored);
         CHECK(!s.take_fresh(1001) && s.take_fresh(1010));
-        // Icap: once.
+        // Icap: once, and no stored image is used after it.
         CHECK(s.on_cap_line("no-screen-recording-permission").find("no-screen-recording-permission") != std::string::npos);
+        CHECK(s.size() == 0 && !s.take_fresh(1010));
         CHECK(s.on_cap_line("again").empty());
         CHECK(sanitize_reason(std::string("a\x01\xff" "b", 4)) == "a??b" && sanitize_reason("") == "unknown" &&
               sanitize_reason(std::string(500, 'x')).size() == 120);

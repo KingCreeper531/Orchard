@@ -145,6 +145,17 @@ function win(wid, pid, x, y, w, h, extra) {
   check(e.captures.length === n0 && e.listCalls - l0 <= 5, "idle: looks " + (e.listCalls - l0));
 }
 
+// ---- covered but unchanged: the window list isn't read for nothing --------------------------
+{
+  const e = makeEnv();
+  e.raw = [win(1, 10, 100, 100, 400, 300), win(2, 20, 300, 200, 400, 300)];
+  for (let i = 0; i < 10; i++) { clock += 50; e.tick(2 * i); }      // settle into the back-off
+  const l0 = e.listCalls, c0 = e.captures.length;
+  for (let i = 0; i < 40; i++) { clock += 50; e.tick(100 + 2 * i); } // 2 s
+  check(e.listCalls - l0 <= 8, "unchanged covered window: looks in 2 s " + (e.listCalls - l0));
+  check(e.captures.length - c0 >= 1, "still captured now and then");
+}
+
 // ---- several covered windows share the budget, one capture per look ----------------------
 {
   const e = makeEnv();

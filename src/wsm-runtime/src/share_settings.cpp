@@ -2,6 +2,8 @@
 
 #include <windows.h>
 #include <shobjidl.h>
+#include <shlobj.h>
+#include <knownfolders.h>
 
 #include <algorithm>
 #include <cctype>
@@ -315,6 +317,39 @@ bool validate_share_folder(const std::wstring& picked, std::wstring& canonical, 
     canonical = final_path_of(strip_trailing_sep(p));
     if (canonical.empty() || !is_dir(canonical)) { error = "That folder isn't available."; return false; }
     return true;
+}
+
+ShareDefault apply_default_share_settings(const std::string& wsm_root, const std::vector<std::wstring>& folders) {
+    std::error_code ec;
+    const std::string dir = config_dir(wsm_root);
+    for (const char* f : {"share-mode", "share-off", "share-folders"})
+        if (fs::exists(dir + "\\" + f, ec)) return ShareDefault::None;
+    const bool existing = fs::exists(dir + "\\runtime-ready.json", ec) || fs::exists(dir + "\\runtime-ready-before-reset.json", ec);
+    ShareSettings s;
+    if (existing) {
+        s.mode = ShareMode::AllDrives;
+    } else {
+        s.mode = ShareMode::Folders;
+        for (const auto& f : folders) {
+            std::wstring canonical;
+            std::string error;
+            if (!f.empty() && validate_share_folder(f, canonical, error) && !find_folder(s.folders, canonical))
+                s.folders.push_back({canonical, false});
+        }
+    }
+    std::string error;
+    if (!save_share_settings(wsm_root, s, error)) return ShareDefault::None;
+    return existing ? ShareDefault::ExistingAllDrives : ShareDefault::NewInstallFolders;
+}
+
+std::vector<std::wstring> default_share_folders() {
+    std::vector<std::wstring> out;
+    for (REFKNOWNFOLDERID id : {FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads}) {
+        PWSTR p = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &p)) && p) out.emplace_back(p);
+        CoTaskMemFree(p);
+    }
+    return out;
 }
 
 bool share_settings_widen(const ShareSettings& prev, const ShareSettings& next) {

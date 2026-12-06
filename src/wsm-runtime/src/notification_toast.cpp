@@ -17,7 +17,11 @@ namespace wsm::runtime {
 namespace {
 std::mutex g_toasts_mu;
 // Clicks reach a desktop app through the toast object while it lives; keep the recent ones.
-std::deque<winrt::Windows::UI::Notifications::ToastNotification> g_toasts;
+struct ShownToast {
+    winrt::Windows::UI::Notifications::ToastNotification toast;
+    winrt::event_token activated{};
+};
+std::deque<ShownToast> g_toasts;
 }
 
 void toast_thread_init() {
@@ -57,19 +61,31 @@ bool show_app_toast(const std::wstring& aumid, const std::wstring& title, const 
         }
         if (!texts) return false;
         ToastNotification toast(doc);
+        winrt::event_token token{};
         if (on_click) {
-            toast.Activated([cb = std::move(on_click)](const ToastNotification&, const winrt::Windows::Foundation::IInspectable&) {
+            token = toast.Activated([cb = std::move(on_click)](const ToastNotification&, const winrt::Windows::Foundation::IInspectable&) {
                 try { cb(); } catch (...) {}
             });
         }
         ToastNotificationManager::CreateToastNotifier(winrt::hstring(aumid)).Show(toast);
         std::lock_guard<std::mutex> lk(g_toasts_mu);
-        g_toasts.push_back(toast);
-        while (g_toasts.size() > 16) g_toasts.pop_front();
+        g_toasts.push_back({toast, token});
+        while (g_toasts.size() > 16) {
+            try { if (g_toasts.front().activated) g_toasts.front().toast.Activated(g_toasts.front().activated); } catch (...) {}
+            g_toasts.pop_front();
+        }
         return true;
     } catch (...) {
         return false;
     }
+}
+
+void forget_app_toasts() {
+    std::lock_guard<std::mutex> lk(g_toasts_mu);
+    for (auto& t : g_toasts) {
+        try { if (t.activated) t.toast.Activated(t.activated); } catch (...) {}
+    }
+    g_toasts.clear();
 }
 
 } // namespace wsm::runtime

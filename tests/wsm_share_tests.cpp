@@ -304,6 +304,11 @@ int main() {
         CHECK(load_share_settings(r).mode == ShareMode::AllDrives && load_share_settings(r).folders.empty());
         CHECK(apply_default_share_settings(r, {B + L"\\rw"}) == ShareDefault::None);
         forget();
+        // A save cut short after share-folders (no mode yet) is decided again, not left on all drives.
+        std::ofstream(root / L"runtime\\config\\share-folders") << "";
+        CHECK(apply_default_share_settings(r, {B + L"\\rw"}) == ShareDefault::NewInstallFolders);
+        CHECK(load_share_settings(r).mode == ShareMode::Folders);
+        forget();
         CHECK(!default_share_folders().empty());
 
         // Start from "all drives".

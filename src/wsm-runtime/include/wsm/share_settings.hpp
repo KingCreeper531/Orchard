@@ -103,7 +103,7 @@ std::string share_settings_json(const ShareSettings& s);
 // A folder the user picked: must be on a local fixed/removable drive. Returns its canonical path.
 bool validate_share_folder(const std::wstring& picked, std::wstring& canonical, std::string& error);
 
-// The first-run choice, made once: when nothing about sharing was ever saved, a new installation
+// The first-run choice, made once: when no sharing mode was ever saved, a new installation
 // (macOS never set up: no runtime-ready.json, nor the copy a storage reset keeps) starts in
 // "chosen folders" mode with `folders` (each validated; one that isn't available is skipped), and
 // an existing one is pinned to all drives, as it always had. Either way share-mode is written, so

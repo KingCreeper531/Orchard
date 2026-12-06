@@ -1584,9 +1584,10 @@ int main() {
             if (!apps.find(app_id, info)) {
                 resp = http_response(404, "Not Found", "{\"ok\":false,\"error\":\"App not found\"}");
             } else if (const auto verdict = wsm::runtime::app_verdict(info.arch, info.min_macos);
-                       verdict != wsm::runtime::AppVerdict::Ok) {
+                       verdict != wsm::runtime::AppVerdict::Ok && query.find("force=1") == std::string::npos) {
                 // It can't run in the runtime (#62): say why now, without booting macOS for a
-                // launch that can only fail (shortcuts show this in wsmlaunch's message box).
+                // launch that can only fail. "Open anyway" retries with ?force=1 (detection
+                // can be wrong).
                 resp = http_response(200, "OK", std::string("{\"ok\":false,\"unsupported\":\"") +
                                      wsm::runtime::verdict_code(verdict) + "\",\"error\":\"" +
                                      json_escape_str(wsm::runtime::verdict_message(verdict, info.name, info.min_macos)) + "\"}");

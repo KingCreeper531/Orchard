@@ -138,9 +138,10 @@ HRESULT CALLBACK install_cb(HWND h, UINT msg, WPARAM, LPARAM, LONG_PTR ref) {
 }
 
 // Asked before installing an app that can't run in WSM's Intel macOS (#62). True: add it anyway.
-bool confirm_unsupported(const std::wstring& message) {
+// Also asked when a shortcut opens such an app: detection can be wrong, so the user may try.
+bool confirm_unsupported(const std::wstring& message, bool opening = false) {
     constexpr int kAddAnyway = 100;
-    const TASKDIALOG_BUTTON buttons[] = {{kAddAnyway, L"Add anyway"}};
+    const TASKDIALOG_BUTTON buttons[] = {{kAddAnyway, opening ? L"Open anyway" : L"Add anyway"}};
     TASKDIALOGCONFIG c{};
     c.cbSize = sizeof(c);
     c.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
@@ -149,7 +150,7 @@ bool confirm_unsupported(const std::wstring& message) {
     c.pszMainIcon = TD_WARNING_ICON;
     c.pszMainInstruction = L"This app can't run in WSM";
     c.pszContent = message.c_str();
-    c.pszFooter = L"If you add it anyway, it's listed in your apps but won't open.";
+    c.pszFooter = opening ? L"It will most likely not open." : L"If you add it anyway, it's listed in your apps but won't open.";
     c.pButtons = buttons;
     c.cButtons = 1;
     c.nDefaultButton = IDCANCEL;
@@ -157,7 +158,7 @@ bool confirm_unsupported(const std::wstring& message) {
     HMODULE cc = LoadLibraryW(L"comctl32.dll");
     auto tdi = cc ? reinterpret_cast<TdiFn>(GetProcAddress(cc, "TaskDialogIndirect")) : nullptr;
     if (!tdi) {
-        return MessageBoxW(nullptr, (message + L"\n\nAdd it anyway? It won't open.").c_str(), L"WSM",
+        return MessageBoxW(nullptr, (message + (opening ? L"\n\nTry to open it anyway?" : L"\n\nAdd it anyway? It won't open.")).c_str(), L"WSM",
                            MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDOK;
     }
     int pressed = IDCANCEL;
@@ -237,6 +238,12 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     // Let the service bring the app's window to the front (the user just clicked its shortcut).
     AllowSetForegroundWindow(ASFW_ANY);
     std::string r = post("/api/apps/launch", id);
+    // Refused as unable to run (#62): say why, and let the user try anyway.
+    if (r.find("\"unsupported\":\"") != std::string::npos) {
+        if (!confirm_unsupported(widen(json_field(r, "error")), true)) { WSACleanup(); return 0; }
+        AllowSetForegroundWindow(ASFW_ANY);
+        r = post("/api/apps/launch?force=1", id);
+    }
     WSACleanup();
     if (r.empty()) { error_box(L"The macOS runtime didn't respond. Open WSM to see what's wrong."); return 1; }
     if (r.find("\"ok\":false") != std::string::npos) {

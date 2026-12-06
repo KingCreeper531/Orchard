@@ -1,3 +1,4 @@
+#include "wsm/api_auth.hpp"
 #include "wsm/child_processes.hpp"
 #include "wsm/tray_icon.hpp"
 #include "wsm/process_identity.hpp"
@@ -177,9 +178,6 @@ std::string http_response(int code, const std::string& status, const std::string
     std::ostringstream oss;
     oss << "HTTP/1.1 " << code << " " << status << "\r\n"
         << "Content-Type: " << content_type << "\r\n"
-        << "Access-Control-Allow-Origin: *\r\n"
-        << "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n"
-        << "Access-Control-Allow-Headers: Content-Type\r\n"
         << "Content-Length: " << body.size() << "\r\n"
         << "Connection: close\r\n\r\n"
         << body;
@@ -987,9 +985,22 @@ int main() {
     addr.sin_port = htons(17421);
     inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
 
-    if (bind(listen_sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
-        listen(listen_sock, 16) != 0) {
+    if (bind(listen_sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
         std::cerr << "[wsmd] Failed to bind 127.0.0.1:17421\n";
+        closesocket(listen_sock);
+        return 1;
+    }
+    // The API key (api_auth.hpp): only once the port is ours, so a second wsmd never replaces
+    // the running one's key, and before listen(), since clients take "connects" as "ready".
+    // Without a key nothing could use the API: don't serve.
+    std::string api_key, api_key_error;
+    if (!wsm::runtime::publish_api_key(api_key, api_key_error)) {
+        std::cerr << "[wsmd] No API key: " << api_key_error << "\n";
+        closesocket(listen_sock);
+        return 1;
+    }
+    if (listen(listen_sock, 16) != 0) {
+        std::cerr << "[wsmd] Failed to listen on 127.0.0.1:17421\n";
         closesocket(listen_sock);
         return 1;
     }
@@ -1083,7 +1094,10 @@ int main() {
         std::string resp;
         std::lock_guard<std::mutex> lock(api_mutex);
 
-        if (method == "OPTIONS") {
+        // Web pages, DNS-rebinding sites and macOS (10.0.2.2) are refused here (api_auth.hpp).
+        if (wsm::runtime::check_api_request(req, api_key) != wsm::runtime::ApiVerdict::Allow) {
+            resp = http_response(403, "Forbidden", "{\"ok\":false,\"error\":\"forbidden\"}");
+        } else if (method == "OPTIONS") {
             resp = http_response(204, "No Content", "");
         } else if (method == "GET" && (path == "/" || path == "/index.html")) {
             std::string html = read_file_text(ui_dir + "\\index.html");

@@ -10,6 +10,7 @@
 #include <wrl.h>
 #include <WebView2.h>
 
+#include "wsm/api_auth.hpp"
 #include "wsm/paths.hpp"
 #include "wsm/runtime_password.hpp"
 
@@ -94,8 +95,9 @@ void wake_runtime() {
         addr.sin_port = htons(17421);
         inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
         if (connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
-            const char req[] = "POST /api/vm/start HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            send(s, req, static_cast<int>(sizeof(req) - 1), 0);
+            const std::string req = "POST /api/vm/start HTTP/1.1\r\nHost: 127.0.0.1:17421\r\n" +
+                                    wsm::runtime::api_key_header_line() + "Content-Length: 0\r\nConnection: close\r\n\r\n";
+            send(s, req.data(), static_cast<int>(req.size()), 0);
             char buf[512];
             while (recv(s, buf, sizeof(buf), 0) > 0) {}
         }
@@ -326,6 +328,33 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                                             CoTaskMemFree(path);
                                             if (g_webview) g_webview->PostWebMessageAsJson(json.c_str());
                                         }
+                                        return S_OK;
+                                    }).Get(),
+                                nullptr);
+                            // The pages' requests to wsmd (fetches, icons) get the API key here
+                            // (api_auth.hpp), so the pages never hold it. Only while WSM's own page
+                            // is shown, and re-read each time: wsmd may have restarted with a new key.
+                            // This (older) filter call fires for the main frame and same-origin
+                            // frames only, never for a frame of another site.
+                            g_webview->AddWebResourceRequestedFilter(L"http://127.0.0.1:17421/*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+                            g_webview->add_WebResourceRequested(
+                                Callback<ICoreWebView2WebResourceRequestedEventHandler>(
+                                    [](ICoreWebView2* sender, ICoreWebView2WebResourceRequestedEventArgs* args) -> HRESULT {
+                                        const std::wstring own = L"http://127.0.0.1:17421/";
+                                        std::wstring page, uri;
+                                        LPWSTR raw = nullptr;
+                                        if (SUCCEEDED(sender->get_Source(&raw)) && raw) page = raw;
+                                        CoTaskMemFree(raw);
+                                        ComPtr<ICoreWebView2WebResourceRequest> request;
+                                        if (FAILED(args->get_Request(&request)) || !request) return S_OK;
+                                        raw = nullptr;
+                                        if (SUCCEEDED(request->get_Uri(&raw)) && raw) uri = raw;
+                                        CoTaskMemFree(raw);
+                                        std::string key;
+                                        ComPtr<ICoreWebView2HttpRequestHeaders> headers;
+                                        if (page.rfind(own, 0) == 0 && uri.rfind(own, 0) == 0 && wsm::runtime::read_api_key(key) &&
+                                            SUCCEEDED(request->get_Headers(&headers)) && headers)
+                                            headers->SetHeader(utf8_to_wide(wsm::runtime::kApiKeyHeader).c_str(), utf8_to_wide(key).c_str());
                                         return S_OK;
                                     }).Get(),
                                 nullptr);

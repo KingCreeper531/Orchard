@@ -63,3 +63,29 @@ signed updates:
 
 Losing the key means users of builds that pin it can only update by reinstalling;
 a leaked key should be replaced by shipping a build with a new one.
+
+## Local API
+
+`wsmd` serves WSM's Manager and its programs over HTTP on `127.0.0.1:17421`. Listening
+on loopback alone doesn't keep anyone out: a web page in any browser can send it
+requests, DNS rebinding can make a site look same-origin with it, and macOS reaches the
+host's loopback as `10.0.2.2`, so a Mac app's requests arrive from `127.0.0.1` too. So
+every request must pass these checks (`src/wsm-runtime/include/wsm/api_auth.hpp`):
+
+- `Host` is `127.0.0.1:17421` or `localhost:17421` (port optional), which refuses
+  DNS-rebinding pages;
+- `Origin`, if present, is WSM's own (`null` and other sites are refused), and
+  `Sec-Fetch-Site`, if present, is `same-origin` or `none`. There are no CORS headers;
+- except for the static UI files (`/`, `/setup`, `/ui/*`, which hold no secrets),
+  the request carries the API key in `X-WSM-Token`, compared in constant time.
+
+The key is 32 random bytes (`BCryptGenRandom`), new every time `wsmd` starts. It's
+never stored in a file: `wsmd` keeps it in a named memory section (`Local\WSM-ApiKey-17421`)
+that only the signed-in Windows user can open, and not lower-integrity processes of that
+user such as browser sandboxes. The Manager window adds it to its pages' requests to
+`wsmd` from outside the page, so page scripts never see it; `wsmlaunch` (shortcuts,
+Explorer installs, sign-in start) reads it for each request. macOS can't open Windows
+kernel objects, and the key isn't in any file the Windows share could expose.
+
+This keeps out web pages and macOS. It is not a boundary against other programs running
+as the same Windows user, which can already read and change WSM's files.

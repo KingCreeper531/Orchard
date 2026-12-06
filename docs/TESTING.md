@@ -181,7 +181,22 @@ notifications (plain text, at most 5 per 10 seconds, the rest summed up). Log: `
 | N.5 | Run the N.1 command 10 times quickly | 5 notifications, then one "N more Mac notifications" |
 | N.6 | While it runs, use Mac apps normally | Windows still move and update as before |
 
-<!-- EXPERIMENTAL-STEPS -->
+### Dragging files out (`experimental-drag-out`)
+
+Drag a file from Finder (or a Mac app) out of its WSM window and drop it in File Explorer or on the desktop.
+Always a copy, never a move. Up to 64 files and 512 MB; folders are skipped. Log: `<WSM>\logs\window-stream.log`.
+
+| # | Do | Expect / write down |
+|---|----|--------|
+| D.1 | Turn it on. Drag a file from a Finder window out onto the Windows desktop | The **first** drag after starting may do nothing (it learns macOS's starting point); try again |
+| D.2 | Drag a file from Finder (Mac disk, e.g. Mac Documents) onto the desktop | The Mac drag is cancelled (the file stays where it was in Finder) and a copy with the same name appears on the desktop |
+| D.3 | Same with a file under ~/Windows or the "Windows Documents" sidebar item, into an Explorer window | No copy is made: you get the real Windows file (Explorer copies it as usual). A file in a folder that isn't shared is skipped |
+| D.4 | Hold Ctrl or Shift while dropping | Still a copy |
+| D.5 | Names with an apostrophe, accents/emoji, and a file called `CON.txt` | Arrive with sensible names; nothing outside the drop target is written |
+| D.6 | Select text in a Mac app by dragging past the window's edge | No files appear (old drag contents aren't reused) |
+| D.7 | Drag from Finder in list view and icon view; drag from Photos or Mail | Finder works in both; Photos/Mail do nothing (they don't offer file paths) |
+| D.8 | If nothing ever happens: read the log | Write down "baseline not known yet" / "no usable pasteboard reply" or other lines. Also note whether files from Mac Desktop/Documents fail while others work (macOS privacy for SSH) |
+
 
 ## 9. Our own installer and uninstall (last)
 

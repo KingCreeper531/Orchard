@@ -1,4 +1,5 @@
 #include "wsm/drag_out.hpp"
+#include "wsm/child_processes.hpp"
 #include "wsm/share_settings.hpp"
 
 #include <windows.h>
@@ -360,6 +361,83 @@ std::string new_drag_out_staging(const std::string& wsm_root) {
     return dir;
 }
 
+int64_t drag_out_steady_ms() { return steady_ms(); }
+
+bool mark_from_internet(const std::wstring& path) {
+    HANDLE h = CreateFileW((path + L":Zone.Identifier").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    static const char zone[] = "[ZoneTransfer]\r\nZoneId=3\r\n";
+    DWORD wr = 0;
+    const bool ok = WriteFile(h, zone, sizeof(zone) - 1, &wr, nullptr) && wr == sizeof(zone) - 1;
+    CloseHandle(h);
+    return ok;
+}
+
+CopyResult run_capped_copy(const std::string& cmdline, const std::wstring& local, uint64_t max_bytes, int64_t deadline_ms,
+                           const std::function<bool()>& cancelled) {
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE out_r = nullptr, out_w = nullptr;
+    if (!CreatePipe(&out_r, &out_w, &sa, 1 << 16)) return CopyResult::Failed;
+    SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+    // stdin and stderr go nowhere: only the file's bytes come through the pipe.
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+    HANDLE file = CreateFileW(local.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput = nul;
+    si.hStdOutput = out_w;
+    si.hStdError = nul;
+    PROCESS_INFORMATION pi{};
+    std::string cl = cmdline;
+    const bool started = nul != INVALID_HANDLE_VALUE && file != INVALID_HANDLE_VALUE &&
+                         create_owned_process_a(nullptr, cl.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(out_w);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    CopyResult result = CopyResult::Failed;
+    if (started) {
+        CloseHandle(pi.hThread);
+        uint64_t total = 0;
+        bool exited = false;
+        std::vector<char> buf(1 << 16);
+        for (;;) {
+            if (cancelled && cancelled()) { result = CopyResult::Cancelled; break; }
+            if (steady_ms() > deadline_ms) { result = CopyResult::TimedOut; break; }
+            DWORD avail = 0, n = 0;
+            if (PeekNamedPipe(out_r, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+                if (!ReadFile(out_r, buf.data(), static_cast<DWORD>(std::min<size_t>(avail, buf.size())), &n, nullptr) || n == 0) {
+                    result = CopyResult::Failed;
+                    break;
+                }
+                // Never more than the budget on disk, whatever size macOS claimed.
+                if (total + n > max_bytes) { result = CopyResult::TooBig; break; }
+                DWORD wr = 0;
+                if (!WriteFile(file, buf.data(), n, &wr, nullptr) || wr != n) { result = CopyResult::Failed; break; }
+                total += n;
+                continue;
+            }
+            if (exited) {   // exited and the pipe is drained
+                DWORD code = 1;
+                GetExitCodeProcess(pi.hProcess, &code);
+                result = code == 0 ? CopyResult::Ok : CopyResult::Failed;
+                break;
+            }
+            if (WaitForSingleObject(pi.hProcess, 20) == WAIT_OBJECT_0) exited = true;
+        }
+        if (result != CopyResult::Ok) {
+            TerminateProcess(pi.hProcess, 255);
+            WaitForSingleObject(pi.hProcess, 2000);
+        }
+        CloseHandle(pi.hProcess);
+    }
+    CloseHandle(out_r);
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    if (result != CopyResult::Ok) DeleteFileW(local.c_str());
+    return result;
+}
+
 // ---------------------------------------------------------------- the controller
 
 DragOutController::DragOutController(std::string wsm_root, Hooks hooks, DragLimits limits)
@@ -369,12 +447,20 @@ DragOutController::DragOutController(std::string wsm_root, Hooks hooks, DragLimi
     request_baseline_locked();
 }
 
-DragOutController::~DragOutController() {
+DragOutController::~DragOutController() { shutdown(); }
+
+void DragOutController::shutdown() {
     {
         std::lock_guard<std::mutex> lk(mu_);
         stopping_ = true;
     }
+    // A copy in progress sees stopping_ within ~20 ms and kills its ssh.
     if (worker_.joinable()) worker_.join();
+}
+
+bool DragOutController::stopping() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return stopping_;
 }
 
 int64_t DragOutController::baseline() const {
@@ -509,41 +595,46 @@ void DragOutController::drag_job(uint64_t gen, uint64_t window, int64_t baseline
         else copies.push_back(&f);
     }
     std::string staging;
-    if (!copies.empty() && hooks_.copy_from_guest) {
+    if (!copies.empty() && hooks_.fetch_command) {
         clean_drag_out_staging(root_, std::chrono::hours(24));
         staging = new_drag_out_staging(root_);
     }
     if (!staging.empty()) {
-        // Each guest file gets a link with a name chosen here, so scp never sees a guest path
-        // (scp's legacy and SFTP modes quote remote paths differently).
+        // Each guest file gets a link with a name chosen here, so no guest path is ever part of
+        // the command that fetches it.
         const std::string rel = "Library/Caches/WSM/dragout/" + random_hex16();
         std::string cmd = "d=\"$HOME/" + rel + "\"; mkdir -p \"$d\"";
         for (size_t i = 0; i < copies.size(); ++i)
             cmd += " && ln -s " + sh_single_quote(copies[i]->guest_path) + " \"$d/" + std::to_string(i) + "\"";
         cmd += " && echo WSM_LINKED";
         std::string linked;
-        const bool ok = hooks_.quick(cmd, &linked, 10000) == 0 && linked.find("WSM_LINKED") != std::string::npos;
+        const bool ok = !stopping() && hooks_.quick(cmd, &linked, 10000) == 0 && linked.find("WSM_LINKED") != std::string::npos;
         const int64_t deadline = steady_ms() + limits_.max_copy_ms;
         uint64_t budget = limits_.max_copy_bytes;
-        for (size_t i = 0; ok && i < copies.size(); ++i) {
+        bool abort = false;
+        for (size_t i = 0; ok && !abort && i < copies.size(); ++i) {
             if (!still_down(gen) || steady_ms() > deadline) break;
-            const std::string part = staging + "\\" + std::to_string(i) + ".part";
+            const fs::path part = fs::path(staging) / (std::to_string(i) + ".part");
+            // The budget and the deadline hold during the transfer too: a guest that claims a
+            // small size and sends more (or never stops) is cut off there.
+            const CopyResult r = run_capped_copy(hooks_.fetch_command(rel + "/" + std::to_string(i)), part.wstring(), budget,
+                                                 deadline, [this, gen] { return !still_down(gen); });
             std::error_code ec;
-            if (!hooks_.copy_from_guest(rel + "/" + std::to_string(i), part)) {
-                fs::remove(part, ec);
-                log("drag-out: copy from macOS failed");
-                continue;
-            }
-            // What arrived, not what macOS claimed, counts against the limit.
+            if (r == CopyResult::Cancelled || r == CopyResult::TimedOut) { abort = true; log("drag-out: copy stopped"); break; }
+            if (r == CopyResult::TooBig) { log("drag-out: file from macOS over the size limit"); continue; }
+            if (r != CopyResult::Ok) { log("drag-out: copy from macOS failed"); continue; }
             const uint64_t got = fs::file_size(part, ec);
-            if (ec || got > budget) { fs::remove(part, ec); log("drag-out: copied file over the size limit"); continue; }
+            if (ec || got > budget) { fs::remove(part, ec); continue; }
             budget -= got;
             const fs::path final_path = fs::path(staging) / copies[i]->name;
             fs::rename(part, final_path, ec);
             if (ec) { fs::remove(part, ec); continue; }
+            // Mark of the Web, as a download gets: SmartScreen and Office Protected View still
+            // apply to what came from macOS. Without it (not NTFS) the file isn't offered.
+            if (!mark_from_internet(final_path.wstring())) { fs::remove(final_path, ec); log("drag-out: no Zone.Identifier, file dropped"); continue; }
             paths.push_back(final_path.wstring());
         }
-        hooks_.quick("rm -rf \"$HOME/" + rel + "\"", nullptr, 10000);
+        if (!stopping()) hooks_.quick("rm -rf \"$HOME/" + rel + "\"", nullptr, 5000);
     }
     if (!still_down(gen)) {
         std::error_code ec;

@@ -163,6 +163,14 @@ struct RootlessCompositor::Impl {
     uint64_t drag_exit_sent = 0;
     bool own_drag = false;
     bool ole_ready = false;
+    // What the last drag out offered and when it ended: OLE hands a drop on a DragAcceptFiles
+    // window over as a posted WM_DROPFILES, which can arrive after SHDoDragDrop has returned.
+    std::vector<std::wstring> last_drag_paths;
+    ULONGLONG last_drag_end = 0;
+
+    bool from_own_drag(const std::vector<std::wstring>& dropped) const {
+        return own_drag || (last_drag_end && drop_is_own_drag(dropped, last_drag_paths, GetTickCount64() - last_drag_end));
+    }
 
     bool over_wsm_window(POINT screen) {
         HWND h = WindowFromPoint(screen);
@@ -191,6 +199,8 @@ struct RootlessCompositor::Impl {
             // The shell's default drop source (Escape cancels, release drops) and drag image.
             const HRESULT hr = SHDoDragDrop(source, data.Get(), nullptr, DROPEFFECT_COPY, &effect);
             own_drag = false;
+            last_drag_paths = p.paths;
+            last_drag_end = GetTickCount64();
             dropped = hr == DRAGDROP_S_DROP && effect != DROPEFFECT_NONE;
         }
         if (p.done) p.done(started, dropped);
@@ -586,8 +596,6 @@ struct RootlessCompositor::Impl {
         switch (msg) {
             case WM_DROPFILES: {
                 HDROP drop = reinterpret_cast<HDROP>(wParam);
-                // Our own drag out, dropped back on a Mac window: nothing to do.
-                if (self->own_drag) { DragFinish(drop); return 0; }
                 std::vector<std::wstring> paths;
                 const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
                 for (UINT i = 0; i < count && i < 64; ++i) {
@@ -596,6 +604,8 @@ struct RootlessCompositor::Impl {
                     if (len && DragQueryFileW(drop, i, path.data(), len + 1)) paths.push_back(path);
                 }
                 DragFinish(drop);
+                // Our own drag out, dropped back on a Mac window: nothing to do.
+                if (self->from_own_drag(paths)) return 0;
                 if (!paths.empty() && self->callbacks.on_files_dropped) self->callbacks.on_files_dropped(wid, paths);
                 return 0;
             }

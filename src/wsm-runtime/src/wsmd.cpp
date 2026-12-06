@@ -13,6 +13,7 @@
 #include "wsm/protocol.hpp"
 #include "wsm/provisioner.hpp"
 #include "wsm/webdav_server.hpp"
+#include "wsm/share_settings.hpp"
 #include "wsm/runtime_host.hpp"
 #include "wsm/window_streamer.hpp"
 #include "wsm/app_installer.hpp"
@@ -701,12 +702,21 @@ int main() {
         }
     }
     wsm::runtime::WebDavServer share(17422, share_token);
-    const std::string share_off_file = wsm_root + "\\runtime\\config\\share-off";
+    // What is shared (all drives, chosen folders, off): Settings > Files, see share_settings.hpp.
+    wsm::runtime::ShareApi share_api{wsm_root, nullptr, wsm::runtime::pick_share_folder_dialog, wsm::runtime::confirm_share_dialog};
+    share_api.apply = [&](const wsm::runtime::ShareSettings& s) {
+        const bool on = s.mode != wsm::runtime::ShareMode::Off;
+        share.set_policy(wsm::runtime::SharePolicy(s));
+        share.set_enabled(on);
+        streamer.set_share(share.guest_url(), on);
+    };
+    streamer.set_share_paths([&](const std::wstring& p) { return share.shared_path_of(p); }, wsm::runtime::notify_not_shared);
     {
         std::string serr;
-        bool on = !std::filesystem::exists(share_off_file);
-        share.set_enabled(on);
-        if (share.start(serr)) streamer.set_share(share.guest_url(), on);
+        const auto settings = wsm::runtime::load_share_settings(wsm_root);
+        share.set_policy(wsm::runtime::SharePolicy(settings));
+        share.set_enabled(settings.mode != wsm::runtime::ShareMode::Off);
+        if (share.start(serr)) streamer.set_share(share.guest_url(), share.enabled());
         else std::fprintf(stderr, "[wsmd] Windows drives not shared: %s\n", serr.c_str());
     }
 
@@ -1255,18 +1265,11 @@ int main() {
             resp = http_response(200, "OK", read_file_text(ui_dir + "\\app.js"), "application/javascript; charset=utf-8");
         } else if (method == "GET" && path == "/api/health") {
             resp = http_response(200, "OK", "{\"status\":\"ok\",\"version\":\"0.1.0\",\"service\":\"wsmd\"}");
-        } else if (method == "GET" && path == "/api/share") {
-            resp = http_response(200, "OK", std::string("{\"enabled\":") + (share.enabled() ? "true" : "false") +
-                                 ",\"mac_path\":\"~/Windows\"}");
-        } else if (method == "POST" && path == "/api/share") {
-            // Body "on" / "off": the Windows drives in Mac apps.
-            bool on = extract_http_body(req).find("on") != std::string::npos;
-            std::error_code rec;
-            if (on) std::filesystem::remove(share_off_file, rec);
-            else std::ofstream(share_off_file) << "off\n";
-            share.set_enabled(on);
-            streamer.set_share(share.guest_url(), on);
-            resp = http_response(200, "OK", std::string("{\"ok\":true,\"enabled\":") + (on ? "true" : "false") + "}");
+        } else if (int share_status = 0; path.rfind("/api/share", 0) == 0 &&
+                   wsm::runtime::handle_share_api(share_api, method, path, extract_http_body(req), share_status, resp)) {
+            // /api/share...: what macOS sees of Windows (share_settings.hpp).
+            resp = http_response(share_status, share_status == 200 ? "OK" : share_status == 400 ? "Bad Request"
+                                 : share_status == 403 ? "Forbidden" : share_status == 404 ? "Not Found" : "Internal Server Error", resp);
         } else if (method == "GET" && path == "/api/system/storage") {
             // Follow links: the runtime's disk may live on another drive than WSM itself.
             std::string where = wsm_root;

@@ -366,6 +366,33 @@ int main() {
         c.on_left_button(7, false, 1, 1);
         Sleep(100);
         CHECK(drags.load() == 1);
+
+        // A file picked up and put back where it was: the release is at the press point, but the
+        // pointer went far meanwhile, so the count is read again and the next gesture that
+        // leaves the window doesn't take those files.
+        CHECK(wait_for([&] { return c.baseline() == 6; }));
+        CHECK(!c.on_left_button(7, true, 40, 40));
+        { std::lock_guard<std::mutex> lk(m); count = 7; }
+        CHECK(!c.on_move(200, 200) && !c.on_move(40, 40));
+        CHECK(!c.on_left_button(7, false, 40, 40));
+        CHECK(wait_for([&] { return c.baseline() == 7; }));
+        CHECK(!c.on_left_button(7, true, 40, 40));
+        c.on_pointer_left(7);
+        Sleep(150);
+        CHECK(drags.load() == 1);
+        c.on_left_button(7, false, 40, 40);
+
+        // A release that never arrives (the window closed mid-drag): the next press doesn't
+        // trust the old count.
+        CHECK(wait_for([&] { return c.baseline() == 7; }));
+        CHECK(!c.on_left_button(7, true, 60, 60));
+        { std::lock_guard<std::mutex> lk(m); count = 8; }   // that press started a drag
+        CHECK(!c.on_left_button(7, true, 60, 60));          // its release was never seen
+        c.on_pointer_left(7);
+        Sleep(150);
+        CHECK(drags.load() == 1);
+        c.on_left_button(7, false, 60, 60);
+        CHECK(wait_for([&] { return c.baseline() == 8; }));
     }
 
     // ---------------------------------------------------------------- the OLE data object

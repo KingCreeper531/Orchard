@@ -10,7 +10,10 @@ namespace wsm::runtime {
 void WindowStreamer::start_drag_out() {
     if (drag_out_ || !drag_out_enabled(root_)) return;
     DragOutController::Hooks h;
-    h.quick = [this](const std::string& cmd, std::string* out, uint32_t timeout_ms) { return quick(cmd, out, timeout_ms); };
+    // Not while macOS isn't up: every click would wait for an ssh connect.
+    h.quick = [this](const std::string& cmd, std::string* out, uint32_t timeout_ms) {
+        return watching_.load() ? quick(cmd, out, timeout_ms) : -1;
+    };
     h.copy_from_guest = [this](const std::string& remote, const std::string& local) { return copy_from_guest(remote, local); };
     // The share as it is right now: what it serves, nothing while sharing is off.
     h.shared_path = [this](const std::wstring& path) {

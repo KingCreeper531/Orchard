@@ -305,7 +305,9 @@ int remove_launcher_shortcuts_in(const std::vector<std::filesystem::path>& dirs,
 
 void remove_windows_shell_integration() {
     const std::wstring launcher = launcher_exe_path();
-    auto lower = [](std::wstring s) { for (auto& c : s) c = static_cast<wchar_t>(towlower(c)); return s; };
+    // Without our own path, a bare "wsmlaunch.exe" would match every WSM installation's entries.
+    if (!std::filesystem::path(launcher).is_absolute()) return;
+    auto lower =[](std::wstring s) { for (auto& c : s) c = static_cast<wchar_t>(towlower(c)); return s; };
     auto read = [](const std::wstring& key, const wchar_t* name) {
         wchar_t value[4096]{}; DWORD size = sizeof(value);
         return RegGetValueW(HKEY_CURRENT_USER, key.c_str(), name, RRF_RT_REG_SZ, nullptr, value, &size) == ERROR_SUCCESS

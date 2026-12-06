@@ -97,15 +97,16 @@ int selection(const fs::path& base, const fs::path& parent) {
     CHECK(!select_runtime_storage(other_root, base / "refused", error, kRoomy));
     CHECK(fs::exists(other_root / "runtime/reims-ctl/vms/existing.qcow2"));
     CHECK(!select_runtime_storage(base / "unsafe", base / "unsafe/cache/tmp/child", error, kRoomy));
-    // Exercise a genuinely different volume, rather than only two folders on the same drive. This
-    // writes to that drive's root, so it stays limited to drives that really have the room.
+    // Exercise a genuinely different volume, rather than only two folders on the same drive. Space is
+    // injected (only a few bytes are written), so any fixed second drive takes part; DVD and network
+    // drives are skipped because they may be read-only.
     for (auto drive : {"D:\\", "E:\\"}) {
         std::error_code ec;
-        if (!fs::exists(drive, ec) || fs::space(drive, ec).available < 59700000000ull || ec || fs::path(drive).root_name() == parent.root_name()) continue;
+        if (GetDriveTypeA(drive) != DRIVE_FIXED || !fs::exists(drive, ec) || ec || fs::path(drive).root_name() == parent.root_name()) continue;
         const auto external = fs::path(drive) / ("WSM-Storage-Test-" + std::to_string(GetCurrentProcessId()));
         CHECK(!fs::exists(external));
         const auto cross_root = base / "cross-volume";
-        if (!select_runtime_storage(cross_root, external, error)) { std::cerr << error; return __LINE__; }
+        if (!select_runtime_storage(cross_root, external, error, kRoomy)) { std::cerr << error; return __LINE__; }
         std::ofstream(cross_root / "runtime/reims-ctl/vms/cross-volume.txt") << "cross-volume";
         CHECK(fs::exists(external / "vms/cross-volume.txt"));
         for (auto suffix : kStorageLinks) CHECK(RemoveDirectoryW((cross_root / suffix).c_str()));

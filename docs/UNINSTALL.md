@@ -3,10 +3,10 @@
 WSM installs per user, without administrator rights. Uninstall it from **Settings → Apps → Installed apps → WSM**
 (or *Add or remove programs*). The uninstaller:
 
-1. Asks whether to **keep** your macOS runtime, Mac apps and settings, or **delete everything**. It defaults to
-   keeping them. If you keep them, reinstalling WSM into the same folder continues where you left off.
-2. If macOS is still running, asks before stopping it. Stopping it this way is like pulling the plug, so save your
+1. If macOS is still running, asks before stopping it. Stopping it this way is like pulling the plug, so save your
    work in Mac apps and shut macOS down in WSM first.
+2. Asks whether to **keep** your macOS runtime, Mac apps and settings, or **delete everything**. It defaults to
+   keeping them. If you keep them, reinstalling WSM into the same folder continues where you left off.
 3. Closes WSM Manager, its background service (`wsmd.exe`) and the runtime processes of this installation.
 4. Removes WSM's program files, its Start menu and Desktop shortcuts, every Mac app's Start menu and Desktop
    shortcut, the `.dmg`/`.pkg`/`.app` file associations and the "start when I sign in" entry. It does this in
@@ -14,7 +14,7 @@ WSM installs per user, without administrator rights. Uninstall it from **Setting
 5. With **delete everything** it also removes all of WSM's data folders listed below. That includes the folders on
    another drive that you chose with **Choose storage location**.
 
-A silent uninstall (`unins000.exe /VERYSILENT`, used for example by `winget uninstall`) keeps the data. Add
+A silent uninstall (`unins000.exe /SILENT` or `/VERYSILENT`) stops macOS without asking and keeps the data. Add
 `/REMOVEDATA` to delete it too:
 
 ```

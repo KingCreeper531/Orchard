@@ -39,10 +39,17 @@ $stage = Join-Path $root "dist\WSM-$Version-win64"
 $zip   = Join-Path $root "dist\WSM-$Version-win64.zip"
 $strip = Join-Path $root "toolchains\msys64\clang64\bin\llvm-strip.exe"
 if (-not $BinDir) {
-    # Where build.ps1 puts the programs (a deep checkout builds under %LOCALAPPDATA%).
-    $BinDir = @((Join-Path $root 'build\native\bin\Release'), (Join-Path $env:LOCALAPPDATA 'WSM-build\native\bin\Release'),
-                (Join-Path $root 'build\native\bin')) | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'wsmd.exe') } | Select-Object -First 1
-    if (-not $BinDir) { throw 'No build found: run .\build.ps1 first, or pass -BinDir' }
+    # Where build.ps1 puts this checkout's build (the same rule: a deep checkout builds under
+    # %LOCALAPPDATA%), and only if that build really is of this checkout.
+    $buildDir = Join-Path $root 'build\native'
+    if ($buildDir.Length -gt 110) { $buildDir = Join-Path $env:LOCALAPPDATA 'WSM-build\native' }
+    $BinDir = Join-Path $buildDir 'bin\Release'
+    if (-not (Test-Path -LiteralPath (Join-Path $BinDir 'wsmd.exe'))) { throw "No build in ${BinDir}: run .\build.ps1 first, or pass -BinDir" }
+    $cache = Join-Path $buildDir 'CMakeCache.txt'
+    $source = if (Test-Path -LiteralPath $cache) { (Select-String -LiteralPath $cache -Pattern '^CMAKE_HOME_DIRECTORY:INTERNAL=(.*)$').Matches.Groups[1].Value } else { '' }
+    if (-not $source -or [IO.Path]::GetFullPath($source.Replace('/', '\')).TrimEnd('\') -ne [IO.Path]::GetFullPath($root).TrimEnd('\')) {
+        throw "$buildDir was built from another folder ($source). Run .\build.ps1 here, or pass -BinDir."
+    }
 }
 
 function Copy-Dir($from, $to, [string[]]$excludeFiles = @(), [string[]]$excludeDirs = @()) {
@@ -114,12 +121,14 @@ foreach ($l in @(@('upstream\reims-vgpu\LICENSE', 'LICENSE-reims-vgpu.txt'), @('
 }
 foreach ($l in Get-ChildItem $qemu -File -Filter 'COPYING*' -ErrorAction SilentlyContinue) { Copy-Item $l.FullName "$stage\licenses\QEMU-$($l.Name).txt" }
 foreach ($l in @('edk2-licenses.txt')) { $p = Join-Path $qemu "share\$l"; if (Test-Path $p) { Copy-Item $p "$stage\licenses\$l" } }
-if ($QemuDir -and (Test-Path (Join-Path $PSScriptRoot 'patches\QEMU-SOURCES.txt'))) {
+# QEMU's source and patch notes (GPL) must describe the QEMU shipped: one set, never a mix. QEMU
+# from an installed release comes with that release's own notes.
+$installPatches = Join-Path $runtimeRoot 'licenses\qemu-patches'
+if ($FromInstall -and (Test-Path -LiteralPath $installPatches)) {
+    Copy-Dir $installPatches "$stage\licenses\qemu-patches"
+} elseif ($QemuDir -and (Test-Path (Join-Path $PSScriptRoot 'patches\QEMU-SOURCES.txt'))) {
+    if ($FromInstall) { Write-Warning "$FromInstall has no licenses\qemu-patches: shipping this checkout's QEMU notes; check they match its QEMU" }
     Copy-Dir (Join-Path $PSScriptRoot 'patches') "$stage\licenses\qemu-patches"
-}
-# QEMU from an installed release: ship that release's own QEMU source and patch notes with it (GPL).
-if ($FromInstall -and (Test-Path -LiteralPath (Join-Path $runtimeRoot 'licenses\qemu-patches'))) {
-    Copy-Dir (Join-Path $runtimeRoot 'licenses\qemu-patches') "$stage\licenses\qemu-patches"
 }
 
 # 5. Nothing personal may be in the package.

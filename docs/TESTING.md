@@ -153,6 +153,34 @@ These are written but have **never run against macOS**. Each is off unless its f
 `experimental-notifications`, `experimental-drag-out`. Delete the file to turn it off again. Steps for each are
 below; if one misbehaves, turn it off and write down what happened.
 
+### Covered windows (`experimental-covered-windows`)
+
+macOS captures windows that another app's window covers (up to 4, about 3 images a second each) and sends
+them as JPEG; WSM uses them only for the covered parts. Log: `<WSM>\logs\window-stream.log`.
+
+| # | Do | Expect / write down |
+|---|----|--------|
+| C.1 | Turn it on, open two Mac apps, move one window partly over the other | The log says the capture is on, then "first image from macOS", **or** one "can't capture (reason)": write the reason down |
+| C.2 | Reason `unavailable` | macOS 26 no longer offers the capture call to scripts; this approach can't work. Stop here |
+| C.3 | Reason `no-screen-recording-permission` or `blank-image` | In the Mac desktop window: System Settings → Privacy & Security → Screen Recording. Write down which entry appears (osascript? sshd?), allow it, restart WSM |
+| C.4 | With it working: watch the covered part of the back window while its content changes (e.g. a clock, a video) | The covered part shows the real content and updates, instead of old or flat-coloured pixels |
+| C.5 | Look closely where real and captured pixels meet, at rounded corners, at a window partly off screen, and while resizing a covered window | Write down colour seams, blur, black corners |
+| C.6 | Leave 2–4 covered windows for 10+ minutes; watch macOS's Activity Monitor (osascript memory, CPU) and how typing feels | Memory stays flat, windows keep updating. If the window list stops updating, turn it off and note it |
+
+### Notifications (`experimental-notifications`)
+
+WSM reads macOS's notification database about once a second and shows new notifications as Windows
+notifications (plain text, at most 5 per 10 seconds, the rest summed up). Log: `<WSM>\logs\notifications.log`.
+
+| # | Do | Expect / write down |
+|---|----|--------|
+| N.1 | Turn it on; in Mac Terminal run `osascript -e 'display notification "hello" with title "WSM test"'` | A Windows notification "WSM test / hello" |
+| N.2 | If nothing appears, read the log | Write down the line. "Full Disk Access" means: Mac System Settings → General → Sharing → Remote Login (i) → **Allow full disk access for remote users** on, restart WSM, try again |
+| N.3 | Still nothing: in Mac Terminal, `ls ~/Library/Group\ Containers/group.com.apple.usernoted/db2/` | Write down whether `db` exists (macOS 26 may keep it elsewhere, or record nothing while WSM keeps Notification Center's popups off) |
+| N.4 | A notification from a Mac app you added to WSM (e.g. a Calendar or Reminders alert) | Shown under that app's name and icon; clicking it brings the app forward |
+| N.5 | Run the N.1 command 10 times quickly | 5 notifications, then one "N more Mac notifications" |
+| N.6 | While it runs, use Mac apps normally | Windows still move and update as before |
+
 <!-- EXPERIMENTAL-STEPS -->
 
 ## 9. Our own installer and uninstall (last)

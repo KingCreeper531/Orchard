@@ -5,11 +5,13 @@
 #include "wsm/services.hpp"
 #include "wsm/app_registry.hpp"
 #include "wsm/shell_integration.hpp"
+#include "wsm/runtime_storage.hpp"
 #include "wsm/paths.hpp"
 
 #include <windows.h>
 #include <tlhelp32.h>
 #include <shlobj.h>
+#include <shellapi.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -232,6 +234,73 @@ int main(int argc, char** argv) {
         wsm::runtime::create_app_start_menu_shortcut(info.name, info.id, ico_out, lnk);
         std::cout << "Registered & ready to launch: " << info.name << " (" << info.id << ")\n";
         return 0;
+    }
+
+    if (cmd == "uninstall-cleanup" && argc >= 3) {
+        // Run by the uninstaller from <app>\bin before it removes the program files (#85). Always:
+        // this installation's app shortcuts, file associations and start entry. With --remove-data
+        // also its macOS runtime and every WSM folder, including the ones a "Choose storage location"
+        // junction points to on another drive. Anything left is listed in %TEMP%\WSM-uninstall.txt.
+        namespace fs = std::filesystem;
+        int wargc = 0;
+        LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+        if (!wargv || wargc < 3) return 1;
+        std::error_code ec;
+        const fs::path root = fs::absolute(fs::path(wargv[2]), ec).lexically_normal();
+        bool remove_data = false;
+        for (int i = 3; i < wargc; ++i) remove_data = remove_data || _wcsicmp(wargv[i], L"--remove-data") == 0;
+        LocalFree(wargv);
+        // Only ever this installation: the root has to be the folder whose bin\ holds this program.
+        wchar_t self[32768]{};
+        GetModuleFileNameW(nullptr, self, 32768);
+        if (!fs::equivalent(fs::path(self).parent_path().parent_path(), root, ec) || ec) {
+            std::cerr << "uninstall-cleanup: the folder isn't this WSM installation\n";
+            return 1;
+        }
+        wsm::runtime::remove_windows_shell_integration();
+        if (!remove_data) return 0;
+
+        wchar_t local_buf[MAX_PATH]{}, temp_buf[MAX_PATH]{};
+        const DWORD local_len = GetEnvironmentVariableW(L"LOCALAPPDATA", local_buf, MAX_PATH);
+        const DWORD temp_len = GetTempPathW(MAX_PATH, temp_buf);
+        const fs::path local = local_len && local_len < MAX_PATH ? fs::path(local_buf) / L"WSM" : fs::path();
+        const fs::path temp = temp_len && temp_len < MAX_PATH ? fs::path(temp_buf) : fs::path();
+        auto read_bytes = [](const fs::path& p) {
+            std::ifstream f(p, std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(f), {});
+        };
+        if (!local.empty()) {
+            // The protected copy of this runtime's SSH key (ssh_private_key.hpp), found by its contents.
+            const auto key = read_bytes(root / "runtime" / "config" / "guest" / "id_ed25519");
+            for (fs::directory_iterator it(local / L"ssh", ec), end; !key.empty() && !ec && it != end; it.increment(ec))
+                if (read_bytes(it->path() / L"id_ed25519") == key) wsm::runtime::remove_tree_no_follow(it->path());
+            std::string pointed = read_bytes(local / L"root.txt");
+            while (!pointed.empty() && (pointed.back() == '\n' || pointed.back() == '\r' || pointed.back() == ' ')) pointed.pop_back();
+            std::error_code rec;
+            if (!pointed.empty() && fs::equivalent(fs::u8path(pointed), root, rec)) fs::remove(local / L"root.txt", rec);
+            fs::remove(local / L"ssh", rec);   // each only if empty
+            fs::remove(local, rec);
+        }
+        std::vector<fs::path> kept;
+        std::string error;
+        const bool ok = wsm::runtime::remove_runtime_data(root, kept, error);
+        if (!temp.empty()) {
+            wsm::runtime::remove_tree_no_follow(temp / L"WSM-Update");
+            wsm::runtime::remove_tree_no_follow(temp / L"wsm_stream_frame.ppm");
+            const fs::path report = temp / L"WSM-uninstall.txt";
+            std::error_code rec;
+            fs::remove(report, rec);
+            if (!ok || !kept.empty()) {
+                std::ofstream out(report, std::ios::binary);
+                if (!error.empty()) out << error << "\r\n";
+                for (const auto& p : kept) {
+                    const auto u8 = p.u8string();
+                    out << "Kept: " << std::string(reinterpret_cast<const char*>(u8.data()), u8.size()) << "\r\n";
+                }
+                out << "See docs/UNINSTALL.md for every place WSM keeps files.\r\n";
+            }
+        }
+        return ok ? 0 : 2;
     }
 
     if (cmd == "register-shell") {

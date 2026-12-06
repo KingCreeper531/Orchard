@@ -15,11 +15,14 @@
 #include "wsm/ssh_port.hpp"
 #include "wsm/drive_kind.hpp"
 #include "wsm/vm_guest_detect.hpp"
+#include "wsm/setup_checks.hpp"
 
 #include <windows.h>
+#include <intrin.h>
 
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
@@ -331,7 +334,8 @@ uint64_t Provisioner::disk_bytes() const {
 
 bool Provisioner::screen_dump(std::vector<uint8_t>& rgb, int& w, int& h) const {
     std::string ppm = root_ + "\\cache\\tmp\\prov_screen.ppm", err;
-    fs::create_directories(root_ + "\\cache\\tmp");
+    std::error_code ec;
+    fs::create_directories(root_ + "\\cache\\tmp", ec);   // may be a junction to a missing drive (#148)
     if (!wsm::core::QmpUnixClient(vm_dir_ + "\\qmp.sock").capture_screendump_ppm(ppm, err)) return false;
     std::ifstream f(ppm, std::ios::binary);
     std::string magic; int maxv = 0;
@@ -1476,6 +1480,8 @@ bool Provisioner::step_finish() {
 
 bool Provisioner::begin(bool license_accepted, std::string& err) {
     if (!license_accepted) { err = "Apple's license must be accepted before macOS can be installed."; return false; }
+    // Storage on a drive that is gone: reims-ctl would fail somewhere inside with an unclear error.
+    if (const auto storage = check_runtime_storage(root_); !storage.ok) { err = storage.message; return false; }
     if (running_.exchange(true)) { err = "Setup is already running."; return false; }
     fs::create_directories(root_ + "\\runtime\\config");
     SYSTEMTIME st; GetLocalTime(&st);
@@ -1590,6 +1596,78 @@ void Provisioner::run() {
     if (!step_wait_first_boot()) return;
     if (!step_first_boot_setup()) return;
     step_finish();
+}
+
+// ---------------------------------------------------------------- pre-checks
+
+std::string Provisioner::checks_json(const ProvPlan& p) const {
+    std::vector<SetupCheck> checks;
+    // The same checks run() makes once Install is pressed, shown before it is.
+    if (!p.whpx_ready) checks.push_back({"virtualization", "fail", "Virtualization", p.whpx_problem});
+    else if (p.emulated)
+        checks.push_back({"virtualization", "warn", "Virtualization", "This PC has an ARM processor. Windows can't run Intel "
+                          "macOS directly on it, so WSM emulates the processor: setup takes several hours and apps run several "
+                          "times slower than on an Intel or AMD PC."});
+    else checks.push_back({"virtualization", "ok", "Virtualization", "Windows Hypervisor Platform is ready"});
+    const auto gpu = wsm::core::probe_primary_gpu();
+    if (!gpu.vulkan_supported) checks.push_back({"graphics", "fail", "Graphics", start_failure_text("Unable to find a Vulkan driver", "")});
+    else checks.push_back({"graphics", "ok", "Graphics", gpu.name + " (Vulkan " + std::to_string(gpu.vulkan_api_major) + "." +
+                           std::to_string(gpu.vulkan_api_minor) + ")"});
+    if (!ssh_tools_available()) checks.push_back({"openssh", "fail", "OpenSSH Client", ssh_tools_missing_message()});
+    ULONGLONG installed_kb = 0;
+    MEMORYSTATUSEX memory{}; memory.dwLength = sizeof(memory);
+    uint64_t installed = GetPhysicallyInstalledSystemMemory(&installed_kb) ? installed_kb * 1024ull
+                       : GlobalMemoryStatusEx(&memory) ? memory.ullTotalPhys : 0;
+    checks.push_back(memory_check(installed));
+    {
+        int regs[4] = {};
+        char vendor[13] = {};
+        __cpuid(regs, 0);
+        std::memcpy(vendor, &regs[1], 4); std::memcpy(vendor + 4, &regs[3], 4); std::memcpy(vendor + 8, &regs[2], 4);
+        std::string brand;
+        __cpuid(regs, 0x80000000);
+        if (static_cast<unsigned>(regs[0]) >= 0x80000004u) {
+            char text[49] = {};
+            for (int i = 0; i < 3; ++i) { __cpuid(regs, 0x80000002 + i); std::memcpy(text + 16 * i, regs, 16); }
+            brand = text;
+            brand.erase(0, brand.find_first_not_of(' '));
+            while (!brand.empty() && brand.back() == ' ') brand.pop_back();
+        }
+        checks.push_back(processor_check(vendor, brand, p.emulated));
+    }
+    const auto storage = check_runtime_storage(root_);
+    if (!storage.ok) {
+        checks.push_back({"storage", "fail", "Storage location", storage.message});
+    } else {
+        const auto location = runtime_storage_path(root_);
+        const auto shown = location.u8string();
+        checks.push_back({"storage", "ok", "Storage location", std::string(reinterpret_cast<const char*>(shown.data()), shown.size())});
+        char gb_free[32], gb_needed[32];
+        snprintf(gb_free, sizeof(gb_free), "%.1f GB", static_cast<double>(p.free_bytes) / 1e9);
+        snprintf(gb_needed, sizeof(gb_needed), "%.0f GB", static_cast<double>(p.disk_needed_bytes) / 1e9);
+        if (p.free_bytes < p.disk_needed_bytes)
+            checks.push_back({"space", "fail", "Free space", "There isn't enough free space on " + p.drive + ": setup needs about " +
+                              gb_needed + " and " + gb_free + " is free. Free some space or choose another storage location."});
+        else checks.push_back({"space", "ok", "Free space", std::string(gb_free) + " free on " + p.drive});
+        // The volume the runtime's files will be written to (a chosen folder may be on another drive).
+        wchar_t volume[MAX_PATH] = {}, file_system[MAX_PATH] = {};
+        std::error_code ec;
+        const auto probe = fs::exists(location, ec) ? location : fs::path(root_);
+        if (GetVolumePathNameW(probe.c_str(), volume, MAX_PATH)) {
+            std::string fs_name;
+            if (GetVolumeInformationW(volume, nullptr, 0, nullptr, nullptr, nullptr, file_system, MAX_PATH))
+                fs_name = fs::path(file_system).string();
+            for (auto& check : drive_checks(p.drive, fs_name, GetDriveTypeW(volume) == DRIVE_REMOVABLE))
+                checks.push_back(std::move(check));
+        }
+    }
+    std::ostringstream o;
+    o << '[';
+    for (size_t i = 0; i < checks.size(); ++i)
+        o << (i ? "," : "") << "{\"id\":\"" << esc(checks[i].id) << "\",\"level\":\"" << esc(checks[i].level)
+          << "\",\"title\":\"" << esc(checks[i].title) << "\",\"detail\":\"" << esc(checks[i].detail) << "\"}";
+    o << ']';
+    return o.str();
 }
 
 } // namespace wsm::runtime

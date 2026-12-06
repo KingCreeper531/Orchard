@@ -454,6 +454,7 @@ struct ProvisionState {
 
     std::string to_json() {
         std::lock_guard<std::mutex> lock(mutex);
+        std::error_code vm_ec;   // vms may be a junction to a missing drive (#148)
         std::ostringstream oss;
         oss << "{\"running\":" << (running ? "true" : "false")
             << ",\"stage\":\"" << json_escape_str(stage) << "\""
@@ -461,7 +462,7 @@ struct ProvisionState {
             << ",\"exit_code\":" << exit_code
             << ",\"reims_ctl_ready\":" << (std::filesystem::exists(wsm::core::resolve_wsm_root() + "\\cache\\cargo\\bin\\reims-ctl.exe") ? "true" : "false")
             << ",\"qemu_ready\":" << (std::filesystem::exists(wsm::core::resolve_wsm_root() + "\\runtime\\reims-ctl\\qemu\\current\\bin\\qemu-system-x86_64.exe") ? "true" : "false")
-            << ",\"vm_exists\":" << (std::filesystem::exists(wsm::core::resolve_wsm_root() + "\\runtime\\reims-ctl\\vms\\wsm-default\\vm.toml") ? "true" : "false")
+            << ",\"vm_exists\":" << (std::filesystem::exists(wsm::core::resolve_wsm_root() + "\\runtime\\reims-ctl\\vms\\wsm-default\\vm.toml", vm_ec) ? "true" : "false")
             << ",\"logs\":[";
         for (size_t i = 0; i < logs.size(); ++i) {
             oss << "\"" << json_escape_str(logs[i]) << "\"" << (i + 1 < logs.size() ? "," : "");
@@ -592,6 +593,9 @@ int main() {
     wsm::services::SharedFolderManager shared_folders;
     wsm::runtime::AppRegistry apps(wsm_root + "\\runtime\\config\\apps.json");
     apps.load();
+    // Storage on a drive that is gone (#148): keep running; the Manager offers a reset.
+    if (const auto storage = wsm::runtime::check_runtime_storage(wsm_root); !storage.ok)
+        std::cerr << "[wsmd] " << storage.message << "\n";
 
     wsm::runtime::GuestBridge guest_bridge(compositor, clipboard, audio);
     // Mac app windows on the Windows desktop (window list over SSH, pixels and input over QMP).
@@ -1147,8 +1151,24 @@ int main() {
               << ",\"fast_drive_kind\":\"" << p.fast_drive_kind << "\""
               << ",\"fast_drive_free\":" << p.fast_drive_free
               << ",\"storage_path\":\"" << json_escape_str(std::string(reinterpret_cast<const char*>(storage_utf8.data()), storage_utf8.size())) << "\""
+              << ",\"checks\":" << provisioner.checks_json(p)
               << ",\"minutes\":" << p.minutes << "}";
             resp = http_response(200, "OK", o.str());
+        } else if ((method == "GET" && path == "/api/storage/health") || (method == "POST" && path == "/api/storage/reset")) {
+            // Storage chosen on a drive that is gone (#148): say so, and put it back to the default on request.
+            std::string error;
+            if (method == "POST") {
+                std::error_code sec;
+                if (provisioner.busy() || runtime.status().pid || std::filesystem::exists(wsm_root + "\\runtime\\config\\setup-running", sec))
+                    error = "Stop setup and macOS before resetting the storage location.";
+                else wsm::runtime::reset_runtime_storage(wsm_root, error);
+            }
+            const auto health = wsm::runtime::check_runtime_storage(wsm_root);
+            const auto where = health.location.u8string();
+            resp = http_response(error.empty() ? 200 : 409, error.empty() ? "OK" : "Conflict",
+                std::string("{\"ok\":") + (health.ok ? "true" : "false") + ",\"drive_missing\":" + (health.drive_missing ? "true" : "false") +
+                ",\"location\":\"" + json_escape_str(std::string(reinterpret_cast<const char*>(where.data()), where.size())) +
+                "\",\"message\":\"" + json_escape_str(health.message) + "\",\"error\":\"" + json_escape_str(error) + "\"}");
         } else if (method == "POST" && path == "/api/setup/storage") {
             std::string error;
             if (provisioner.busy() || runtime.status().pid || std::filesystem::exists(wsm_root + "\\runtime\\config\\setup-running")) {

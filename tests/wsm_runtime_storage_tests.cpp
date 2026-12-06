@@ -128,6 +128,9 @@ int dangling(const fs::path& base) {
     fs::remove_all(target);   // the drive's folders vanish
     const auto health = check_runtime_storage(root);
     CHECK(!health.ok && !health.drive_missing && !health.message.empty());
+    // The drive is readable and the folders aren't on it: really gone, so no "Check again".
+    CHECK(health.problem == StorageProblem::FoldersMissing && !health.retry_first);
+    CHECK(health.message.find("moved or deleted") != std::string::npos);
     CHECK(health.unreachable.size() == 4);   // three links and the chosen folder
     // What used to end wsmd at start (WindowStreamer::start) and in every status poll.
     std::error_code ec;
@@ -166,8 +169,61 @@ int dangling(const fs::path& base) {
         CHECK(make_junction(unplugged / "runtime/reims-ctl/vms", std::wstring(1, letter) + L":\\WSM-Runtime\\vms"));
         const auto h = check_runtime_storage(unplugged);
         CHECK(!h.ok && h.drive_missing && h.message.find("isn't connected") != std::string::npos);
+        CHECK(h.problem == StorageProblem::DriveMissing && h.retry_first && h.message.find("Check again") != std::string::npos);
         drop_links(unplugged);
     }
+    return 0;
+}
+
+// Why storage can't be opened decides the advice: only folders that are really gone point at a
+// reset. A locked or not-ready drive (injected: no such hardware here) says unlock and check again.
+int classification(const fs::path& base) {
+    // The real probe, on states this PC can produce.
+    const auto here = base / "probe";
+    fs::create_directories(here);
+    std::ofstream(here / "file.txt") << "x";
+    CHECK(probe_storage_target(here) == StorageTarget::Found);
+    CHECK(probe_storage_target(here / "gone") == StorageTarget::NotFound);
+    CHECK(probe_storage_target(here / "gone/deeper") == StorageTarget::NotFound);
+    CHECK(probe_storage_target(here / "file.txt") == StorageTarget::Unreadable);   // there, but not a folder
+    if (const wchar_t letter = missing_drive())
+        CHECK(probe_storage_target(std::wstring(1, letter) + L":\\WSM-Runtime\\vms") == StorageTarget::DriveMissing);
+
+    const auto root = base / "classified-app", storage = base / "classified-storage";
+    std::string error;
+    CHECK(select_runtime_storage(root, storage, error, kRoomy));
+    // Healthy storage never asks the probe, whatever it would say.
+    CHECK(check_runtime_storage(root, [](const fs::path&) { return StorageTarget::DriveMissing; }).ok);
+    fs::remove_all(storage);
+    const auto as = [&](StorageTarget state) { return check_runtime_storage(root, [=](const fs::path&) { return state; }); };
+
+    auto h = as(StorageTarget::DriveUnavailable);   // BitLocker-locked, not ready, offline share
+    CHECK(!h.ok && h.problem == StorageProblem::DriveUnavailable && h.retry_first && !h.drive_missing);
+    CHECK(h.message.find("can't be read right now") != std::string::npos && h.message.find("Check again") != std::string::npos);
+    CHECK(h.message.find("moved or deleted") == std::string::npos);
+    CHECK(std::string(storage_problem_id(h.problem)) == "drive_unavailable");
+    h = as(StorageTarget::Unreadable);   // e.g. access denied on the folder itself
+    CHECK(h.problem == StorageProblem::DriveUnavailable && h.retry_first);
+    h = as(StorageTarget::Found);        // opens now: the link is what's broken, not the data
+    CHECK(h.problem == StorageProblem::DriveUnavailable && h.retry_first);
+    h = as(StorageTarget::DriveMissing);
+    CHECK(h.problem == StorageProblem::DriveMissing && h.drive_missing && h.retry_first);
+    CHECK(std::string(storage_problem_id(h.problem)) == "drive_missing");
+    h = as(StorageTarget::NotFound);
+    CHECK(h.problem == StorageProblem::FoldersMissing && !h.retry_first && !h.drive_missing);
+    CHECK(std::string(storage_problem_id(h.problem)) == "folders_missing");
+    // Mixed: only the vms junction's target is on a drive that can't be read, everything else reads
+    // as gone. The runtime may come back, so the advice is to check again, not "deleted".
+    const auto vms_target = (storage / "vms").lexically_normal();
+    int asked_vms = 0;
+    h = check_runtime_storage(root, [&](const fs::path& p) {
+        if (_wcsicmp(p.lexically_normal().c_str(), vms_target.c_str()) != 0) return StorageTarget::NotFound;
+        ++asked_vms;
+        return StorageTarget::DriveUnavailable;
+    });
+    CHECK(asked_vms == 1 && h.problem == StorageProblem::DriveUnavailable && h.retry_first);
+    CHECK(std::string(storage_problem_id(StorageProblem::None)).empty());
+    drop_links(root);
     return 0;
 }
 
@@ -251,6 +307,7 @@ int main() {
     fs::create_directories(base);
     int failed = selection(base, parent);
     if (!failed) failed = dangling(base);
+    if (!failed) failed = classification(base);
     if (!failed) failed = removal(base);
     if (!failed) failed = checks();
     // Delete every test junction before recursively cleaning this verified unique test directory.

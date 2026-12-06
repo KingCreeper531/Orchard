@@ -500,14 +500,24 @@ void WindowStreamer::open_dropped_files(uint64_t host_window_id, const std::vect
     GuestWin g;
     if (!lookup(host_window_id, g) || paths.empty()) return;
     bool share_on;
-    { std::lock_guard<std::mutex> lk(share_mu_); share_on = share_on_ && !share_url_.empty(); }
+    std::function<std::wstring(const std::wstring&)> shared_path;
+    std::function<void(const std::vector<std::wstring>&)> not_shared;
+    {
+        std::lock_guard<std::mutex> lk(share_mu_);
+        share_on = share_on_ && !share_url_.empty();
+        shared_path = share_path_;
+        not_shared = share_not_shared_;
+    }
     const std::string bundle = g.bundle;
     std::vector<std::wstring> list = paths;
-    std::thread([this, bundle, list, share_on] {
+    std::thread([this, bundle, list, share_on, shared_path, not_shared] {
         if (share_on) mount_share();
         std::string args;
+        std::vector<std::wstring> outside;   // not in a chosen folder: copied, and the user is told
         for (const auto& w : list) {
-            std::string guest = share_on ? guest_path_of_windows(w) : std::string();
+            const std::wstring served = !share_on ? std::wstring() : shared_path ? shared_path(w) : w;
+            if (share_on && served.empty()) outside.push_back(w);
+            std::string guest = served.empty() ? std::string() : guest_path_of_windows(served);
             if (guest.empty()) {
                 // Not on a shared drive: copy it into the runtime first.
                 const std::wstring name = std::filesystem::path(w).filename().wstring();
@@ -522,6 +532,7 @@ void WindowStreamer::open_dropped_files(uint64_t host_window_id, const std::vect
             }
             args += " " + dq_home(guest);
         }
+        if (!outside.empty() && not_shared) not_shared(outside);
         if (args.empty()) return;
         bool ok_bundle = !bundle.empty();
         for (char c : bundle) if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == '_')) ok_bundle = false;
@@ -557,7 +568,9 @@ void WindowStreamer::mount_share() {
         const std::pair<const char*, std::string> links[] = {{"Windows Desktop", desk}, {"Windows Documents", docs}, {"Windows Downloads", down}};
         for (const auto& [name, target] : links) {
             if (target.empty()) continue;
-            cmd += "[ -d " + dq_home(target) + " ] && ln -sfn " + dq_home(target) + " \"$HOME/" + name + "\"; ";
+            // A link into a folder that is no longer shared goes away.
+            cmd += "if [ -d " + dq_home(target) + " ]; then ln -sfn " + dq_home(target) + " \"$HOME/" + name + "\"; elif [ -L \"$HOME/" +
+                   name + "\" ]; then rm -f \"$HOME/" + name + "\"; fi; ";
         }
         cmd += "if [ ! -e ~/Library/Caches/WSM/.finder-sidebar ]; then "
                "for f in \"$HOME/Windows\" \"$HOME/Windows Desktop\" \"$HOME/Windows Documents\" \"$HOME/Windows Downloads\"; do "

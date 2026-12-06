@@ -40,3 +40,8 @@ if(WSM_TEST_BASH)
         "${CMAKE_CURRENT_SOURCE_DIR}/wsm-stage-installer-tests.sh"
         "${PROJECT_SOURCE_DIR}/src/wsm-guest/provision/wsm-stage-installer.sh")
 endif()
+
+add_executable(wsm_share_tests wsm_share_tests.cpp)
+target_link_libraries(wsm_share_tests PRIVATE wsm-appman)
+add_test(NAME wsm_share_tests COMMAND wsm_share_tests)
+

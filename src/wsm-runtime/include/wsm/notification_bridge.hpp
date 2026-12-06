@@ -100,7 +100,8 @@ class NotificationBridge {
 public:
     // The registered Mac app's name for a bundle id ("" when it isn't one).
     using AppName = std::function<std::string(const std::string& bundle)>;
-    // Bring that (registered) app forward: the user clicked its notification.
+    // Bring that (registered) app forward: the user clicked its notification. Runs on the
+    // bridge's own thread, one at a time, and may block (stop() waits for it to return).
     using Activate = std::function<void(const std::string& bundle)>;
     // WSM's own notification (the tray icon's balloon). False when it couldn't be shown.
     using Balloon = std::function<bool(const std::wstring& title, const std::wstring& text)>;
@@ -116,7 +117,8 @@ public:
     bool attach(WindowStreamer& streamer, AppName app_name, Activate activate);
     // Any time (the tray is created after the streamer starts); {} to clear it.
     void set_balloon(Balloon balloon);
-    // Stops the worker and forgets the balloon and click callbacks.
+    // Stops the worker, waits for a click's activation still running, starts no more, and
+    // detaches every toast's click handler: nothing the bridge started outlives this call.
     void stop();
 
 private:
@@ -141,8 +143,17 @@ private:
 
     std::shared_ptr<Inbox> inbox_;
     AppName app_name_;
-    struct ClickTarget { std::mutex mu; Activate activate; };
+    // Clicks on toasts (WinRT threads) only leave the bundle here; activator_ acts on it.
+    struct ClickTarget {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::string pending;   // the latest click not yet acted on
+        bool stopping = false;
+        void click(const std::string& bundle);
+    };
+    void activate_loop(Activate activate);
     std::shared_ptr<ClickTarget> click_;   // shared with toasts still on screen
+    std::thread activator_;
     std::mutex balloon_mu_;
     Balloon balloon_;
     std::thread worker_;
@@ -159,5 +170,7 @@ bool toast_app_registered(const std::wstring& aumid);
 // One plain-text toast from that app. False when Windows refused it.
 bool show_app_toast(const std::wstring& aumid, const std::wstring& title, const std::wstring& subtitle,
                     const std::wstring& body, std::function<void()> on_click);
+// Revokes the click handlers of the toasts shown so far and lets go of them.
+void forget_app_toasts();
 
 } // namespace wsm::runtime

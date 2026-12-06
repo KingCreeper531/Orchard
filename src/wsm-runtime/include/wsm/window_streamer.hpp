@@ -95,7 +95,9 @@ public:
     // VM view, instead of one window per app. Asked for from the Manager or the tray, opened
     // once macOS is up (menubar_loop), closed by its close button or set_desktop(false).
     static constexpr uint64_t kDesktopId = kIdBase | 0xFFFFFF02u;
-    void set_desktop(bool on) { desktop_wanted_.store(on); }
+    // A request that isn't open yet is dropped when macOS is stopped or put to sleep (wsmd) and
+    // after kDesktopRequestTimeoutMs (runtime_idle.hpp).
+    void set_desktop(bool on);
     bool desktop_wanted() const noexcept { return desktop_wanted_.load(); }
     bool desktop_open() const noexcept { return desktop_on_.load(); }
     // QEMU's VNC server for the runtime's screen (localhost only): -vnc 127.0.0.1:15
@@ -165,6 +167,7 @@ private:
     void vnc_loop();
     void input_loop();
     std::atomic<bool> desktop_wanted_{false}, desktop_on_{false};
+    std::atomic<int64_t> desktop_asked_ms_{0};
     std::mutex dock_mu_;
     void apply_desktop(bool on);
     void desktop_dock();

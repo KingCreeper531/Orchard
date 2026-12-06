@@ -1,6 +1,7 @@
 #include "wsm/child_processes.hpp"
 #include "wsm/window_streamer.hpp"
 #include "wsm/window_viewport.hpp"
+#include "wsm/runtime_idle.hpp"
 #include "wsm/setup_assistant.hpp"
 #include "wsm/ssh_private_key.hpp"
 #include "wsm/ssh_tools.hpp"
@@ -498,8 +499,9 @@ void WindowStreamer::reveal_windows_drives() {
 }
 
 void WindowStreamer::open_dropped_files(uint64_t host_window_id, const std::vector<std::wstring>& paths) {
-    GuestWin g;
-    if (!lookup(host_window_id, g) || paths.empty()) return;
+    GuestWin g;   // the Mac desktop: no app, so files open in their default Mac apps
+    const bool desk = host_window_id == kDesktopId;
+    if ((desk ? !watching_.load() : !lookup(host_window_id, g)) || paths.empty()) return;
     bool share_on;
     std::function<std::wstring(const std::wstring&)> shared_path;
     std::function<void(const std::vector<std::wstring>&)> not_shared;
@@ -2089,6 +2091,8 @@ void WindowStreamer::menubar_loop() {
         } else {
             desktop_lost = 0;
         }
+        if (desktop_request_expired(desktop_wanted_.load(), desktop_on_.load(), desktop_asked_ms_.load(), now_ms()))
+            desktop_wanted_.store(false);
         // The Mac desktop opens once macOS is up and closes when asked. While it is open WSM
         // moves no Mac windows and shows no menu bar strip: the user has the pointer.
         const bool want_desktop = desktop_wanted_.load();
@@ -2163,6 +2167,11 @@ void WindowStreamer::menubar_loop() {
         sync_host_window(b);
         for (auto& [wid, w] : wins_) if (w.menubar_child) sync_host_window(w);
     }
+}
+
+void WindowStreamer::set_desktop(bool on) {
+    desktop_asked_ms_.store(now_ms());
+    desktop_wanted_.store(on);
 }
 
 // Mac desktop mode (#109). The app windows are hidden while it is open, not closed: the desktop

@@ -768,7 +768,7 @@ $("open-desktop").onclick = async () => {
   try {
     const r = await api("/api/stream/desktop", { method: "POST", body: "on" });
     if (r.ok === false) toast(r.error || "The Mac desktop couldn't open.", "bad");
-    else if (!r.open) toast("Opening the Mac desktop…");
+    else if (!r.open) toast("Opening the Mac desktopâ€¦");
   } catch { toast("WSM's background service isn't responding. Close and reopen WSM.", "bad"); }
 };
 

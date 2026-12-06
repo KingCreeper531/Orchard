@@ -56,6 +56,19 @@ int geometry_tests() {
     CHECK(viewport_point(cut, static_cast<int>(pw), static_cast<int>(ph), x, y) && x == 250 && y == 300);
     // Another window of the app 100 x 80 points from the fullscreen one lands at that scale.
     CHECK(approx(cut.x + 100 * viewport_scale(cut, pw), cut.x + 150));
+
+    // #109: the Mac desktop window's first client area. A 1920 x 1080 runtime screen on a 1080p
+    // work area: 85 % of it, aspect kept, centred.
+    auto d = desktop_client_rect({0, 0, 1920, 1040}, 1920, 1080, 1.0f);
+    CHECK(d.bottom - d.top == 884 && std::abs((d.right - d.left) - 1572) <= 1);
+    CHECK(std::abs(d.left - (1920 - d.right)) <= 1 && d.top == 78);
+    // Room to spare: the runtime's screen at the UI scale, no larger.
+    d = desktop_client_rect({0, 0, 2560, 1400}, 1280, 800, 1.0f);
+    CHECK(d.left == 640 && d.top == 300 && d.right == 1920 && d.bottom == 1100);
+    d = desktop_client_rect({100, 50, 2660, 1450}, 1280, 800, 2.0f);   // 2x wouldn't fit: 85 % of the height
+    CHECK(d.bottom - d.top == 1190 && d.right - d.left == 1904 && d.left == 100 + 328 && d.top == 50 + 105);
+    d = desktop_client_rect({0, 0, 1920, 1040}, 0, 0, 1.0f);           // no runtime screen yet
+    CHECK(d.left == 0 && d.top == 0 && d.right == 1920 && d.bottom == 1040);
     return 0;
 }
 
@@ -70,7 +83,13 @@ int main(int argc, char** argv) {
     RootlessCompositor compositor;
     std::atomic<int> pointer_x{-1}, pointer_y{-1}, mouse_presses{0};
     std::atomic<int> last_button{-1}, last_clicks{0};
+    std::atomic<int> desktop_closes{0}, desktop_resizes{0};
     InputCallbacks callbacks;
+    callbacks.on_window_action = [&](const wsm::proto::WindowActionEvent& event) {
+        if (event.window_id != 99) return;
+        if (event.action == static_cast<uint32_t>(wsm::proto::WindowActionKind::Close)) ++desktop_closes;
+        if (event.action == static_cast<uint32_t>(wsm::proto::WindowActionKind::Resize)) ++desktop_resizes;
+    };
     callbacks.on_mouse_move = [&](const wsm::proto::InputMouseMoveEvent& event) { pointer_x = event.x; pointer_y = event.y; };
     callbacks.on_mouse_button = [&](const wsm::proto::InputMouseButtonEvent& event) {
         last_button = event.button; last_clicks = event.clicks;
@@ -145,6 +164,44 @@ int main(int argc, char** argv) {
     SendMessageW(hwnd, WM_NCRBUTTONDOWN, HTCAPTION, MAKELPARAM(original.left + 200, original.top + 15));
     SendMessageW(hwnd, WM_NCRBUTTONUP, HTCAPTION, MAKELPARAM(original.left + 200, original.top + 15));
     CHECK(last_button == 1 && mouse_presses == presses_before + 3);
+
+    // The Mac desktop window (#109): a normal Windows window showing the whole runtime screen,
+    // fitted to whatever size the user gives it, input in runtime screen points.
+    wsm::proto::WindowDescriptor desk{};
+    desk.window_id = 99; desk.visible = 1; desk.style_flags = kStyleScaleToFit; desk.bounds = {0, 0, 1600, 1000};
+    const auto desk_title = title + " desktop";
+    CHECK(compositor.create_or_update_window(desk, desk_title));
+    HWND desk_hwnd = nullptr;
+    for (int i = 0; i < 100 && !desk_hwnd; ++i) { Sleep(10); desk_hwnd = FindWindowA("WsmRootlessWindowClass", desk_title.c_str()); }
+    CHECK(desk_hwnd != nullptr);
+    const LONG desk_style = GetWindowLongW(desk_hwnd, GWL_STYLE);
+    CHECK((desk_style & WS_CAPTION) == WS_CAPTION && (desk_style & WS_THICKFRAME) && !(desk_style & WS_POPUP));
+    RECT desk_client{}; GetClientRect(desk_hwnd, &desk_client);
+    CHECK(std::abs(desk_client.right * 1000 - desk_client.bottom * 1600) <= 1600 * 2);   // opened at the screen's aspect
+    std::vector<uint32_t> desk_pixels(1600 * 1000, 0xff336699);
+    CHECK(compositor.present_bgra_frame(99, 1600, 1000, 1600 * 4, reinterpret_cast<uint8_t*>(desk_pixels.data())));
+    SetWindowPos(desk_hwnd, nullptr, 60, 60, 1100, 420, SWP_NOZORDER | SWP_NOACTIVATE);   // the user makes it wide
+    RECT desk_rect{}; GetWindowRect(desk_hwnd, &desk_rect);
+    GetClientRect(desk_hwnd, &desk_client);
+    CHECK(desktop_resizes == 0);   // its size is the user's, not one for the runtime to take
+    const auto desk_view = window_viewport(desk_client.right, desk_client.bottom, 1600, 1000, true);
+    CHECK(desk_view.x > 20);
+    SendMessageW(desk_hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(desk_client.right / 2, desk_client.bottom / 2));
+    CHECK(std::abs(pointer_x.load() - 800) <= 2 && std::abs(pointer_y.load() - 500) <= 2);
+    SendMessageW(desk_hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(static_cast<int>(desk_view.x + desk_view.width) - 1, 0));
+    CHECK(pointer_x.load() > 1590 && pointer_x.load() <= 1599 && pointer_y.load() == 0);   // the menu bar's corner (~4 points a pixel)
+    const int desk_presses = mouse_presses.load();
+    SendMessageW(desk_hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(3, desk_client.bottom / 2));   // the black bar
+    SendMessageW(desk_hwnd, WM_LBUTTONUP, 0, MAKELPARAM(3, desk_client.bottom / 2));
+    CHECK(mouse_presses == desk_presses);
+    // Runtime geometry updates leave it where the user put it.
+    desk.bounds = {300, 300, 1600, 1000};
+    CHECK(compositor.create_or_update_window(desk, desk_title)); Sleep(100);
+    RECT desk_after{}; GetWindowRect(desk_hwnd, &desk_after); CHECK(same_rect(desk_after, desk_rect));
+    // Its close button closes the desktop (the runtime goes back to app windows).
+    SendMessageW(desk_hwnd, WM_CLOSE, 0, 0);
+    CHECK(desktop_closes == 1);
+    CHECK(compositor.destroy_window(99));
     compositor.stop();
-    std::cout << "PASS: F11/green button fullscreen, Escape restore, input scaling, menus and geometry stability\n";
+    std::cout << "PASS: F11/green button fullscreen, Escape restore, input scaling, menus, geometry stability and the Mac desktop window\n";
 }

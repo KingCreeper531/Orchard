@@ -46,6 +46,12 @@ struct InputCallbacks {
     std::function<void(uint64_t window_id)> on_focus_lost;
 };
 
+// WindowDescriptor::style_flags bit for the Mac desktop window (#109): a normal Windows window
+// (title bar, frame, resizable, maximizable) whose frame is scaled to fit it, aspect kept, on
+// black. Its bounds are the frame's size in runtime points (input maps to those); where it goes
+// and how big it is are up to Windows and the user after it opens.
+constexpr uint32_t kStyleScaleToFit = 1u << 8;
+
 // Translates a Windows VK code to a macOS Carbon/CGKeyCode virtual keycode
 uint32_t vk_to_mac_keycode(uint32_t vk_code) noexcept;
 

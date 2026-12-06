@@ -83,6 +83,13 @@ public:
     uint64_t frames_presented() const noexcept { return frames_.load(); }
 
     static constexpr uint64_t kIdBase = 1ull << 40;
+    // "Mac desktop" (#109): the runtime's whole screen in one resizable Windows window, like a
+    // VM view, instead of one window per app. Asked for from the Manager or the tray, opened
+    // once macOS is up (menubar_loop), closed by its close button or set_desktop(false).
+    static constexpr uint64_t kDesktopId = kIdBase | 0xFFFFFF02u;
+    void set_desktop(bool on) { desktop_wanted_.store(on); }
+    bool desktop_wanted() const noexcept { return desktop_wanted_.load(); }
+    bool desktop_open() const noexcept { return desktop_on_.load(); }
     // QEMU's VNC server for the runtime's screen (localhost only): -vnc 127.0.0.1:15
     static constexpr uint16_t kVncPort = 5915;
     bool vnc_live() const noexcept { return vnc_live_.load(); }
@@ -149,6 +156,10 @@ private:
     std::atomic<bool> setup_unhandled_{false};
     void vnc_loop();
     void input_loop();
+    std::atomic<bool> desktop_wanted_{false}, desktop_on_{false};
+    std::mutex dock_mu_;
+    void apply_desktop(bool on);
+    void desktop_dock();
     void apply_window_list(const std::string& line);
     void sync_host_window(GuestWin& g);
     bool lookup(uint64_t host_id, GuestWin& out) const;

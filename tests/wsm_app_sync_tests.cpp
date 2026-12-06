@@ -121,6 +121,11 @@ int main() {
     CHECK(!runtime_idle_ready(true, true, 0, true, 900000));
     CHECK(!runtime_idle_ready(true, true, 0, false, 180000));
     CHECK(runtime_idle_ready(true, true, 0, false, 180001));
+    // A Mac desktop still waiting for macOS expires after a boot timeout, never once it is open (#109).
+    CHECK(!desktop_request_expired(true, false, 1000, 1000 + kDesktopRequestTimeoutMs));
+    CHECK(desktop_request_expired(true, false, 1000, 1001 + kDesktopRequestTimeoutMs));
+    CHECK(!desktop_request_expired(true, true, 1000, 1000 + 10 * kDesktopRequestTimeoutMs));
+    CHECK(!desktop_request_expired(false, false, 1000, 1000 + 10 * kDesktopRequestTimeoutMs));
     CHECK(!compact_requested("after setup\n"));
     CHECK(compact_requested("asked\n"));
     CHECK(!maintenance_can_shutdown(3, 4, true, 0, false)); // A launch during maintenance cancels shutdown.

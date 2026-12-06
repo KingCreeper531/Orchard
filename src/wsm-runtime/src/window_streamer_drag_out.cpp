@@ -3,6 +3,7 @@
 #include "wsm/drag_out.hpp"
 #include "wsm/window_streamer.hpp"
 
+#include <cctype>
 #include <fstream>
 
 namespace wsm::runtime {
@@ -12,9 +13,14 @@ void WindowStreamer::start_drag_out() {
     DragOutController::Hooks h;
     // Not while macOS isn't up: every click would wait for an ssh connect.
     h.quick = [this](const std::string& cmd, std::string* out, uint32_t timeout_ms) {
-        return watching_.load() ? quick(cmd, out, timeout_ms) : -1;
+        return running_.load() && watching_.load() ? quick(cmd, out, timeout_ms) : -1;
     };
-    h.copy_from_guest = [this](const std::string& remote, const std::string& local) { return copy_from_guest(remote, local); };
+    // `remote_rel` is a name chosen by the controller (hex and digits), never a guest path.
+    h.fetch_command = [this](const std::string& remote_rel) {
+        for (char c : remote_rel)
+            if (!std::isalnum(static_cast<unsigned char>(c)) && c != '/') return std::string();
+        return ssh_base() + "\"cat -- ~/" + remote_rel + "\"";
+    };
     // The share as it is right now: what it serves, nothing while sharing is off.
     h.shared_path = [this](const std::wstring& path) {
         std::function<std::wstring(const std::wstring&)> f;

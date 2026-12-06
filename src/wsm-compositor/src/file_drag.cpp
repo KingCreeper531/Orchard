@@ -154,6 +154,18 @@ HRESULT make_hdrop_data_object(const std::vector<std::wstring>& paths, IDataObje
     return S_OK;
 }
 
+bool drop_is_own_drag(const std::vector<std::wstring>& dropped, const std::vector<std::wstring>& offered,
+                      unsigned long long ended_ms_ago) {
+    if (dropped.empty() || offered.empty() || ended_ms_ago > 10000) return false;
+    for (const auto& d : dropped) {
+        bool found = false;
+        for (const auto& o : offered)
+            if (CompareStringOrdinal(d.c_str(), -1, o.c_str(), -1, TRUE) == CSTR_EQUAL) { found = true; break; }
+        if (!found) return false;
+    }
+    return true;
+}
+
 HRESULT create_file_data_object(const std::vector<std::wstring>& paths, IDataObject** out) {
     if (!out) return E_POINTER;
     *out = nullptr;

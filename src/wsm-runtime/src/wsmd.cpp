@@ -1550,6 +1550,13 @@ int main() {
             wsm::runtime::AppBundleInfo info;
             if (!apps.find(app_id, info)) {
                 resp = http_response(404, "Not Found", "{\"ok\":false,\"error\":\"App not found\"}");
+            } else if (const auto verdict = wsm::runtime::app_verdict(info.arch, info.min_macos);
+                       verdict != wsm::runtime::AppVerdict::Ok) {
+                // It can't run in the runtime (#62): say why now, without booting macOS for a
+                // launch that can only fail (shortcuts show this in wsmlaunch's message box).
+                resp = http_response(200, "OK", std::string("{\"ok\":false,\"unsupported\":\"") +
+                                     wsm::runtime::verdict_code(verdict) + "\",\"error\":\"" +
+                                     json_escape_str(wsm::runtime::verdict_message(verdict, info.name, info.min_macos)) + "\"}");
             } else {
                 std::string start_err;
                 // Opens the app inside the runtime; its windows then appear on the Windows desktop.
@@ -1593,6 +1600,14 @@ int main() {
                 const std::string r = streamer.check_app(info.bundle_path);
                 const std::string reason = r.substr(0, r.find(' '));
                 const std::string detail = r.find(' ') == std::string::npos ? "" : r.substr(r.find(' ') + 1);
+                if (reason == "arm64" && info.arch != wsm::runtime::BinaryArch::Arm64) {
+                    // Added before WSM recorded architectures: remember it, so the library marks
+                    // it and the next launch says why at once (#62). apps_mu is held here.
+                    info.arch = wsm::runtime::BinaryArch::Arm64;
+                    info.requires_arm64_translation = true;
+                    apps.upsert(info);
+                    apps.save();
+                }
                 std::string msg;
                 if (reason == "running") msg = detail == "menu-bar" ? info.name + " is running in the macOS menu bar (it has no window)." : "";
                 else if (reason == "arm64") msg = info.name + " is built only for Apple silicon Macs and can't run in WSM's macOS.";
@@ -1641,6 +1656,9 @@ int main() {
             resp = http_response(job ? 200 : 409, job ? "OK" : "Conflict",
                                  job ? "{\"ok\":true,\"job\":" + std::to_string(job) + "}"
                                      : std::string("{\"ok\":false,\"error\":\"WSM is busy adding another app. Try again when it finishes.\"}"));
+        } else if (method == "POST" && path == "/api/apps/preflight") {
+            // Before installing: can this app run in WSM's macOS? (#62) Body: the file's path.
+            resp = http_response(200, "OK", wsm::runtime::preflight_json(wsm::runtime::preflight_app(extract_http_body(req))));
         } else if (method == "GET" && path == "/api/apps/install/status") {
             resp = http_response(200, "OK", installer.status_json());
         } else if (method == "GET" && path == "/api/stream/status") {

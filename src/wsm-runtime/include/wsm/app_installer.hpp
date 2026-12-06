@@ -32,8 +32,21 @@ struct InstallStatus {
     std::string stage;               // user-facing, e.g. "Installing CotEditor"
     std::string error;               // user-facing on failure
     std::string file;                // what is being installed
+    std::string warning;             // user-facing: added, but can't run in the runtime (#62)
     std::vector<std::string> app_ids, app_names;
 };
+
+// What can be told about a Mac app on Windows, before installing it (#62). Only an .app folder
+// is readable here; disk images and packages are checked inside macOS after installing.
+struct AppPreflight {
+    bool inspected = false;          // an .app bundle was found and read
+    std::string name, min_macos;
+    BinaryArch arch = BinaryArch::Unknown;
+    AppVerdict verdict = AppVerdict::Ok;
+    std::string message;             // empty when it can run (or WSM can't tell)
+};
+AppPreflight preflight_app(const std::string& utf8_path);
+std::string preflight_json(const AppPreflight& p);
 
 class AppInstaller {
 public:

@@ -40,3 +40,8 @@ if(WSM_TEST_BASH)
         "${CMAKE_CURRENT_SOURCE_DIR}/wsm-stage-installer-tests.sh"
         "${PROJECT_SOURCE_DIR}/src/wsm-guest/provision/wsm-stage-installer.sh")
 endif()
+
+# Mac apps that need Apple silicon or a newer macOS (#62).
+add_executable(wsm_app_compat_tests wsm_app_compat_tests.cpp)
+target_link_libraries(wsm_app_compat_tests PRIVATE wsm-appman)
+add_test(NAME wsm_app_compat_tests COMMAND wsm_app_compat_tests)

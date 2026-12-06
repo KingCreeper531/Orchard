@@ -137,8 +137,41 @@ HRESULT CALLBACK install_cb(HWND h, UINT msg, WPARAM, LPARAM, LONG_PTR ref) {
     return S_OK;
 }
 
+// Asked before installing an app that can't run in WSM's Intel macOS (#62). True: add it anyway.
+bool confirm_unsupported(const std::wstring& message) {
+    constexpr int kAddAnyway = 100;
+    const TASKDIALOG_BUTTON buttons[] = {{kAddAnyway, L"Add anyway"}};
+    TASKDIALOGCONFIG c{};
+    c.cbSize = sizeof(c);
+    c.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
+    c.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+    c.pszWindowTitle = L"WSM";
+    c.pszMainIcon = TD_WARNING_ICON;
+    c.pszMainInstruction = L"This app can't run in WSM";
+    c.pszContent = message.c_str();
+    c.pszFooter = L"If you add it anyway, it's listed in your apps but won't open.";
+    c.pButtons = buttons;
+    c.cButtons = 1;
+    c.nDefaultButton = IDCANCEL;
+    using TdiFn = HRESULT(WINAPI*)(const TASKDIALOGCONFIG*, int*, int*, BOOL*);
+    HMODULE cc = LoadLibraryW(L"comctl32.dll");
+    auto tdi = cc ? reinterpret_cast<TdiFn>(GetProcAddress(cc, "TaskDialogIndirect")) : nullptr;
+    if (!tdi) {
+        return MessageBoxW(nullptr, (message + L"\n\nAdd it anyway? It won't open.").c_str(), L"WSM",
+                           MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDOK;
+    }
+    int pressed = IDCANCEL;
+    if (FAILED(tdi(&c, &pressed, nullptr, nullptr))) return false;
+    return pressed == kAddAnyway;
+}
+
 int install(const std::wstring& file) {
     std::wstring name = std::filesystem::path(file).filename().wstring();
+    // Read the app first where Windows can (an .app folder): one built only for Apple silicon, or
+    // for a newer macOS, would install and then never open (#62). An older service has no such
+    // check and answers without a verdict.
+    const std::string pf = post("/api/apps/preflight", utf8(file));
+    if (!json_field(pf, "verdict").empty() && !confirm_unsupported(widen(json_field(pf, "message")))) return 0;
     std::string r = post("/api/apps/install", utf8(file));
     if (r.empty()) { error_box(L"WSM's service didn't respond."); return 1; }
     if (r.find("\"ok\":false") != std::string::npos) { error_box(widen(json_field(r, "error"))); return 1; }
@@ -171,6 +204,8 @@ int install(const std::wstring& file) {
         error_box(widen(json_field(ui.result, "error")));
         return 1;
     }
+    // Installed, but found inside macOS to be unable to run there (a disk image or package).
+    if (const std::string w = json_field(ui.result, "warning"); !w.empty()) error_box(widen(w));
     return 0;
 }
 

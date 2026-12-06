@@ -57,3 +57,8 @@ target_compile_definitions(wsm_update_verify_tests PRIVATE
     WSM_TEST_SIGNED_PE="${WSM_TEST_WEBVIEW2_DIR}/build/native/x64/WebView2Loader.dll"
     WSM_SIGN_SCRIPT="${PROJECT_SOURCE_DIR}/packaging/sign-update.ps1")
 add_test(NAME wsm_update_verify_tests COMMAND wsm_update_verify_tests)
+
+# Who may use wsmd's HTTP API: Host, Origin, Sec-Fetch-Site and the per-run API key.
+add_executable(wsm_api_auth_tests wsm_api_auth_tests.cpp)
+target_link_libraries(wsm_api_auth_tests PRIVATE wsm-appman)
+add_test(NAME wsm_api_auth_tests COMMAND wsm_api_auth_tests)

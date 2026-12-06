@@ -36,6 +36,13 @@ Review files before uploading. Do not post passwords, tokens, private SSH keys,
 Apple Account information, full runtime disks or unrelated personal files.
 Redaction is helpful but not a guarantee that every sensitive detail is removed.
 
+## Uninstalling
+
+[docs/UNINSTALL.md](docs/UNINSTALL.md) lists where WSM stores files, settings and
+shortcuts, what the uninstaller keeps or deletes, how to remove WSM by hand and
+what to do when a chosen storage drive is gone. If the uninstaller reports
+leftovers, attach `%TEMP%\WSM-uninstall.txt` to your report.
+
 For vulnerabilities use [private reporting](SECURITY.md). WSM is in active
 development: reports need time to reproduce, investigate and test, and support
 or compatibility cannot be guaranteed for every system or application.

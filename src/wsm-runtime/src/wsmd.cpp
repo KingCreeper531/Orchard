@@ -17,6 +17,7 @@
 #include "wsm/share_settings.hpp"
 #include "wsm/runtime_host.hpp"
 #include "wsm/window_streamer.hpp"
+#include "wsm/notification_bridge.hpp"
 #include "wsm/app_installer.hpp"
 #include "wsm/diagnostic_output.hpp"
 #include "wsm/reims_registry.hpp"
@@ -677,6 +678,19 @@ int main() {
     clipboard.start([&](const std::string& text) { streamer.set_guest_clipboard(text); });
     streamer.set_on_guest_clipboard([&](const std::string& text) { clipboard.set_host_text(text); });
 
+    // Mac notifications as Windows toasts: experimental, nothing at all unless
+    // runtime\config\experimental-notifications exists (notification_bridge.hpp).
+    wsm::runtime::NotificationBridge notifications(wsm_root);
+    notifications.attach(streamer,
+        [&](const std::string& bundle) {
+            std::lock_guard<std::mutex> lk(apps_mu);
+            wsm::runtime::AppBundleInfo info;
+            return apps.find(bundle, info) ? (info.name.empty() ? bundle : info.name) : std::string();
+        },
+        [&](const std::string& bundle) {
+            std::thread([&streamer, bundle] { std::string e; streamer.launch_app(bundle, e); }).detach();
+        });
+
     // (The old in-guest agent bridge isn't started: windows, input and launching go through the
     // streamer, and nothing listens on the agent port, so it only spun reconnecting.)
     streamer.start();
@@ -1018,6 +1032,7 @@ int main() {
     std::atomic<int> tray_request{-1};
     wsm::runtime::TrayIcon tray;
     tray.start([&](wsm::runtime::TrayAction action) { tray_request.store(static_cast<int>(action)); });
+    notifications.set_balloon([&tray](const std::wstring& title, const std::wstring& text) { return tray.notify(title, text); });
 
     std::mutex api_mutex;
     while (g_running.load()) {
@@ -1793,6 +1808,7 @@ int main() {
         closesocket(client);
     }
 
+    notifications.stop();   // before the tray it shows balloons with goes
     closesocket(listen_sock);
     guest_bridge.stop();
     audio.shutdown();

@@ -4,6 +4,8 @@ add_library(wsm-appman STATIC
     src/app_registry.cpp
     src/guest_bridge.cpp
     src/guest_channel.cpp
+    src/notification_bridge.cpp
+    src/notification_toast.cpp
     src/shell_integration.cpp
     src/provisioner.cpp
     src/runtime_host.cpp
@@ -29,6 +31,7 @@ target_link_libraries(wsm-appman PUBLIC
     psapi
     winhttp
     bcrypt
+    windowsapp   # C++/WinRT toasts (notification_toast.cpp)
 )
 
 add_executable(wsm src/wsm_cli.cpp)

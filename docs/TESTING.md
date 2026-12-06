@@ -184,12 +184,12 @@ notifications (plain text, at most 5 per 10 seconds, the rest summed up). Log: `
 ### Dragging files out (`experimental-drag-out`)
 
 Drag a file from Finder (or a Mac app) out of its WSM window and drop it in File Explorer or on the desktop.
-Always a copy, never a move. Up to 64 files and 512 MB; folders are skipped. Log: `<WSM>\logs\window-stream.log`.
+Always a copy, never a move. Up to 64 files and 512 MB, copied within 30 seconds while the button is held; folders are skipped. Copies from the Mac disk are marked as downloaded from the internet, so Windows warns before running them. Log: `<WSM>\logs\window-stream.log`.
 
 | # | Do | Expect / write down |
 |---|----|--------|
 | D.1 | Turn it on. Drag a file from a Finder window out onto the Windows desktop | The **first** drag after starting may do nothing (it learns macOS's starting point); try again |
-| D.2 | Drag a file from Finder (Mac disk, e.g. Mac Documents) onto the desktop | The Mac drag is cancelled (the file stays where it was in Finder) and a copy with the same name appears on the desktop |
+| D.2 | Drag a file from Finder (Mac disk, e.g. Mac Documents) onto the desktop | The Mac drag is cancelled (the file stays where it was in Finder) and a copy with the same name appears on the desktop. Its Properties show "This file came from another computer" |
 | D.3 | Same with a file under ~/Windows or the "Windows Documents" sidebar item, into an Explorer window | No copy is made: you get the real Windows file (Explorer copies it as usual). A file in a folder that isn't shared is skipped |
 | D.4 | Hold Ctrl or Shift while dropping | Still a copy |
 | D.5 | Names with an apostrophe, accents/emoji, and a file called `CON.txt` | Arrive with sensible names; nothing outside the drop target is written |

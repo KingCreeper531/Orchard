@@ -1,4 +1,5 @@
 #include "wsm/compositor.hpp"
+#include "wsm/file_drag.hpp"
 #include "wsm/window_viewport.hpp"
 
 #include <windows.h>
@@ -9,6 +10,7 @@
 #include <dcomp.h>
 #include <dwmapi.h>
 #include <shobjidl.h>
+#include <shlobj.h>
 #include <propkey.h>
 #include <propvarutil.h>
 #include <wrl/client.h>
@@ -40,6 +42,14 @@ constexpr UINT WM_WSM_DESTROY          = WM_APP + 2;
 constexpr UINT WM_WSM_QUIT             = WM_APP + 3;
 constexpr UINT WM_WSM_RESCALE          = WM_APP + 4;   // UI scale changed: re-place every window
 constexpr UINT WM_WSM_FULLSCREEN       = WM_APP + 5;   // wParam window id, lParam 1 = on (set_fullscreen)
+constexpr UINT WM_WSM_DRAG_OUT         = WM_APP + 6;   // lParam DragOutPayload* (begin_file_drag)
+
+struct DragOutPayload {
+    uint64_t window_id = 0;
+    std::vector<std::wstring> paths;
+    std::function<bool()> start;
+    std::function<void(bool, bool)> done;
+};
 
 std::wstring utf8_to_wide(const std::string& s) {
     if (s.empty()) return {};
@@ -148,6 +158,43 @@ struct RootlessCompositor::Impl {
     std::atomic<int> fs_area_w{0}, fs_area_h{0}; // runtime screen below its menu bar, points (0 = not known)
     std::unordered_map<uint64_t, std::unique_ptr<WindowEntry>> windows;
     std::unordered_map<HWND, uint64_t> hwnd_to_id;
+    // Drag out (window thread only): the window on_drag_exit was sent for during this press, and
+    // whether our own OLE drag runs (its drops on our windows are ignored).
+    uint64_t drag_exit_sent = 0;
+    bool own_drag = false;
+    bool ole_ready = false;
+
+    bool over_wsm_window(POINT screen) {
+        HWND h = WindowFromPoint(screen);
+        HWND root = h ? GetAncestor(h, GA_ROOT) : nullptr;
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        return root && hwnd_to_id.count(root) != 0;
+    }
+
+    void run_drag_out(DragOutPayload& p) {
+        bool started = false, dropped = false;
+        HWND source = nullptr;
+        {
+            std::lock_guard<std::recursive_mutex> lock(mutex);
+            if (auto it = windows.find(p.window_id); it != windows.end()) source = it->second->hwnd;
+        }
+        POINT cursor{};
+        GetCursorPos(&cursor);
+        const int vk = GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;
+        if (!ole_ready) ole_ready = SUCCEEDED(OleInitialize(nullptr));   // once, on this thread; never undone
+        ComPtr<IDataObject> data;
+        if (source && ole_ready && !own_drag && (GetAsyncKeyState(vk) & 0x8000) && !over_wsm_window(cursor) &&
+            SUCCEEDED(create_file_data_object(p.paths, &data)) && (!p.start || p.start())) {
+            started = true;
+            own_drag = true;
+            DWORD effect = DROPEFFECT_NONE;
+            // The shell's default drop source (Escape cancels, release drops) and drag image.
+            const HRESULT hr = SHDoDragDrop(source, data.Get(), nullptr, DROPEFFECT_COPY, &effect);
+            own_drag = false;
+            dropped = hr == DRAGDROP_S_DROP && effect != DROPEFFECT_NONE;
+        }
+        if (p.done) p.done(started, dropped);
+    }
 
     bool init_d3d_and_dcomp(std::string& err) {
         UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
@@ -498,6 +545,10 @@ struct RootlessCompositor::Impl {
                             it->second->fullscreen != (lParam != 0); }
                 if (differs) self->toggle_fullscreen(static_cast<uint64_t>(wParam));
                 return 0;
+            } else if (msg == WM_WSM_DRAG_OUT) {
+                std::unique_ptr<DragOutPayload> p(reinterpret_cast<DragOutPayload*>(lParam));
+                self->run_drag_out(*p);
+                return 0;
             } else if (msg == WM_WSM_RESCALE) {
                 // Geometry only arrives when a window changes in the runtime: apply the new
                 // scale to the open windows now (size, drawing and input mapping together).
@@ -535,6 +586,8 @@ struct RootlessCompositor::Impl {
         switch (msg) {
             case WM_DROPFILES: {
                 HDROP drop = reinterpret_cast<HDROP>(wParam);
+                // Our own drag out, dropped back on a Mac window: nothing to do.
+                if (self->own_drag) { DragFinish(drop); return 0; }
                 std::vector<std::wstring> paths;
                 const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
                 for (UINT i = 0; i < count && i < 64; ++i) {
@@ -783,6 +836,20 @@ struct RootlessCompositor::Impl {
                 break;
             }
             case WM_MOUSEMOVE:
+                // Drag out: the button went down here and the pointer is now on a Windows window
+                // that isn't WSM's (once per press).
+                if (self->callbacks.on_drag_exit && (wParam & MK_LBUTTON) && self->drag_exit_sent != wid && GetCapture() == hwnd) {
+                    POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                    RECT client{};
+                    GetClientRect(hwnd, &client);
+                    if (!PtInRect(&client, pt)) {
+                        ClientToScreen(hwnd, &pt);
+                        if (!self->over_wsm_window(pt)) {
+                            self->drag_exit_sent = wid;
+                            self->callbacks.on_drag_exit(wid);
+                        }
+                    }
+                }
                 if (self->callbacks.on_mouse_move) {
                     proto::InputMouseMoveEvent ev{};
                     ev.window_id = wid;
@@ -798,6 +865,7 @@ struct RootlessCompositor::Impl {
             case WM_MBUTTONDOWN: case WM_MBUTTONUP:
             case WM_LBUTTONDBLCLK: case WM_RBUTTONDBLCLK: case WM_MBUTTONDBLCLK: {
                 const bool pressed = msg != WM_LBUTTONUP && msg != WM_RBUTTONUP && msg != WM_MBUTTONUP;
+                if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK) self->drag_exit_sent = 0;   // drag out: a new press
                 // Keep receiving moves while a button is held (drags that leave the window).
                 if (pressed) SetCapture(hwnd);
                 else if (!(wParam & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON))) ReleaseCapture();
@@ -1014,6 +1082,15 @@ void RootlessCompositor::set_fullscreen_area(int width, int height) {
 void RootlessCompositor::set_fullscreen(uint64_t window_id, bool on) {
     // On the window thread: its SetWindowPos calls come back into WM_SIZE, which takes the lock.
     if (impl_->control_hwnd) PostMessageW(impl_->control_hwnd, WM_WSM_FULLSCREEN, static_cast<WPARAM>(window_id), on ? 1 : 0);
+}
+
+bool RootlessCompositor::begin_file_drag(uint64_t window_id, std::vector<std::wstring> paths, std::function<bool()> start,
+                                         std::function<void(bool, bool)> done) {
+    if (!impl_->control_hwnd || paths.empty()) return false;
+    auto* p = new DragOutPayload{window_id, std::move(paths), std::move(start), std::move(done)};
+    if (PostMessageW(impl_->control_hwnd, WM_WSM_DRAG_OUT, 0, reinterpret_cast<LPARAM>(p))) return true;
+    delete p;
+    return false;
 }
 
 bool RootlessCompositor::window_screen_rect(uint64_t window_id, int& left, int& top, int& right, int& bottom) const {

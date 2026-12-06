@@ -31,6 +31,8 @@
 
 namespace wsm::runtime {
 
+class DragOutController;   // drag_out.hpp
+
 class WindowStreamer {
 public:
     WindowStreamer(compositor::RootlessCompositor& compositor, std::string wsm_root);
@@ -192,6 +194,8 @@ public:
     void open_dropped_files(uint64_t host_window_id, const std::vector<std::wstring>& paths);
     // Finder at the Windows drives (Settings > Files).
     void reveal_windows_drives();
+    // Drag out (experimental, drag_out.hpp): InputCallbacks::on_drag_exit.
+    void on_drag_exit(uint64_t host_window_id);
 private:
     void queue_abs(int gx, int gy, bool urgent = true);
 public:
@@ -338,6 +342,11 @@ private:
 
     void* watch_proc_ = nullptr;  // HANDLE of the ssh process
     std::thread watch_thread_, capture_thread_, input_thread_, setup_thread_, menubar_thread_, dump_thread_;
+
+    // Drag out (window_streamer_drag_out.cpp). Last member: destroyed (worker joined) first.
+    void start_drag_out();
+    void cancel_guest_drag(int x, int y);
+    std::unique_ptr<DragOutController> drag_out_;
 };
 
 } // namespace wsm::runtime

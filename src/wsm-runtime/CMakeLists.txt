@@ -3,6 +3,7 @@ add_library(wsm-appman STATIC
     src/app_compat.cpp
     src/app_registry.cpp
     src/covered_windows.cpp
+    src/drag_out.cpp
     src/guest_bridge.cpp
     src/guest_channel.cpp
     src/notification_bridge.cpp
@@ -11,6 +12,7 @@ add_library(wsm-appman STATIC
     src/provisioner.cpp
     src/runtime_host.cpp
     src/window_streamer.cpp
+    src/window_streamer_drag_out.cpp
     src/setup_assistant.cpp
     src/runtime_storage.cpp
     src/app_installer.cpp

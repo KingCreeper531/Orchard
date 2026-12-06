@@ -14,6 +14,7 @@
 #include "wsm/protocol.hpp"
 #include "wsm/provisioner.hpp"
 #include "wsm/webdav_server.hpp"
+#include "wsm/drag_out.hpp"
 #include "wsm/share_settings.hpp"
 #include "wsm/runtime_host.hpp"
 #include "wsm/window_streamer.hpp"
@@ -640,6 +641,9 @@ int main() {
     input_cbs.hit_caption = [&](uint64_t id, int x, int y) { return streamer.hit_caption(id, x, y); };
     input_cbs.on_files_dropped = [&](uint64_t id, const std::vector<std::wstring>& paths) { streamer.open_dropped_files(id, paths); };
     input_cbs.on_focus_lost = [&](uint64_t) { streamer.on_focus_lost(); };
+    // Files dragged out of a Mac window onto Explorer / the desktop (experimental, drag_out.hpp).
+    if (wsm::runtime::drag_out_enabled(wsm_root))
+        input_cbs.on_drag_exit = [&](uint64_t id) { streamer.on_drag_exit(id); };
     input_cbs.on_resize = [&](uint64_t id, int phase, int edge, int x, int y, int w, int h) {
         streamer.on_resize_drag(id, phase, edge, x, y, w, h);
     };

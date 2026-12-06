@@ -107,6 +107,10 @@ public:
     bool window_screen_rect(uint64_t window_id, int& left, int& top, int& right, int& bottom) const;
     // Puts an app window into Windows fullscreen or takes it out (as its green button does).
     void set_fullscreen(uint64_t window_id, bool on);
+    // The runtime's screen below its menu bar (points): the most a Mac window can grow to in
+    // fullscreen. Fullscreen frames are never shown larger than the scale its size gets on the
+    // monitor (see fullscreen_target in window_viewport.hpp); 0 x 0: plain fit.
+    void set_fullscreen_area(int width, int height);
 
 private:
     struct Impl;

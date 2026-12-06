@@ -128,6 +128,33 @@ you can safely disconnect.
 Signature checking of a downloaded update needs a release newer than the build and a signed installer. It's
 covered by `wsm_update_verify_tests`.
 
+## 8b. Microphone (probably already there: verify, nothing new to build)
+
+Setup turns the runtime's audio on (`reims-ctl set wsm-default --audio true`). The reims-ctl version WSM pins
+appears to give the VM a virtio sound input device on DirectSound, which macOS drives itself; with no recording
+device on Windows it records silence. Nobody has checked this end to end in WSM yet.
+
+| # | Do | Expect / write down |
+|---|----|--------|
+| 8b.1 | Windows Settings → Privacy & security → Microphone: "Let desktop apps access your microphone" on | — |
+| 8b.2 | Start macOS. Check `<WSM>\runtime\reims-ctl\` logs (or `vm.toml`) for the QEMU command line | Write down any `virtio-sound`, `audiodev`, `dsound` parts |
+| 8b.3 | Mac desktop → System Settings → Sound → Input | A device is listed; its level moves when you speak |
+| 8b.4 | Record a few seconds (e.g. QuickTime Player → New Audio Recording, or Voice Memos) | A Mac permission prompt appears **as a WSM window** (write down if it doesn't); the recording has your voice |
+| 8b.5 | Watch the Windows microphone indicator in the taskbar | Write down whether it's on all the time macOS runs, or only while recording |
+| 8b.6 | Change the default recording device in Windows while macOS runs | Write down whether macOS follows, or needs a restart of macOS |
+
+If 8b.3 shows no device, the fix is in reims-ctl's QEMU arguments or WSM's extra arguments
+(`src/wsm-runtime/src/runtime_host.cpp`), not in macOS.
+
+## 8c. Experimental: covered windows, notifications, dragging files out
+
+These are written but have **never run against macOS**. Each is off unless its file exists in
+`<WSM>\runtime\config\` (create an empty file, then quit WSM from its tray icon and start it again): `experimental-covered-windows`,
+`experimental-notifications`, `experimental-drag-out`. Delete the file to turn it off again. Steps for each are
+below; if one misbehaves, turn it off and write down what happened.
+
+<!-- EXPERIMENTAL-STEPS -->
+
 ## 9. Our own installer and uninstall (last)
 
 The swap leaves the official uninstaller in place, so uninstalling needs an installer built from this checkout.

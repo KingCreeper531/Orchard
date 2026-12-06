@@ -106,6 +106,8 @@ Allow approximately **40–60 minutes for the complete initial setup on an SSD o
 
 To update an existing installation, save your Mac documents, quit WSM from the system tray and run the new installer over the same WSM installation. Keep the existing runtime disk; an ordinary WSM update does not require downloading or installing macOS again.
 
+To uninstall, use Windows **Installed apps**. The uninstaller asks whether to keep or delete the macOS runtime and your Mac apps; [docs/UNINSTALL.md](docs/UNINSTALL.md) lists everything WSM stores and how to remove it by hand.
+
 ## Screenshots
 
 **Xcode on the Windows desktop**

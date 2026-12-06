@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <cwctype>
 #include <filesystem>
 #include <fstream>
 #include <thread>
@@ -276,6 +277,68 @@ bool register_windows_shell_associations(const std::string& wsm_exe_path, std::s
     }
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
     return true;
+}
+
+int remove_launcher_shortcuts_in(const std::vector<std::filesystem::path>& dirs, const std::wstring& launcher) {
+    int removed = 0;
+    on_sta([&] {
+        for (const auto& dir : dirs) {
+            std::error_code ec;
+            for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+                const auto& lnk = it->path();
+                if (_wcsicmp(lnk.extension().c_str(), L".lnk") != 0) continue;
+                Microsoft::WRL::ComPtr<IShellLinkW> link;
+                Microsoft::WRL::ComPtr<IPersistFile> persist;
+                wchar_t target[32768]{};
+                if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link))) ||
+                    FAILED(link.As(&persist)) || FAILED(persist->Load(lnk.c_str(), STGM_READ)) ||
+                    FAILED(link->GetPath(target, static_cast<int>(std::size(target)), nullptr, SLGP_RAWPATH)) ||
+                    _wcsicmp(target, launcher.c_str()) != 0) continue;
+                persist.Reset(); link.Reset();   // let go of the file before deleting it
+                std::error_code rec;
+                if (std::filesystem::remove(lnk, rec)) ++removed;
+            }
+        }
+    });
+    return removed;
+}
+
+void remove_windows_shell_integration() {
+    const std::wstring launcher = launcher_exe_path();
+    // Without our own path, a bare "wsmlaunch.exe" would match every WSM installation's entries.
+    if (!std::filesystem::path(launcher).is_absolute()) return;
+    auto lower =[](std::wstring s) { for (auto& c : s) c = static_cast<wchar_t>(towlower(c)); return s; };
+    auto read = [](const std::wstring& key, const wchar_t* name) {
+        wchar_t value[4096]{}; DWORD size = sizeof(value);
+        return RegGetValueW(HKEY_CURRENT_USER, key.c_str(), name, RRF_RT_REG_SZ, nullptr, value, &size) == ERROR_SUCCESS
+            ? std::wstring(value) : std::wstring();
+    };
+    const auto ours = [&](const std::wstring& command) { return lower(command).find(lower(launcher)) != std::wstring::npos; };
+
+    const auto programs = known_folder(FOLDERID_Programs), desktop = known_folder(FOLDERID_Desktop);
+    std::vector<std::filesystem::path> dirs;
+    if (!programs.empty()) { dirs.push_back(programs); dirs.push_back(programs / L"WSM Apps"); }
+    if (!desktop.empty()) dirs.push_back(desktop);
+    remove_launcher_shortcuts_in(dirs, launcher);
+    std::error_code ec;
+    if (!programs.empty() && std::filesystem::is_empty(programs / L"WSM Apps", ec) && !ec)
+        std::filesystem::remove(programs / L"WSM Apps", ec);
+
+    // Same list as register_windows_shell_associations; only a ProgID that still opens this
+    // installation's launcher is ours to remove, and an extension only while it points at it.
+    const std::pair<const wchar_t*, const wchar_t*> associations[] = {
+        {L".dmg", L"WSM.MacDiskImage"}, {L".pkg", L"WSM.MacPackage"}, {L".app", L"WSM.MacAppBundle"}};
+    for (const auto& [ext, prog_id] : associations) {
+        const std::wstring prog_key = std::wstring(L"Software\\Classes\\") + prog_id;
+        if (!ours(read(prog_key + L"\\shell\\open\\command", nullptr))) continue;
+        const std::wstring ext_key = std::wstring(L"Software\\Classes\\") + ext;
+        if (_wcsicmp(read(ext_key, nullptr).c_str(), prog_id) == 0) RegDeleteKeyValueW(HKEY_CURRENT_USER, ext_key.c_str(), nullptr);
+        RegDeleteTreeW(HKEY_CURRENT_USER, prog_key.c_str());
+        RegDeleteKeyW(HKEY_CURRENT_USER, prog_key.c_str());
+    }
+    const wchar_t* run_key = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    if (ours(read(run_key, L"WSM"))) RegDeleteKeyValueW(HKEY_CURRENT_USER, run_key, L"WSM");
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
 }
 
 } // namespace wsm::runtime

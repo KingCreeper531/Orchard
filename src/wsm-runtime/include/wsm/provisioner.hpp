@@ -51,6 +51,9 @@ public:
     ~Provisioner();
 
     ProvPlan plan() const;                        // discovery: reusable installers, space, sizes
+    // Every check setup makes before downloading, as a JSON array for the wizard (setup_checks.hpp).
+    // Slower than plan(): it also probes the GPU, so it isn't part of plan().
+    std::string checks_json(const ProvPlan& plan) const;
     bool begin(bool license_accepted, std::string& err);
     ProvSnapshot snapshot() const;
     std::string to_json() const;

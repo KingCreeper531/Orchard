@@ -780,6 +780,33 @@ async function checkStorage() {
   }
 }
 
+// Storage chosen on a drive that is gone (#148): a lasting notice with a way back to the default
+// location, rather than a Manager that only says macOS isn't installed. Clears itself when the
+// drive comes back.
+async function checkStorageHealth() {
+  let h; try { h = await api("/api/storage/health"); } catch { return; }
+  let note = $("storage-health");
+  if (!h || h.ok !== false) { if (note) note.remove(); return; }
+  if (!note) {
+    note = document.createElement("div"); note.id = "storage-health"; note.className = "warn"; note.setAttribute("role", "alert");
+    const reset = document.createElement("button"); reset.className = "btn"; reset.type = "button";
+    reset.textContent = "Use the default location";
+    reset.onclick = async () => {
+      if (!confirm("Use WSM's default storage location? macOS then has to be set up again. Nothing on the other drive is deleted.")) return;
+      reset.disabled = true;
+      const r = await api("/api/storage/reset", { method: "POST" }).catch(() => ({}));
+      reset.disabled = false;
+      if (r.ok && !r.error) { toast("Storage is back at the default location. Set up macOS again to continue.", "ok"); checkStorageHealth(); refreshRuntime(); }
+      else toast(r.error || r.message || "The storage location couldn't be reset.", "bad");
+    };
+    note.append(document.createElement("span"), document.createElement("br"), reset);
+    document.querySelector("#library .lib-head").after(note);
+  }
+  note.firstChild.textContent = h.message;
+}
+checkStorageHealth();
+setInterval(checkStorageHealth, 15000);
+
 $("free-space").onclick = async () => {
   const r = await api("/api/vm/compact", { method: "POST" }).catch(() => null);
   toast(r && r.ok ? "WSM will free up space the next time no Mac app is open for a few minutes." : "Couldn't schedule that. Try again.", r && r.ok ? "ok" : "bad");

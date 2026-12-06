@@ -12,6 +12,7 @@
 // Limits (honest): frame rate is bounded by screendump (~5-10 fps); windows that overlap
 // inside the runtime show whatever is on top there; the macOS menu bar is not mirrored yet.
 #include "wsm/compositor.hpp"
+#include "wsm/guest_channel.hpp"
 #include "wsm/protocol.hpp"
 
 #include <atomic>
@@ -63,6 +64,12 @@ public:
     // set_guest_clipboard puts Windows' clipboard text on the Mac pasteboard.
     void set_on_guest_clipboard(std::function<void(const std::string&)> f) { on_guest_clipboard_ = std::move(f); }
     void set_guest_clipboard(const std::string& text);
+    // Features reporting from macOS (guest_channel.hpp). Call before start(): a handler for lines
+    // tagged `tag` (payload at most max_payload bytes, untrusted), and JXA added to the reporter.
+    bool add_guest_line_handler(const std::string& tag, size_t max_payload, GuestLineRouter::Handler handler) {
+        return guest_lines_.add(tag, max_payload, std::move(handler));
+    }
+    void add_reporter_extension(std::string jxa) { reporter_extensions_.push_back(std::move(jxa)); }
     // The Windows drives in macOS at ~/Windows (WebDavServer's URL); mounted each time the runtime
     // comes up, unmounted when switched off. Safe to call any time.
     void set_share(const std::string& url, bool on);
@@ -282,6 +289,8 @@ private:
     std::string hidden_bundle_;        // started hidden by prewarm_apps; its windows stay
     int64_t hidden_until_ms_ = 0;      // off Windows until the user opens it (guarded by mu_)
     std::function<void(const std::string&)> on_guest_clipboard_;
+    GuestLineRouter guest_lines_;                    // set up before start(), read by watch_loop
+    std::vector<std::string> reporter_extensions_;
     std::mutex share_mu_;
     std::string share_url_;
     bool share_on_ = false;

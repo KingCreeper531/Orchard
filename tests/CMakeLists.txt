@@ -62,3 +62,8 @@ add_test(NAME wsm_update_verify_tests COMMAND wsm_update_verify_tests)
 add_executable(wsm_api_auth_tests wsm_api_auth_tests.cpp)
 target_link_libraries(wsm_api_auth_tests PRIVATE wsm-appman)
 add_test(NAME wsm_api_auth_tests COMMAND wsm_api_auth_tests)
+
+# Lines from the macOS window reporter: size limits, tag routing, script extensions.
+add_executable(wsm_guest_channel_tests wsm_guest_channel_tests.cpp)
+target_link_libraries(wsm_guest_channel_tests PRIVATE wsm-appman)
+add_test(NAME wsm_guest_channel_tests COMMAND wsm_guest_channel_tests)

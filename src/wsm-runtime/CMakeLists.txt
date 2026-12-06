@@ -3,6 +3,7 @@ add_library(wsm-appman STATIC
     src/app_compat.cpp
     src/app_registry.cpp
     src/guest_bridge.cpp
+    src/guest_channel.cpp
     src/shell_integration.cpp
     src/provisioner.cpp
     src/runtime_host.cpp

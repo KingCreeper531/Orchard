@@ -722,6 +722,16 @@ $("save-runtime-password").onclick = () => {
 $("add-app").onclick = addApp;
 $("empty-add").onclick = addApp;
 
+// ---------- Mac desktop (#109) ----------
+// All of macOS in one resizable window, like a VM; the app windows are hidden while it is open.
+$("open-desktop").onclick = async () => {
+  try {
+    const r = await api("/api/stream/desktop", { method: "POST", body: "on" });
+    if (r.ok === false) toast(r.error || "The Mac desktop couldn't open.", "bad");
+    else if (!r.open) toast("Opening the Mac desktop…");
+  } catch { toast("WSM's background service isn't responding. Close and reopen WSM.", "bad"); }
+};
+
 // ---------- toast ----------
 let toastTimer;
 function toast(msg, tone = "") {

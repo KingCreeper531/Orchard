@@ -46,6 +46,12 @@ struct InputCallbacks {
     std::function<void(uint64_t window_id)> on_focus_lost;
 };
 
+// WindowDescriptor::style_flags bit for the Mac desktop window (#109): a normal Windows window
+// (title bar, frame, resizable, maximizable) whose frame is scaled to fit it, aspect kept, on
+// black. Its bounds are the frame's size in runtime points (input maps to those); where it goes
+// and how big it is are up to Windows and the user after it opens.
+constexpr uint32_t kStyleScaleToFit = 1u << 8;
+
 // Translates a Windows VK code to a macOS Carbon/CGKeyCode virtual keycode
 uint32_t vk_to_mac_keycode(uint32_t vk_code) noexcept;
 
@@ -107,6 +113,10 @@ public:
     bool window_screen_rect(uint64_t window_id, int& left, int& top, int& right, int& bottom) const;
     // Puts an app window into Windows fullscreen or takes it out (as its green button does).
     void set_fullscreen(uint64_t window_id, bool on);
+    // The runtime's screen below its menu bar (points): the most a Mac window can grow to in
+    // fullscreen. Fullscreen frames are never shown larger than the scale its size gets on the
+    // monitor (see fullscreen_target in window_viewport.hpp); 0 x 0: plain fit.
+    void set_fullscreen_area(int width, int height);
 
 private:
     struct Impl;

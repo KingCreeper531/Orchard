@@ -687,10 +687,11 @@ void WebDavServer::serve(uintptr_t sock) {
                             if (is_windows_system(wn)) continue;
                             std::string n = narrow(wn);
                             if (is_mac_litter(n)) continue;
-                            // A link that leads out of the chosen folders isn't shown.
+                            // A link that leads out of the chosen folders isn't shown, nor WSM's own folder.
                             if (pol->mode() == ShareMode::Folders && (attributes(it->path()) & FILE_ATTRIBUTE_REPARSE_POINT) &&
                                 !readable(pol->access(it->path().wstring())))
                                 continue;
+                            if (pol->hidden(it->path().wstring())) continue;
                             std::error_code e2;
                             bool d = it->is_directory(e2);
                             if (e2) continue;
@@ -776,7 +777,7 @@ void WebDavServer::serve(uintptr_t sock) {
             }
         } else if (r.method == "DELETE") {
             drain();
-            if (t.root || t.segs.size() < 2 || pol->holds_chosen_folder(t.path.wstring())) out = response(403, "Forbidden");
+            if (t.root || t.segs.size() < 2 || pol->holds_protected(t.path.wstring())) out = response(403, "Forbidden");
             else if (!exists) out = response(404, "Not Found");
             else { remove_tree(t.path, ec); out = ec ? response(403, "Forbidden") : response(204, "No Content"); }
         } else if (r.method == "MKCOL") {
@@ -791,8 +792,12 @@ void WebDavServer::serve(uintptr_t sock) {
             Target d;
             const bool overwrite = lower(r.header("overwrite")) != "f";
             const bool have_dest = dest_target(r, token_, *pol, d);
+            // With Overwrite an existing destination is replaced (set aside in its folder, then
+            // deleted): never a chosen folder, or one holding a chosen (e.g. read-only) or hidden
+            // folder. What's left is strictly inside a read-write folder, and so is its parent,
+            // where the replaced copy is set aside.
             if (t.root || t.segs.size() < 2 || !have_dest || d.root || d.segs.size() < 2 || d.access != ShareAccess::ReadWrite ||
-                !readable(t.access) || (move && pol->holds_chosen_folder(t.path.wstring()))) {
+                !readable(t.access) || (move && pol->holds_protected(t.path.wstring())) || pol->holds_protected(d.path.wstring())) {
                 out = response(403, "Forbidden");
             } else if (t.litter || d.litter) {
                 out = response(201, "Created");

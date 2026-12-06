@@ -734,12 +734,27 @@ function renderShare(s) {
   }
 }
 async function refreshShare() { try { renderShare(await api("/api/share")); } catch {} }
+function shareError(msg) {
+  toast(msg === "Not changed." ? "Sharing wasn't changed." : (msg || "Couldn't change sharing."), "bad");
+}
 async function shareCall(path, body) {
   let r;
   try { r = await api(path, { method: "POST", body }); } catch { r = { ok: false }; }
+  // Wider access and new folders are answered in a Windows dialog; wsmd doesn't wait for it.
+  if (r.pending) { renderShare(r); return waitShare(); }
   if (r.ok) { renderShare(r); return; }
-  if (!r.cancelled) toast(r.error === "Not changed." ? "Sharing wasn't changed." : (r.error || "Couldn't change sharing."), "bad");
+  if (!r.cancelled) shareError(r.error);
   refreshShare();
+}
+async function waitShare() {
+  for (let i = 0; i < 1200; ++i) {
+    await new Promise((res) => setTimeout(res, 500));
+    let s; try { s = await api("/api/share"); } catch { continue; }
+    if (s.pending) continue;
+    renderShare(s);
+    if (s.message) shareError(s.message);
+    return;
+  }
 }
 $("share-mode").onchange = () => shareCall("/api/share/mode", $("share-mode").value);
 $("share-add-rw").onclick = () => shareCall("/api/share/folders/add", "rw");

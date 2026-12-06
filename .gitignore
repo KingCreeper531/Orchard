@@ -65,6 +65,10 @@ runtime/config/compact-*
 runtime/config/no-autopause
 runtime/config/share-token
 runtime/config/share-off
+runtime/config/share-mode
+runtime/config/share-folders
+runtime/config/storage-path-before-reset.txt
+runtime/config/runtime-ready-before-reset.json
 runtime/config/hidden-apps.txt
 runtime/config/setup-running
 

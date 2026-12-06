@@ -538,3 +538,14 @@ body.dropping .drop-card { transform: none; }
   font: inherit; color: var(--ink); background: var(--glass-strong); border: 1px solid var(--line);
   border-radius: 8px; padding: 5px 8px; min-width: 6.5em;
 }
+
+/* Settings > Files: the folders macOS can see. */
+#share-mode {
+  font: inherit; color: var(--ink); background: var(--glass-strong); border: 1px solid var(--line);
+  border-radius: 8px; padding: 5px 8px; min-width: 6.5em;
+}
+.share-folders { flex: 1; min-width: 0; display: grid; gap: 10px; }
+.share-folder-list { display: grid; gap: 6px; color: var(--ink-2); font-size: var(--t-sm); }
+.share-folder { display: flex; align-items: center; gap: 12px; }
+.share-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
+.share-ro { display: flex; align-items: center; gap: 6px; color: var(--ink-2); white-space: nowrap; }

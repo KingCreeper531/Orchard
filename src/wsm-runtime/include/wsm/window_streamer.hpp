@@ -66,6 +66,14 @@ public:
     // The Windows drives in macOS at ~/Windows (WebDavServer's URL); mounted each time the runtime
     // comes up, unmounted when switched off. Safe to call any time.
     void set_share(const std::string& url, bool on);
+    // Dropped files: the Windows path the share serves one at (empty: not shared, so it's copied
+    // instead), and who is told about those.
+    void set_share_paths(std::function<std::wstring(const std::wstring&)> shared_path,
+                         std::function<void(const std::vector<std::wstring>&)> not_shared) {
+        std::lock_guard<std::mutex> lk(share_mu_);
+        share_path_ = std::move(shared_path);
+        share_not_shared_ = std::move(not_shared);
+    }
     void mount_share();
     // Reconnects the window watcher now (after the runtime resumes).
     void kick();
@@ -261,6 +269,8 @@ private:
     std::mutex share_mu_;
     std::string share_url_;
     bool share_on_ = false;
+    std::function<std::wstring(const std::wstring&)> share_path_;
+    std::function<void(const std::vector<std::wstring>&)> share_not_shared_;
     std::mutex clip_mu_;
     std::string last_clip_;
     std::mutex sh_mu_;

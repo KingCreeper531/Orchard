@@ -9,6 +9,7 @@ add_library(wsm-appman STATIC
     src/runtime_storage.cpp
     src/app_installer.cpp
     src/webdav_server.cpp
+    src/share_settings.cpp
     src/updater.cpp
 )
 target_include_directories(wsm-appman PUBLIC

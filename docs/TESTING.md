@@ -1,0 +1,130 @@
+# Testing a local build against a real macOS runtime
+
+The unit tests (`.\build.ps1 -Test`) cover parsing, policies and decisions, and need no macOS. This is the
+end-to-end check: a locally built WSM driving a real macOS Tahoe runtime. You don't have to build QEMU,
+reims-ctl or the GPU firmware for it. You install the official release, then put your build of the WSM
+programs, Manager pages and guest scripts in its place with `scripts\dev-swap.ps1`.
+
+Budget about two hours. Setup alone takes 40–60 minutes and downloads about 20 GB from Apple.
+
+## 0. Before you start
+
+- **Disk:** setup needs about 60 GB free on the drive that holds macOS. If C: is short, put the runtime on
+  another NTFS drive in step 3 (that's also what tests the new storage pre-checks).
+- **Windows:** "Windows Hypervisor Platform" turned on (Turn Windows features on or off), and a GPU with
+  Vulkan 1.3. On AMD processors WSM is less tested upstream, so note anything odd.
+- **Build:** `.\build.ps1 -Test` passes on the commit you're testing.
+
+## 1. Install the official release
+
+1. From the [v0.2.6 release](https://github.com/mxhm11cr/WSM/releases/tag/v0.2.6) download
+   `WSM-Setup-0.2.6.exe` and `WSM-Setup-0.2.6.exe.sha256`.
+2. Check the hash in PowerShell. The two values must match:
+
+   ```powershell
+   (Get-FileHash .\WSM-Setup-0.2.6.exe -Algorithm SHA256).Hash; Get-Content .\WSM-Setup-0.2.6.exe.sha256
+   ```
+
+3. Run the installer (per user, no admin; it installs to `%LOCALAPPDATA%\Programs\WSM`).
+4. If WSM opens at the end, **close the setup wizard without starting setup**, then quit WSM from its tray icon.
+
+## 2. Swap in your build
+
+In a PowerShell window opened from the Start menu, in the checkout:
+
+```powershell
+.\scripts\dev-swap.ps1
+```
+
+Use a plain PowerShell window, not a terminal inside a Store/MSIX app: those apps see a private copy of
+`%LOCALAPPDATA%`, so the swap (and `.\build.ps1`'s build folder) would land where WSM never looks.
+
+It stops WSM's programs (and refuses while macOS runs), backs up the release's own files once to
+`<WSM>\dev-backup`, copies in the four programs, the Manager pages and the guest scripts, turns off automatic
+updates, and writes `<WSM>\dev-build.txt` naming the commit. Run it again after every rebuild.
+`.\scripts\dev-swap.ps1 -Restore` puts the release back.
+
+The four programs are always replaced together: since the local API needs a per-session key, an old and a new
+`wsmd.exe` refuse each other (403).
+
+## 3. Setup and storage pre-checks
+
+Start **WSM** from the Start menu. The setup wizard opens.
+
+| # | Do | Expect |
+|---|----|--------|
+| 3.1 | Go to the Review step with the default location on a drive with less than ~60 GB free | "Free space" shows **Needs fixing** with the amount missing; Hypervisor Platform, GPU/Vulkan, memory and file system rows show their state |
+| 3.2 | **Choose storage location…** → a folder on a drive with room (e.g. `D:\`) | The free-space row turns ready. (A FAT32 drive fails with a reason, exFAT gets a warning, a drive root or network share is refused) |
+| 3.3 | Start setup and let it finish | macOS installs; `D:\WSM-Runtime\vms`, `installers`, `tmp` exist and `<WSM>\runtime\reims-ctl\vms` is a junction to it |
+| 3.4 | `curl.exe -i http://127.0.0.1:17421/api/health` in PowerShell | `403` (no key); the Manager itself keeps working |
+
+## 4. Apps that need Apple silicon (#62)
+
+You need two apps: one Intel or Universal, one built only for Apple silicon. Many apps offer both downloads;
+for example Visual Studio Code's **Apple silicon** `.zip` is arm64-only, its **Intel** one is not.
+
+| # | Do | Expect |
+|---|----|--------|
+| 4.1 | Add the Intel/Universal app | Installs and opens as before |
+| 4.2 | Add the Apple-silicon `.app` (unzipped) from the Manager | Before installing: a prompt saying it needs Apple silicon, "Add it anyway?" Cancel adds nothing |
+| 4.3 | Add it anyway | Tile shows **Needs Apple silicon** |
+| 4.4 | Open that tile | Explains why at once instead of failing silently; **Open anyway** tries it (expected to fail in macOS) |
+| 4.5 | Add an Apple-silicon-only `.dmg` | Checked inside macOS during install; tile marked the same way |
+| 4.6 | Double-click an Apple-silicon `.app`/`.dmg` in File Explorer | Same warning from the Explorer handler |
+
+## 5. Mac desktop and full screen (#109, #134)
+
+| # | Do | Expect |
+|---|----|--------|
+| 5.1 | Manager → **Mac desktop…** (also in the tray menu) | One Windows window with the whole macOS desktop, scaled to fit, correct aspect ratio |
+| 5.2 | Move the mouse to the bottom edge | Dock appears without delay while the desktop window is open; after closing it the Dock behaves as before |
+| 5.3 | Click, type, scroll, open Finder and Terminal in it | Input lands where expected (check the corners, too) |
+| 5.4 | Drag a file from File Explorer onto the desktop window | macOS opens it, as with a drop on an app window |
+| 5.5 | Ask for the desktop while macOS is stopped, then stop/quit before it boots | Nothing pops up later (the request is dropped, or expires after 10 minutes) |
+| 5.6 | Put a Mac app window in full screen (green button) | Fills the Windows monitor, sharp, no stretching or black band on one side |
+| 5.7 | While full screen: change Windows display scale (Settings → Display → Scale), then resolution; with two monitors, drag it across | Re-fits each time; clicks still line up |
+
+## 6. Sharing Windows files (security)
+
+Manager → Settings → **What macOS can see**. In macOS, check in Finder under `~/Windows` (and Terminal).
+
+| # | Do | Expect |
+|---|----|--------|
+| 6.1 | **All drives** | Drives visible, as before |
+| 6.2 | **Only chosen folders**, add a folder with **Add folder…** | A Windows confirmation dialog first; then only that folder is visible; WSM's own folder is never listed |
+| 6.3 | **Add read-only folder…** (or tick **Read-only**) | Files open in Mac apps; creating, editing, renaming, deleting fail. Also try `mv`/`cp` over a file in it from Terminal: refused |
+| 6.4 | Try to overwrite or move a shared folder itself with `mv`/`cp -R` from Terminal | Refused; nothing on Windows deleted |
+| 6.5 | Remove or rename a chosen folder in File Explorer | Listed as "(not found)", not silently dropped; nothing else gets shared instead |
+| 6.6 | **Nothing** | `~/Windows` is empty or unmounted |
+| 6.7 | In macOS Terminal: `curl -i http://10.0.2.2:17421/api/share` | `403`: macOS can't read or change WSM's settings |
+| 6.8 | Open a second dialog (e.g. add a folder) while one is open | Refused with a message, the first stays; the Manager stays responsive while a dialog is open |
+
+## 7. Storage health (#148)
+
+Only with the runtime on another drive. **Stop macOS and quit WSM first.**
+
+1. Rename `D:\WSM-Runtime` to `D:\WSM-Runtime-x`, start WSM.
+   Expect: no crash; the Manager says the WSM folders on that drive are gone, with **Check again** and **Use the
+   default location**. Don't reset.
+2. Quit WSM, rename the folder back to `D:\WSM-Runtime`, start WSM, select **Check again**.
+   Expect: the message goes away and macOS starts normally.
+
+The other cases (drive disconnected, locked by BitLocker) are covered by unit tests; test them only with a drive
+you can safely disconnect.
+
+## 8. Updates
+
+| # | Do | Expect |
+|---|----|--------|
+| 8.1 | Settings → check for updates | "Up to date" (0.2.6); `runtime\config\auto-update` stays absent |
+
+Signature checking of a downloaded update needs a release newer than the build and a signed installer. It's
+covered by `wsm_update_verify_tests`.
+
+## 9. Finish
+
+- `.\scripts\dev-swap.ps1 -Restore` to go back to the official 0.2.6, or keep the build.
+- Uninstall (keep data / delete everything) is **not** covered here: the swap leaves the official uninstaller in
+  place. Testing it needs an installer built from this checkout (`packaging\wsm-setup.iss`, Inno Setup 6). See
+  [UNINSTALL.md](UNINSTALL.md).
+- Logs for anything that failed: `<WSM>\logs\`. Note the commit from `<WSM>\dev-build.txt` with each result.

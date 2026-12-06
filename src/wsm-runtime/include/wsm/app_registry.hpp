@@ -1,17 +1,11 @@
 #pragma once
+#include "wsm/app_compat.hpp"
 #include "wsm/paths.hpp"
 #include <cstdint>
 #include <string>
 #include <vector>
 
 namespace wsm::runtime {
-
-enum class BinaryArch {
-    Unknown,
-    X86_64,
-    Arm64,
-    Universal,
-};
 
 struct AppBundleInfo {
     std::string id;                // CFBundleIdentifier or derived slug

@@ -183,7 +183,10 @@ int main(int argc, char** argv) {
                   << "Version:    " << info.version << "\n"
                   << "Min macOS:  " << info.min_macos << "\n"
                   << "Arch:       " << wsm::runtime::arch_to_string(info.arch) << "\n"
-                  << "ARM64 JIT:  " << (info.requires_arm64_translation ? "required" : "native x86_64") << "\n"
+                  << "Runs here:  " << (wsm::runtime::app_verdict(info.arch, info.min_macos) == wsm::runtime::AppVerdict::Ok
+                                            ? std::string("yes (or unknown)")
+                                            : wsm::runtime::verdict_message(wsm::runtime::app_verdict(info.arch, info.min_macos),
+                                                                            info.name, info.min_macos)) << "\n"
                   << "Executable: " << info.executable_path << "\n";
         return 0;
     }

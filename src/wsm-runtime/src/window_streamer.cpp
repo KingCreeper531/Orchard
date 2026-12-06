@@ -36,6 +36,9 @@
 namespace wsm::runtime {
 
 namespace {
+// The reporter sends at most 1,000,000 UTF-16 units of clipboard text: up to 3 MB of UTF-8,
+// 4 MB in base64.
+constexpr size_t kMaxClipboardB64 = 4u * 1024 * 1024;
 
 std::string b64_decode(const std::string& in) {
     static int T[256]; static bool init = false;
@@ -111,6 +114,9 @@ function bid(pid) {
   if (a && a.executableURL && !a.executableURL.isNil() && ObjC.unwrap(a.executableURL.lastPathComponent) === "talagentd") b = "__WSM_RESTORE_PLACEHOLDER__";
   if (b) bundles[pid] = b; return b;
 }
+// Features add their own reporting here (guest_channel.hpp): functions on wsmTick run once per loop.
+var wsmTick = [], wsmN = 0;
+/*WSM_EXTENSIONS*/
 var last = "", n = 0, lastSetup = null;
 // The pasteboard's changeCount never changes in this process (no run loop takes its
 // notifications: issue #163, Mac copies never reached Windows), so the text itself is compared,
@@ -127,6 +133,8 @@ while (true) {
         out("C " + ObjC.unwrap(t.dataUsingEncoding($.NSUTF8StringEncoding).base64EncodedStringWithOptions(0)));
     }
   }
+  ++wsmN;
+  for (var q = 0; q < wsmTick.length; q++) { try { wsmTick[q](wsmN); } catch (e) {} }
   var l = ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo(1 | 16, 0))) || [];
   var r = [], setup = false;
   for (var i = l.length - 1; i >= 0; i--) {   // back to front
@@ -799,10 +807,15 @@ void WindowStreamer::watch_loop() {
         if (!spawn(ssh_base() + quote_arg("test \"$(stat -f %Su /dev/console)\" = wsm && exec osascript -l JavaScript -"), p)) { Sleep(2000); continue; }
         watch_proc_ = p.process;
         DWORD wr = 0;
-        WriteFile(p.in_w, kWindowScript, static_cast<DWORD>(std::strlen(kWindowScript)), &wr, nullptr);
+        const std::string script = compose_reporter_script(kWindowScript, reporter_extensions_);
+        WriteFile(p.in_w, script.data(), static_cast<DWORD>(script.size()), &wr, nullptr);
         CloseHandle(p.in_w); p.in_w = nullptr;
 
-        std::string acc, last_list;
+        // Everything below came from inside macOS: lengths are capped here, not trusted there.
+        ReporterLineSplitter splitter;
+        std::vector<std::string> lines;
+        std::string last_list;
+        bool overflow = false;
         char buf[8192];
         DWORD n = 0;
         int64_t last_output = now_ms(); bool received_output = false;
@@ -819,12 +832,13 @@ void WindowStreamer::watch_loop() {
             }
             if (!ReadFile(p.out_r, buf, std::min<DWORD>(sizeof(buf), available), &n, nullptr) || !n) break;
             last_output = now_ms();
-            acc.append(buf, n);
-            size_t pos;
-            while ((pos = acc.find('\n')) != std::string::npos) {
-                std::string line = acc.substr(0, pos);
-                acc.erase(0, pos + 1);
-                if (!line.empty() && line.back() == '\r') line.pop_back();
+            lines.clear();
+            if (!splitter.feed(buf, n, lines)) {
+                std::ofstream(root_ + "\\logs\\window-stream.log", std::ios::app)
+                    << "Window reporter sent a line over " << kMaxReporterLine << " bytes; reconnecting\n";
+                overflow = true;
+            }
+            for (std::string& line : lines) {
                 // Screen dimensions arrive before AppKit finishes its cold
                 // start. Tight heartbeat deadlines apply only to the reporter
                 // loop, not the initial framework loading on a hard disk.
@@ -867,6 +881,7 @@ void WindowStreamer::watch_loop() {
                         }).detach();
                     }
                 } else if (line.rfind("C ", 0) == 0) {
+                    if (line.size() > 2 + kMaxClipboardB64) continue;   // the guest's own 1 MB limit, enforced here
                     std::string text = b64_decode(line.substr(2));
                     {
                         std::lock_guard<std::mutex> lk(clip_mu_);
@@ -886,8 +901,13 @@ void WindowStreamer::watch_loop() {
                 } else if (line == "K") {
                     // Unchanged: apply it again so windows missing from it finish closing.
                     if (!setup_active_ || setup_unhandled_) apply_window_list(last_list);
+                } else if (!guest_lines_.empty() &&
+                           guest_lines_.dispatch(line) == GuestLineRouter::Result::TooLong) {
+                    std::ofstream(root_ + "\\logs\\window-stream.log", std::ios::app)
+                        << "Dropped an oversized '" << line.substr(0, std::min<size_t>(line.find(' '), 8)) << "' line from macOS\n";
                 }
             }
+            if (overflow) break;
         }
         watching_.store(false);
         setup_detection_known_.store(false);

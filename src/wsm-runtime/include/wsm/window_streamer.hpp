@@ -12,6 +12,7 @@
 // Limits (honest): frame rate is bounded by screendump (~5-10 fps); windows that overlap
 // inside the runtime show whatever is on top there; the macOS menu bar is not mirrored yet.
 #include "wsm/compositor.hpp"
+#include "wsm/covered_windows.hpp"
 #include "wsm/guest_channel.hpp"
 #include "wsm/protocol.hpp"
 
@@ -21,6 +22,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <memory>
 #include <set>
 #include <mutex>
 #include <string>
@@ -291,6 +293,9 @@ private:
     std::function<void(const std::string&)> on_guest_clipboard_;
     GuestLineRouter guest_lines_;                    // set up before start(), read by watch_loop
     std::vector<std::string> reporter_extensions_;
+    // Covered windows (covered_windows.hpp): images of covered windows from macOS. Null unless
+    // the experimental flag file exists.
+    std::shared_ptr<covered::ImageStore> covered_;
     std::mutex share_mu_;
     std::string share_url_;
     bool share_on_ = false;

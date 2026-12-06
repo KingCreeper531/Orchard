@@ -67,3 +67,16 @@ add_test(NAME wsm_api_auth_tests COMMAND wsm_api_auth_tests)
 add_executable(wsm_guest_channel_tests wsm_guest_channel_tests.cpp)
 target_link_libraries(wsm_guest_channel_tests PRIVATE wsm-appman)
 add_test(NAME wsm_guest_channel_tests COMMAND wsm_guest_channel_tests)
+
+# Covered windows (experimental): image lines from macOS validated, decoded and composited;
+# the reporter extension parsed and run under node against stubs of the ObjC bridge.
+add_executable(wsm_covered_windows_tests wsm_covered_windows_tests.cpp)
+target_link_libraries(wsm_covered_windows_tests PRIVATE wsm-appman)
+add_test(NAME wsm_covered_windows_tests COMMAND wsm_covered_windows_tests)
+find_program(WSM_NODE node)
+if(WSM_NODE)
+    add_test(NAME wsm_covered_windows_jxa_tests
+        COMMAND "${WSM_NODE}" "${CMAKE_CURRENT_SOURCE_DIR}/wsm_covered_windows_jxa_test.js"
+            $<TARGET_FILE:wsm_covered_windows_tests>
+            "${PROJECT_SOURCE_DIR}/src/wsm-runtime/src/window_streamer.cpp")
+endif()

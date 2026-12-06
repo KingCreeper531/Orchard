@@ -2,6 +2,7 @@ add_library(wsm-appman STATIC
     src/api_auth.cpp
     src/app_compat.cpp
     src/app_registry.cpp
+    src/covered_windows.cpp
     src/guest_bridge.cpp
     src/guest_channel.cpp
     src/shell_integration.cpp
@@ -29,6 +30,7 @@ target_link_libraries(wsm-appman PUBLIC
     psapi
     winhttp
     bcrypt
+    windowscodecs
 )
 
 add_executable(wsm src/wsm_cli.cpp)

@@ -262,6 +262,31 @@ WindowStreamer::WindowStreamer(compositor::RootlessCompositor& compositor, std::
     char tmp[MAX_PATH] = {};
     DWORD n = GetTempPathA(MAX_PATH, tmp);
     ppm_path_ = (n > 0 && n < MAX_PATH ? std::string(tmp) : root_ + "\\cache\\tmp\\") + "wsm_stream_frame.ppm";
+    // Experimental, off unless its flag file exists: covered parts of windows from images
+    // macOS captures of each window by itself (covered_windows.hpp).
+    if (covered::enabled(root_)) {
+        auto store = std::make_shared<covered::ImageStore>();
+        auto log = [this](const std::string& s) {
+            if (!s.empty()) std::ofstream(root_ + "\\logs\\window-stream.log", std::ios::app) << s << "\n";
+        };
+        const bool ok =
+            add_guest_line_handler("I", covered::kMaxImagePayload, [this, store, log](const std::string& p) {
+                int sw, sh;
+                { std::lock_guard<std::mutex> lk(mu_); sw = screen_w_; sh = screen_h_; }
+                std::string msg;
+                if (store->on_image_line(p, sw, sh, now_ms(), msg) == covered::ImageStore::Status::Stored) {
+                    cap_kick_.store(true);
+                    cap_cv_.notify_one();
+                }
+                log(msg);
+            }) &&
+            add_guest_line_handler("Icap", covered::kMaxReasonPayload, [store, log](const std::string& p) { log(store->on_cap_line(p)); });
+        if (ok) {
+            covered_ = store;
+            add_reporter_extension(covered::reporter_jxa());
+        }
+        log(ok ? "Covered windows: experimental capture of covered windows is on" : "Covered windows: could not register its reporter lines");
+    }
 }
 
 WindowStreamer::~WindowStreamer() { stop(); }
@@ -1596,7 +1621,9 @@ void WindowStreamer::capture_loop() {
             bool geom_changed = prev_geom[g.wid] != geom;
             // Nothing changed inside this window: no work at all.
             const bool must_redo = settled && redo.count(g.wid);
-            if (!must_redo && !geom_changed && prev.count(g.wid) && !(dx0 < px + pw && px < dx1 && dy0 < py + ph && py < dy1)) continue;
+            // A covered window's image arrived from macOS: nothing changed in the framebuffer.
+            const bool new_image = covered_ && covered_->take_fresh(g.wid);
+            if (!must_redo && !new_image && !geom_changed && prev.count(g.wid) && !(dx0 < px + pw && px < dx1 && dy0 < py + ph && py < dy1)) continue;
             if (settled) redo.erase(g.wid); else redo.insert(g.wid);
             // Parts covered by other windows inside the runtime (crop-relative pixel rects).
             // Those pixels belong to the other app; they're masked below.
@@ -1631,7 +1658,12 @@ void WindowStreamer::capture_loop() {
                 uint8_t* d = &o.px[row * stride];
                 for (int c = 0; c < pw; ++c, r += 3, d += 4) { d[0] = r[2]; d[1] = r[1]; d[2] = r[0]; d[3] = 255; }
             }
-            if (!cover.empty()) {
+            if (covered_ && cover.empty()) covered_->uncovered(g.wid);
+            // macOS's own image of this window, where it still fits the window's size.
+            const bool from_image = covered_ && !cover.empty() &&
+                covered_->fill(g.wid, g.w, g.h, o.px.data(), pw, ph, px - static_cast<int>(g.x * sx), py - static_cast<int>(g.y * sy),
+                               static_cast<int>(g.w * sx), static_cast<int>(g.h * sy), cover);
+            if (!cover.empty() && !from_image) {
                 // Keep this window's own last pixels there; never seen yet: its own background
                 // (most common colour of a row through its uncovered content).
                 auto pit = clean.find(g.wid);

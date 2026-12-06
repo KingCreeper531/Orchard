@@ -779,6 +779,7 @@ int main() {
                 if (tnow - idle_paused_at > 7 * 60 * 1000 && !installer.busy() && !provisioner.busy() &&
                     !std::filesystem::exists(wsm_root + "\\runtime\\config\\setup-running")) {
                     idle_paused_at = 0;
+                    streamer.set_desktop(false);
                     runtime.resume(e);
                     if (streamer.watching()) streamer.quick("sudo shutdown -h now", nullptr, 5000);
                     runtime.shutdown(e);
@@ -1018,6 +1019,7 @@ int main() {
                 streamer.set_desktop(true);
             }
         } else if (tray_action == static_cast<int>(wsm::runtime::TrayAction::StopRuntime)) {
+            streamer.set_desktop(false);   // a Mac desktop still waiting for macOS: not any more
             if (!provisioner.busy()) {
                 if (streamer.watching()) streamer.quick("sudo shutdown -h now", nullptr, 5000);
                 std::string stop_error; runtime.shutdown(stop_error);
@@ -1025,6 +1027,7 @@ int main() {
         } else if (tray_action == static_cast<int>(wsm::runtime::TrayAction::Quit)) {
             // Finish normal guest shutdown when possible. During setup stop only our
             // supervised children; the image, partial downloads and disk stay on disk.
+            streamer.set_desktop(false);
             if (!provisioner.busy()) {
                 if (streamer.watching()) streamer.quick("sudo shutdown -h now", nullptr, 5000);
                 std::string stop_error; runtime.shutdown(stop_error);
@@ -1329,11 +1332,13 @@ int main() {
             }
         } else if (method == "POST" && path == "/api/vm/sleep") {
             // Pause: no CPU use, apps open again in seconds.
+            streamer.set_desktop(false);
             std::string e; bool ok = runtime.pause(e);
             resp = http_response(200, "OK", std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
         } else if (method == "POST" && path == "/api/vm/stop") {
             // A real OS shutdown first: macOS's normal "quit apps" shutdown waits forever on an
             // unsaved-document dialog nobody can see, and then the runtime gets powered off.
+            streamer.set_desktop(false);
             if (streamer.watching()) streamer.quick("sudo shutdown -h now", nullptr, 5000);
             std::string e; bool ok = runtime.shutdown(e);
             resp = http_response(ok ? 200 : 500, ok ? "OK" : "Internal Server Error", ok ? "{\"ok\":true,\"state\":\"stopped\"}" : "{\"ok\":false,\"error\":\"" + json_escape_str(e) + "\"}");

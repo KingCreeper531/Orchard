@@ -61,16 +61,17 @@ Start **WSM** from the Start menu. The setup wizard opens.
 ## 4. Apps that need Apple silicon (#62)
 
 You need two apps: one Intel or Universal, one built only for Apple silicon. Many apps offer both downloads;
-for example Visual Studio Code's **Apple silicon** `.zip` is arm64-only, its **Intel** one is not.
+for example Visual Studio Code's **Apple silicon** `.zip` is arm64-only, its **Intel** one is not. Windows can
+read an `.app` folder before installing it; a `.zip`, `.dmg` or `.pkg` is checked inside macOS while it installs.
 
 | # | Do | Expect |
 |---|----|--------|
 | 4.1 | Add the Intel/Universal app | Installs and opens as before |
-| 4.2 | Add the Apple-silicon `.app` (unzipped) from the Manager | Before installing: a prompt saying it needs Apple silicon, "Add it anyway?" Cancel adds nothing |
-| 4.3 | Add it anyway | Tile shows **Needs Apple silicon** |
-| 4.4 | Open that tile | Explains why at once instead of failing silently; **Open anyway** tries it (expected to fail in macOS) |
-| 4.5 | Add an Apple-silicon-only `.dmg` | Checked inside macOS during install; tile marked the same way |
-| 4.6 | Double-click an Apple-silicon `.app`/`.dmg` in File Explorer | Same warning from the Explorer handler |
+| 4.2 | Unzip the Apple-silicon `.zip` and drag the `.app` folder onto the Manager window | Before anything installs: it needs Apple silicon, "Add it anyway? It will be listed in your apps but won't open." Cancel adds nothing. (Not yet seen working: if dropping a folder does nothing at all, note it, since the file picker can't choose folders) |
+| 4.3 | Do it again and select OK | Tile shows **Needs Apple silicon** |
+| 4.4 | Open that tile | At once: why it can't run, and "Try to open it anyway?" Cancel does nothing; OK tries (expected to fail in macOS) |
+| 4.5 | **Add** the Apple-silicon `.zip` itself (or a `.dmg`) from the Manager | Installs (checked in macOS, not before); the tile is marked the same way |
+| 4.6 | Double-click an Apple-silicon `.dmg` in File Explorer | The install window runs; at the end WSM says the app can't run in its macOS |
 
 ## 5. Mac desktop and full screen (#109, #134)
 
@@ -87,6 +88,10 @@ for example Visual Studio Code's **Apple silicon** `.zip` is arm64-only, its **I
 ## 6. Sharing Windows files (security)
 
 Manager → Settings → **What macOS can see**. In macOS, check in Finder under `~/Windows` (and Terminal).
+
+> **Use throwaway folders only.** Steps 6.3–6.5 try to change, move and delete shared files, and only a working
+> build refuses. Make e.g. `D:\wsm-test\rw` and `D:\wsm-test\ro` with a few dummy files. Never use Documents,
+> Desktop, a drive root or anything you'd miss.
 
 | # | Do | Expect |
 |---|----|--------|
@@ -116,7 +121,7 @@ you can safely disconnect.
 
 | # | Do | Expect |
 |---|----|--------|
-| 8.1 | Settings → check for updates | "Up to date" (0.2.6); `runtime\config\auto-update` stays absent |
+| 8.1 | Settings → **Check now** | "Up to date" (0.2.6); `runtime\config\auto-update` stays absent |
 
 Signature checking of a downloaded update needs a release newer than the build and a signed installer. It's
 covered by `wsm_update_verify_tests`.

@@ -305,11 +305,18 @@ int main() {
     const auto parent = fs::current_path();
     const auto base = parent / ("wsm-storage-test-" + std::to_string(GetCurrentProcessId()));
     fs::create_directories(base);
-    int failed = selection(base, parent);
-    if (!failed) failed = dangling(base);
-    if (!failed) failed = classification(base);
-    if (!failed) failed = removal(base);
-    if (!failed) failed = checks();
+    // An exception (a file system call in the test itself, say) is reported, and still cleaned up after.
+    int failed = 0;
+    try {
+        failed = selection(base, parent);
+        if (!failed) failed = dangling(base);
+        if (!failed) failed = classification(base);
+        if (!failed) failed = removal(base);
+        if (!failed) failed = checks();
+    } catch (const std::exception& e) {
+        std::cerr << "FAILED with an exception: " << e.what() << '\n';
+        failed = 8;
+    }
     // Delete every test junction before recursively cleaning this verified unique test directory.
     for (const auto& name : {"app", "dangling-app", "partial-app", "unplugged-app", "installed", "broken-install"})
         drop_links(base / name);

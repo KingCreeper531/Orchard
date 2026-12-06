@@ -79,10 +79,22 @@ if (-not (Test-Path -LiteralPath $backup)) {
     Write-Host "==> Backed up the installed release to $backup"
 }
 
+# Copied over the installed files rather than in place of them: a file only the release has stays
+# (and is listed), so nothing setup might need goes missing.
+function Copy-Over([string]$from, [string]$to) {
+    if (Test-Path -LiteralPath $to) {
+        $ours = @(Get-ChildItem -LiteralPath $from -Recurse -File | ForEach-Object { $_.FullName.Substring($from.Length) })
+        Get-ChildItem -LiteralPath $to -Recurse -File | Where-Object { $ours -notcontains $_.FullName.Substring($to.Length) } |
+            ForEach-Object { Write-Host "    kept (only in the release): $($_.FullName)" }
+    }
+    New-Item -ItemType Directory -Force -Path $to | Out-Null
+    Copy-Item -Path (Join-Path $from '*') -Destination $to -Recurse -Force
+}
+
 foreach ($e in $exes) { Copy-Item -LiteralPath (Join-Path $BinDir $e) -Destination (Join-Path $Install "bin\$e") -Force }
-Copy-Tree (Join-Path $root 'src\wsm-manager') (Join-Path $Install 'ui')
+Copy-Over (Join-Path $root 'src\wsm-manager') (Join-Path $Install 'ui')
 foreach ($d in 'agent', 'provision') {
-    Copy-Tree (Join-Path $root "src\wsm-guest\$d") (Join-Path $Install "src\wsm-guest\$d")
+    Copy-Over (Join-Path $root "src\wsm-guest\$d") (Join-Path $Install "src\wsm-guest\$d")
 }
 # An automatic update would install a release over the swapped-in build: turn it off.
 $auto = Join-Path $Install 'runtime\config\auto-update'
@@ -90,7 +102,15 @@ if (Test-Path -LiteralPath $auto) {
     Remove-Item -LiteralPath $auto -Force
     Write-Host '==> Turned off automatic updates (they would replace this build). Turn them back on in Settings after -Restore.'
 }
-$commit = (& git -C $root rev-parse --short HEAD 2>$null)
+$commit = 'unknown'
+try {
+    $ErrorActionPreference = 'Continue'
+    $out = & git -C $root rev-parse --short HEAD 2>$null
+    if ($LASTEXITCODE -eq 0 -and $out) { $commit = "$out".Trim() }
+} catch {} finally { $ErrorActionPreference = 'Stop' }
+# A copied build without .git can carry its commit in commit.txt.
+$stamp = Join-Path $BinDir 'commit.txt'
+if ($commit -eq 'unknown' -and (Test-Path -LiteralPath $stamp)) { $commit = (Get-Content -LiteralPath $stamp -TotalCount 1).Trim() }
 "Local build $commit from $root, swapped in $(Get-Date -Format s). Undo: scripts\dev-swap.ps1 -Restore" |
     Set-Content -LiteralPath $marker -Encoding utf8
 Write-Host "==> Swapped in the build from $BinDir (commit $commit). Start WSM from the Start menu."

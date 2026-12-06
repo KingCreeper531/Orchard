@@ -1324,7 +1324,8 @@ int main() {
             if (fh != INVALID_HANDLE_VALUE) {
                 char fin[MAX_PATH * 2] = {};
                 DWORD fl = GetFinalPathNameByHandleA(fh, fin, sizeof(fin), FILE_NAME_NORMALIZED);
-                if (fl > 6 && fl < sizeof(fin)) where = std::string(fin).substr(std::string(fin).rfind("\\?\\", 0) == 0 ? 4 : 0);
+                // "\\?\D:\WSM-Runtime\..." -> "D:\...": the drive letter and probe_storage need it bare.
+                if (fl > 6 && fl < sizeof(fin)) where = wsm::runtime::strip_extended_path_prefix(fin);
                 CloseHandle(fh);
             }
             auto st = probe_storage(where);

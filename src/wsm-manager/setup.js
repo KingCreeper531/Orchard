@@ -164,6 +164,8 @@ const VIEWS = {
         const reset = document.createElement("button"); reset.className = "btn"; reset.type = "button";
         reset.textContent = "Use the default location";
         reset.onclick = async () => {
+          if (!confirm("Use WSM's default storage location? macOS then has to be set up again. Nothing on the other drive is deleted.\n\n" +
+                       "If that drive is only locked or disconnected, select Cancel, unlock or reconnect it, then select Check again.")) return;
           reset.disabled = true;
           const r = await api("/api/storage/reset", { method: "POST" });
           if (r.ok && !r.error) { S.env = null; await go("review"); return; }

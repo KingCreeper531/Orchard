@@ -34,3 +34,32 @@ We aim to acknowledge private reports within seven days. This is a best-effort
 target, not a guaranteed service level or fix deadline. We will investigate,
 communicate progress when possible and coordinate disclosure after assessing
 the report. Please allow time for reproduction, a fix and verification.
+
+## Signed updates
+
+WSM checks a downloaded installer's size and the SHA-256 digest GitHub publishes for
+it. That catches a damaged download, not a compromised release: whoever can publish
+the installer can publish its digest. So the updater also:
+
+- verifies the installer's Authenticode signature when it has one, and refuses one
+  that is broken or not trusted (an unsigned installer is still accepted, as today's
+  releases are not Authenticode-signed);
+- in builds that pin an update key, installs only releases that carry
+  `WSM-Setup-<version>.exe.sig`, an ECDSA P-256 / SHA-256 signature by that key over
+  the installer's name and digest (so an older signed installer can't be served as a
+  newer version). Such builds also skip `winget upgrade`, whose download WSM can't check.
+
+Upstream WSM builds pin no key or publisher and behave as before. A fork that wants
+signed updates:
+
+1. creates a key pair once with `packaging\sign-update.ps1 -NewKey -KeyFile <path>`
+   and keeps the key file offline (a password manager or a CI secret);
+2. puts the printed public key into `kUpdatePublicKey` in
+   `src/wsm-runtime/src/updater.cpp` (or builds with `/DWSM_UPDATE_PUBLIC_KEY="..."`;
+   `WSM_UPDATE_PUBLISHER` likewise pins an Authenticode publisher name);
+3. signs every release with
+   `packaging\sign-update.ps1 -Installer WSM-Setup-<version>.exe -KeyFile <path>`
+   and uploads the resulting `.sig` next to the installer.
+
+Losing the key means users of builds that pin it can only update by reinstalling;
+a leaked key should be replaced by shipping a build with a new one.

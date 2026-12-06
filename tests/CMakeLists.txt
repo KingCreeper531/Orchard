@@ -45,3 +45,15 @@ endif()
 add_executable(wsm_app_compat_tests wsm_app_compat_tests.cpp)
 target_link_libraries(wsm_app_compat_tests PRIVATE wsm-appman)
 add_test(NAME wsm_app_compat_tests COMMAND wsm_app_compat_tests)
+
+add_executable(wsm_share_tests wsm_share_tests.cpp)
+target_link_libraries(wsm_share_tests PRIVATE wsm-appman)
+add_test(NAME wsm_share_tests COMMAND wsm_share_tests)
+
+file(TO_CMAKE_PATH "${WSM_WEBVIEW2_DIR}" WSM_TEST_WEBVIEW2_DIR)   # forward slashes: it lands in a C string
+add_executable(wsm_update_verify_tests wsm_update_verify_tests.cpp)
+target_link_libraries(wsm_update_verify_tests PRIVATE wsm-appman)
+target_compile_definitions(wsm_update_verify_tests PRIVATE
+    WSM_TEST_SIGNED_PE="${WSM_TEST_WEBVIEW2_DIR}/build/native/x64/WebView2Loader.dll"
+    WSM_SIGN_SCRIPT="${PROJECT_SOURCE_DIR}/packaging/sign-update.ps1")
+add_test(NAME wsm_update_verify_tests COMMAND wsm_update_verify_tests)

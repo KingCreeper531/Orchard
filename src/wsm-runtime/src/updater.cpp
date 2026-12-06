@@ -4,13 +4,21 @@
 #include <windows.h>
 #include <winhttp.h>
 #include <bcrypt.h>
+#include <wincrypt.h>
+#include <wintrust.h>
+#include <softpub.h>
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <vector>
+
+#pragma comment(lib, "crypt32.lib")
+#pragma comment(lib, "wintrust.lib")
 
 namespace fs = std::filesystem;
 
@@ -20,6 +28,20 @@ namespace {
 constexpr const wchar_t* kHost = L"api.github.com";
 constexpr const wchar_t* kLatestPath = L"/repos/mxhm11cr/WSM/releases/latest";
 constexpr const char* kWingetId = "mxhm11cr.WSM";
+
+// A fork that signs its releases puts its key here (packaging\sign-update.ps1 -NewKey prints it),
+// or passes /DWSM_UPDATE_PUBLIC_KEY="..." to the compiler. Empty: releases need no signature,
+// exactly as before (upstream publishes none).
+#ifndef WSM_UPDATE_PUBLIC_KEY
+#define WSM_UPDATE_PUBLIC_KEY ""
+#endif
+constexpr const char* kUpdatePublicKey = WSM_UPDATE_PUBLIC_KEY;
+// Optional Authenticode pin: the installer must be validly signed by this publisher (the
+// certificate's display name). Empty: a valid signature or none.
+#ifndef WSM_UPDATE_PUBLISHER
+#define WSM_UPDATE_PUBLISHER ""
+#endif
+constexpr const char* kUpdatePublisher = WSM_UPDATE_PUBLISHER;
 
 int64_t unix_now() {
     return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -114,27 +136,56 @@ std::string json_string_after(const std::string& json, const std::string& key, s
     return json.substr(p + 1, e - p - 1);
 }
 
-bool sha256_file(const fs::path& file, std::string& hex) {
+// SHA-256 of a file (when `file` is set) or of `data`.
+bool sha256(const fs::path* file, const std::string& data, unsigned char digest[32]) {
     BCRYPT_ALG_HANDLE alg = nullptr;
     BCRYPT_HASH_HANDLE hash = nullptr;
     if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0) return false;
     bool ok = BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0) == 0;
-    std::ifstream in(file, std::ios::binary);
-    std::vector<char> buf(1 << 20);
-    while (ok && in) {
-        in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
-        const auto n = in.gcount();
-        if (n > 0) ok = BCryptHashData(hash, reinterpret_cast<PUCHAR>(buf.data()), static_cast<ULONG>(n), 0) == 0;
+    if (file) {
+        std::ifstream in(*file, std::ios::binary);
+        ok = ok && static_cast<bool>(in);
+        std::vector<char> buf(1 << 20);
+        while (ok && in) {
+            in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+            const auto n = in.gcount();
+            if (n > 0) ok = BCryptHashData(hash, reinterpret_cast<PUCHAR>(buf.data()), static_cast<ULONG>(n), 0) == 0;
+        }
+    } else if (ok && !data.empty()) {
+        ok = BCryptHashData(hash, reinterpret_cast<PUCHAR>(const_cast<char*>(data.data())), static_cast<ULONG>(data.size()), 0) == 0;
     }
-    unsigned char digest[32] = {};
-    ok = ok && BCryptFinishHash(hash, digest, sizeof(digest), 0) == 0;
+    ok = ok && BCryptFinishHash(hash, digest, 32, 0) == 0;
     if (hash) BCryptDestroyHash(hash);
     BCryptCloseAlgorithmProvider(alg, 0);
-    if (!ok) return false;
+    return ok;
+}
+
+bool sha256_file(const fs::path& file, std::string& hex) {
+    unsigned char digest[32] = {};
+    if (!sha256(&file, {}, digest)) return false;
     char h[65] = {};
     for (int i = 0; i < 32; ++i) snprintf(h + i * 2, 3, "%02x", digest[i]);
     hex = h;
     return true;
+}
+
+std::vector<unsigned char> from_base64(const std::string& b64) {
+    DWORD n = 0;
+    if (b64.empty() || !CryptStringToBinaryA(b64.c_str(), static_cast<DWORD>(b64.size()), CRYPT_STRING_BASE64, nullptr, &n, nullptr, nullptr))
+        return {};
+    std::vector<unsigned char> out(n);
+    if (!CryptStringToBinaryA(b64.c_str(), static_cast<DWORD>(b64.size()), CRYPT_STRING_BASE64, out.data(), &n, nullptr, nullptr))
+        return {};
+    out.resize(n);
+    return out;
+}
+
+std::string narrow(const std::wstring& w) {
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    std::string s(static_cast<size_t>(n > 0 ? n : 0), '\0');
+    if (n > 0) WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
+    return s;
 }
 
 int run_capture(const std::wstring& cmdline, std::string& out, DWORD timeout_ms) {
@@ -207,6 +258,112 @@ int compare_versions(const std::string& a, const std::string& b) {
     return 0;
 }
 
+std::string update_signed_message(const std::string& asset_name, const std::string& sha256_hex) {
+    std::string hex = sha256_hex;
+    for (auto& c : hex) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return "wsm-update-v1\n" + asset_name + "\n" + hex + "\n";
+}
+
+bool verify_update_signature(const std::string& asset_name, const std::string& sha256_hex,
+                             const std::string& signature_b64, const std::string& public_key_b64, std::string& error) {
+    const auto key = from_base64(public_key_b64);
+    const auto sig = from_base64(signature_b64);
+    if (key.size() != 64) { error = "This build's update key is malformed."; return false; }
+    if (sig.size() != 64) { error = "The update's signature is malformed."; return false; }
+    if (sha256_hex.size() != 64 || asset_name.empty()) { error = "The update can't be checked."; return false; }
+    unsigned char digest[32] = {};
+    if (!sha256(nullptr, update_signed_message(asset_name, sha256_hex), digest)) { error = "Windows' cryptography isn't available."; return false; }
+    // BCRYPT_ECCPUBLIC_BLOB: header, then X and Y.
+    std::vector<unsigned char> blob(sizeof(BCRYPT_ECCKEY_BLOB) + 64);
+    auto* hdr = reinterpret_cast<BCRYPT_ECCKEY_BLOB*>(blob.data());
+    hdr->dwMagic = BCRYPT_ECDSA_PUBLIC_P256_MAGIC;
+    hdr->cbKey = 32;
+    std::copy(key.begin(), key.end(), blob.begin() + sizeof(BCRYPT_ECCKEY_BLOB));
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_KEY_HANDLE handle = nullptr;
+    bool ok = BCryptOpenAlgorithmProvider(&alg, BCRYPT_ECDSA_P256_ALGORITHM, nullptr, 0) == 0 &&
+              BCryptImportKeyPair(alg, nullptr, BCRYPT_ECCPUBLIC_BLOB, &handle, blob.data(), static_cast<ULONG>(blob.size()), 0) == 0;
+    if (!ok) error = "This build's update key is malformed.";
+    else if (BCryptVerifySignature(handle, nullptr, digest, sizeof(digest), const_cast<PUCHAR>(sig.data()),
+                                   static_cast<ULONG>(sig.size()), 0) != 0) {
+        ok = false;
+        error = "The update isn't signed with WSM's update key.";
+    }
+    if (handle) BCryptDestroyKey(handle);
+    if (alg) BCryptCloseAlgorithmProvider(alg, 0);
+    return ok;
+}
+
+Authenticode check_authenticode(const std::wstring& file, std::string& publisher, std::string& detail) {
+    publisher.clear();
+    detail.clear();
+    WINTRUST_FILE_INFO fi{};
+    fi.cbStruct = sizeof(fi);
+    fi.pcwszFilePath = file.c_str();
+    GUID action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    WINTRUST_DATA wd{};
+    wd.cbStruct = sizeof(wd);
+    wd.dwUIChoice = WTD_UI_NONE;
+    wd.fdwRevocationChecks = WTD_REVOKE_NONE;
+    wd.dwUnionChoice = WTD_CHOICE_FILE;
+    wd.pFile = &fi;
+    wd.dwStateAction = WTD_STATEACTION_VERIFY;
+    wd.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;   // offline: never waits on a certificate server
+    const LONG st = WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &action, &wd);
+    const DWORD last = GetLastError();
+    Authenticode result = Authenticode::Untrusted;
+    if (st == ERROR_SUCCESS) {
+        result = Authenticode::Trusted;
+        if (CRYPT_PROVIDER_DATA* pd = WTHelperProvDataFromStateData(wd.hWVTStateData)) {
+            CRYPT_PROVIDER_SGNR* sg = WTHelperGetProvSignerFromChain(pd, 0, FALSE, 0);
+            if (sg && sg->csCertChain && sg->pasCertChain && sg->pasCertChain[0].pCert) {
+                wchar_t name[256] = {};
+                CertGetNameStringW(sg->pasCertChain[0].pCert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, nullptr, name, 256);
+                publisher = narrow(name);
+            }
+        }
+    } else if (st == TRUST_E_SUBJECT_FORM_UNKNOWN || st == TRUST_E_PROVIDER_UNKNOWN ||
+               (st == TRUST_E_NOSIGNATURE && (last == static_cast<DWORD>(TRUST_E_NOSIGNATURE) ||
+                                               last == static_cast<DWORD>(TRUST_E_SUBJECT_FORM_UNKNOWN) ||
+                                               last == static_cast<DWORD>(TRUST_E_PROVIDER_UNKNOWN)))) {
+        // No signature at all (Microsoft's documented way to tell it from a damaged one).
+        result = Authenticode::Unsigned;
+    }
+    if (result == Authenticode::Untrusted) {
+        char b[32];
+        snprintf(b, sizeof(b), "0x%08lx", static_cast<unsigned long>(st));
+        detail = b;
+    }
+    wd.dwStateAction = WTD_STATEACTION_CLOSE;
+    WinVerifyTrust(static_cast<HWND>(INVALID_HANDLE_VALUE), &action, &wd);
+    return result;
+}
+
+bool verify_installer(const std::wstring& file, const std::string& asset_name, const std::string& signature_b64,
+                      const UpdateTrust& trust, std::string& error) {
+    std::string publisher, detail;
+    const Authenticode ac = check_authenticode(file, publisher, detail);
+    if (ac == Authenticode::Untrusted) {
+        error = "The update's digital signature is broken or not trusted (" + detail + ").";
+        return false;
+    }
+    if (!trust.publisher.empty() && (ac != Authenticode::Trusted || publisher != trust.publisher)) {
+        error = ac == Authenticode::Trusted ? "The update is signed by " + publisher + ", not by " + trust.publisher + "."
+                                            : "The update isn't signed by " + trust.publisher + ".";
+        return false;
+    }
+    if (!trust.public_key_b64.empty()) {
+        if (signature_b64.empty()) { error = "The release has no update signature (" + asset_name + ".sig)."; return false; }
+        std::string hex;
+        const fs::path p(file);
+        if (!sha256_file(p, hex)) { error = "The downloaded update can't be read."; return false; }
+        if (!verify_update_signature(asset_name, hex, signature_b64, trust.public_key_b64, error)) return false;
+    }
+    return true;
+}
+
+UpdateTrust update_trust() { return {kUpdatePublicKey, kUpdatePublisher}; }
+
 Updater::Updater(std::string wsm_root) : root_(std::move(wsm_root)) {
     st_.current = kWsmVersion;
     std::error_code ec;
@@ -276,7 +433,7 @@ void Updater::check_now() {
         next.latest = tag;
         next.error.clear();
         // The Windows installer asset: WSM-Setup-<version>.exe.
-        next.installer_url.clear(); next.installer_size = 0; next.installer_sha256.clear();
+        next.installer_url.clear(); next.installer_size = 0; next.installer_sha256.clear(); next.installer_sig_url.clear();
         for (size_t from = 0;;) {
             size_t at = 0;
             const std::string url = json_string_after(body, "browser_download_url", from, &at);
@@ -296,8 +453,20 @@ void Updater::check_now() {
             if (digest_at < at && digest.rfind("sha256:", 0) == 0) next.installer_sha256 = digest.substr(7);
             break;
         }
+        // Its detached signature, "<installer>.sig" in the same release.
+        if (!next.installer_url.empty())
+            for (size_t from = 0;;) {
+                size_t at = 0;
+                const std::string url = json_string_after(body, "browser_download_url", from, &at);
+                if (url.empty()) break;
+                from = at + 1;
+                if (url == next.installer_url + ".sig" && url.rfind("https://github.com/", 0) == 0) { next.installer_sig_url = url; break; }
+            }
         next.available = !tag.empty() && compare_versions(tag, next.current) > 0 && !next.installer_url.empty();
-        if (next.available) next.winget = detect_winget();
+        // winget installs what its manifest names, out of reach of these checks: a build that pins
+        // a key or publisher always downloads and checks the installer itself.
+        const UpdateTrust trust = update_trust();
+        if (next.available && trust.public_key_b64.empty() && trust.publisher.empty()) next.winget = detect_winget();
     }
     std::lock_guard<std::mutex> l(mu_);
     st_ = next;
@@ -340,6 +509,16 @@ bool Updater::install(std::string& error) {
         if (ok && !s.installer_sha256.empty()) {
             std::string hex;
             if (!sha256_file(setup, hex) || hex != s.installer_sha256) { ok = false; dl_error = "The downloaded update didn't match its published checksum."; }
+        }
+        if (ok) {
+            // Beyond the checksum: Authenticode when present, and this build's key / publisher pin.
+            // The signature covers the name the tag says, so an older installer can't pose as new.
+            const UpdateTrust trust = update_trust();
+            std::string sig;
+            if (!trust.public_key_b64.empty() && !s.installer_sig_url.empty() &&
+                !https_get(widen(s.installer_sig_url), &sig, L"", 4096, dl_error))
+                ok = false;
+            if (ok) ok = verify_installer(setup.wstring(), "WSM-Setup-" + s.latest + ".exe", sig, trust, dl_error);
         }
         if (!ok) {
             fs::remove(setup, ec);

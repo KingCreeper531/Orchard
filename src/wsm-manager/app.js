@@ -494,7 +494,7 @@ function setSettings(open) {
   $("settings").setAttribute("aria-hidden", String(!open));
   $("scrim").hidden = !open;
   requestAnimationFrame(() => $("scrim").classList.toggle("show", open));
-  if (open) { $("close-settings").focus(); refreshAutoStart(); refreshUsbDevices(); refreshResources(); refreshUpdate(); refreshIdleShutdown(); refreshUiScale(); }
+  if (open) { $("close-settings").focus(); refreshAutoStart(); refreshUsbDevices(); refreshResources(); refreshUpdate(); refreshIdleShutdown(); refreshUiScale(); refreshShare(); }
   else {
     $("runtime-password").value = ""; $("runtime-password").type = "password";
     $("show-runtime-password").textContent = "Show";
@@ -697,6 +697,46 @@ $("open-shared").onclick = async () => {
   const r = await api("/api/fs/open", { method: "POST" });
   if (r.ok === false) toast(r.error || "Couldn't open Finder.", "bad");
 };
+// ---------- what macOS can see (Settings > Files) ----------
+// Widening (all drives, sharing back on, read-only -> read-write) is confirmed in a Windows
+// dialog by wsmd; folders come from the Windows folder picker only.
+const SHARE_NOTES = {
+  all: "Mac apps can read and change everything on this PC's drives in ~/Windows.",
+  folders: "Mac apps see only these folders in ~/Windows. Files dropped from elsewhere are copied into macOS.",
+  off: "Mac apps can't see your Windows files. Dropped files are copied into macOS.",
+};
+function renderShare(s) {
+  if (!s || !s.mode) return;
+  $("share-mode").value = s.mode;
+  $("share-note").textContent = SHARE_NOTES[s.mode] || "";
+  $("share-folders-row").hidden = s.mode !== "folders";
+  const list = $("share-folders");
+  list.replaceChildren();
+  if (!s.folders.length) list.textContent = "No folders chosen yet: macOS sees nothing until you add one.";
+  for (const f of s.folders) {
+    const row = document.createElement("div"); row.className = "share-folder";
+    const name = document.createElement("span"); name.className = "share-path"; name.title = f.path;
+    name.textContent = f.path + (f.available ? "" : " (not found)");
+    const ro = document.createElement("label"); ro.className = "share-ro";
+    const cb = document.createElement("input"); cb.type = "checkbox"; cb.checked = f.read_only;
+    cb.onchange = () => shareCall("/api/share/folders/access", `${cb.checked ? "ro" : "rw"} ${f.path}`);
+    ro.append(cb, " Read-only");
+    const rm = document.createElement("button"); rm.className = "btn"; rm.type = "button"; rm.textContent = "Remove";
+    rm.onclick = () => shareCall("/api/share/folders/remove", f.path);
+    row.append(name, ro, rm); list.appendChild(row);
+  }
+}
+async function refreshShare() { try { renderShare(await api("/api/share")); } catch {} }
+async function shareCall(path, body) {
+  let r;
+  try { r = await api(path, { method: "POST", body }); } catch { r = { ok: false }; }
+  if (r.ok) { renderShare(r); return; }
+  if (!r.cancelled) toast(r.error === "Not changed." ? "Sharing wasn't changed." : (r.error || "Couldn't change sharing."), "bad");
+  refreshShare();
+}
+$("share-mode").onchange = () => shareCall("/api/share/mode", $("share-mode").value);
+$("share-add-rw").onclick = () => shareCall("/api/share/folders/add", "rw");
+$("share-add-ro").onclick = () => shareCall("/api/share/folders/add", "ro");
 $("export-report").onclick = async () => {
   const r = await api("/api/diagnostics/export", { method: "POST" });
   toast(r.ok ? `Report saved to ${r.path}` : "Couldn't save the report.", r.ok ? "ok" : "bad");

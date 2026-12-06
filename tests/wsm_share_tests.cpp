@@ -117,6 +117,10 @@ int main() {
     for (const char* bad : {"", ".", "..", "...", "a.", "a ", "a:b", "a.txt::$DATA", "a\\b", "a/b", "nul", "NUL.txt", "con",
                             "Con .txt", "com1", "lpt9.log", "conin$", "a*", "a?", "a|b", "a\x01"})
         CHECK(!share_segment_ok(bad));
+    // NTFS allows 255 UTF-16 units per name, whatever their UTF-8 length.
+    CHECK(share_segment_ok(std::string(255, 'a')) && !share_segment_ok(std::string(256, 'a')));
+    CHECK(share_segment_ok(utf8(std::wstring(255, L'中'))) && !share_segment_ok(utf8(std::wstring(256, L'中'))));
+    CHECK(!share_segment_ok("\xff\xfe"));   // not UTF-8
     CHECK(path_within(L"C:\\Share\\x", L"C:\\Share") && path_within(L"c:\\share", L"C:\\Share") && path_within(L"C:\\x", L"C:\\"));
     CHECK(!path_within(L"C:\\Share2", L"C:\\Share") && !path_within(L"C:\\Sha", L"C:\\Share") && !path_within(L"D:\\Share", L"C:\\Share"));
 
@@ -206,8 +210,25 @@ int main() {
         CHECK(pol.access(B.substr(0, 3)) == ShareAccess::Listing);
         CHECK(pol.listing(B.substr(0, 3)).size() == 1);
     }
-    CHECK(pol.holds_chosen_folder(B) && pol.holds_chosen_folder(B + L"\\rw") && pol.holds_chosen_folder(B + L"\\ro"));
-    CHECK(!pol.holds_chosen_folder(B + L"\\rw\\sub"));
+    CHECK(pol.holds_protected(B) && pol.holds_protected(B + L"\\rw") && pol.holds_protected(B + L"\\ro"));
+    CHECK(!pol.holds_protected(B + L"\\rw\\sub"));
+    {
+        // A chosen folder that isn't there yet (a USB drive, a folder made later) is kept and
+        // shared once it appears.
+        ShareSettings later = settings;
+        later.folders.push_back({B + L"\\later", false});
+        const SharePolicy lp(later);
+        CHECK(lp.access(B + L"\\later") == ShareAccess::Denied && lp.access(B + L"\\later\\x.txt") == ShareAccess::Denied);
+        CHECK(!has(lp.listing(B), L"later") && lp.holds_protected(B + L"\\later"));
+        fs::create_directories(base / L"later");
+        CHECK(lp.access(B + L"\\later\\x.txt") == ShareAccess::ReadWrite && has(lp.listing(B), L"later"));
+        fs::remove(base / L"later", ec);
+        // WSM's own folder, inside a shared one: never reachable.
+        const SharePolicy hp(settings, {B + L"\\rw\\sub"});
+        CHECK(hp.access(B + L"\\rw\\sub\\b.txt") == ShareAccess::Denied && hp.access(B + L"\\rw\\sub") == ShareAccess::Denied);
+        CHECK(hp.access(B + L"\\rw\\a.txt") == ShareAccess::ReadWrite && hp.holds_protected(B + L"\\rw"));
+        CHECK(SharePolicy(settings, {B.substr(0, 3)}).access(B + L"\\rw\\a.txt") == ShareAccess::ReadWrite);   // never a whole drive
+    }
     CHECK(pol.shared_path_of(B + L"\\rw\\a.txt") == B + L"\\rw\\a.txt");
     {
         std::wstring fwd = B + L"/rw/sub/b.txt";
@@ -248,12 +269,21 @@ int main() {
         folders.mode = ShareMode::Folders; folders.folders = {{L"C:\\A", true}};
         off.mode = ShareMode::Off;
         CHECK(share_settings_widen(off, all) && share_settings_widen(off, folders) && share_settings_widen(folders, all));
-        CHECK(!share_settings_widen(all, folders) && !share_settings_widen(all, off) && !share_settings_widen(folders, off));
+        ShareSettings all_a = folders; all_a.mode = ShareMode::AllDrives;
+        CHECK(!share_settings_widen(all_a, folders) && !share_settings_widen(all, off) && !share_settings_widen(folders, off));
+        CHECK(share_settings_widen(all, folders));   // a folder new to the list is asked about in any mode
         ShareSettings rw = folders; rw.folders[0].read_only = false;
         ShareSettings more = folders; more.folders.push_back({L"C:\\B", true});
         CHECK(share_settings_widen(folders, rw) && !share_settings_widen(rw, folders) && share_settings_widen(folders, more));
         ShareSettings fewer = folders; fewer.folders.clear();
         CHECK(!share_settings_widen(folders, fewer));
+        // The folder list counts in every mode: it's what "chosen folders" will share later.
+        ShareSettings all_ro = folders, all_rw = rw;
+        all_ro.mode = all_rw.mode = ShareMode::AllDrives;
+        CHECK(share_settings_widen(all_ro, all_rw) && !share_settings_widen(all_rw, all_ro));
+        ShareSettings off_ro = folders; off_ro.mode = ShareMode::Off;
+        ShareSettings off_rw = off_ro; off_rw.folders[0].read_only = false;
+        CHECK(share_settings_widen(off_ro, off_rw) && !share_settings_widen(off_ro, off_ro));
 
         // Start from "all drives".
         fs::remove(root / L"runtime\\config\\share-off", ec);
@@ -263,38 +293,107 @@ int main() {
         bool answer = false;
         std::wstring picked = B + L"\\rw";
         int applied = 0;
-        ShareApi api{r, [&](const ShareSettings&) { ++applied; }, [&] { return picked; },
-                     [&](const std::string& q) { asked.push_back(q); return answer; }};
-        int st = 0;
-        std::string body;
-        auto call = [&](const char* m, const char* p, const std::string& b) { body.clear(); return handle_share_api(api, m, p, b, st, body); };
-        CHECK(!call("GET", "/api/shared", "") && !call("GET", "/api/sharex/y", ""));
-        CHECK(call("GET", "/api/share", "") && st == 200 && body.find("\"mode\":\"all\"") != std::string::npos);
-        CHECK(call("POST", "/api/share/mode", "folders") && st == 200 && asked.empty());        // narrower: no question
-        CHECK(call("POST", "/api/share/folders/add", "ro") && st == 200 && asked.empty());       // the person picked it
-        CHECK(load_share_settings(r).folders.size() == 1 && load_share_settings(r).folders[0].read_only);
+        bool last_on = false;
+        SharePolicy last_policy;
         const std::string folder = utf8(B + L"\\rw");
-        CHECK(call("POST", "/api/share/folders/access", "rw " + folder) && st == 403 && asked.size() == 1);   // widening, refused
-        CHECK(load_share_settings(r).folders[0].read_only);
-        answer = true;
-        CHECK(call("POST", "/api/share/folders/access", "rw " + folder) && st == 200 && !load_share_settings(r).folders[0].read_only);
-        answer = false;
-        CHECK(call("POST", "/api/share/mode", "all") && st == 403 && load_share_settings(r).mode == ShareMode::Folders);
-        CHECK(call("POST", "/api/share", "off") && st == 200 && load_share_settings(r).mode == ShareMode::Off);
-        CHECK(call("POST", "/api/share", "on") && st == 403 && load_share_settings(r).mode == ShareMode::Off);
-        answer = true;
-        CHECK(call("POST", "/api/share", "on") && st == 200 && load_share_settings(r).mode == ShareMode::Folders);   // the mode it had
-        picked = L"\\\\server\\share";
-        CHECK(call("POST", "/api/share/folders/add", "rw") && st == 400);
-        picked = B + L"\\missing";
-        CHECK(call("POST", "/api/share/folders/add", "rw") && st == 400);
-        picked.clear();
-        CHECK(call("POST", "/api/share/folders/add", "rw") && st == 200 && body.find("cancelled") != std::string::npos);
-        CHECK(call("POST", "/api/share/folders/add", "C:\\Windows") && st == 400);   // never a path from the request
-        CHECK(call("POST", "/api/share/folders/remove", folder) && st == 200 && load_share_settings(r).folders.empty());
-        CHECK(call("POST", "/api/share/folders/remove", folder) && st == 404);
-        CHECK(call("POST", "/api/share/mode", "everything") && st == 400);
-        CHECK(applied >= 5);
+        {
+            // Synchronous: the questions are answered before handle() returns.
+            ShareController api(r, [&](const SharePolicy& p, bool on) { ++applied; last_on = on; last_policy = p; },
+                                [&] { return picked; }, [&](const std::string& q) { asked.push_back(q); return answer; }, {}, false);
+            CHECK(applied == 1 && last_on);   // in force from the start
+            int st = 0;
+            std::string body;
+            auto call = [&](const char* m, const char* p, const std::string& b) { body.clear(); return api.handle(m, p, b, st, body); };
+            CHECK(!call("GET", "/api/shared", "") && !call("GET", "/api/sharex/y", ""));
+            CHECK(call("GET", "/api/share", "") && st == 200 && body.find("\"mode\":\"all\"") != std::string::npos &&
+                  body.find("\"pending\":false") != std::string::npos);
+            CHECK(call("POST", "/api/share/folders/add", "ro") && st == 200 && asked.empty());       // the person picked it
+            CHECK(load_share_settings(r).folders.size() == 1 && load_share_settings(r).folders[0].read_only);
+            // Still "all drives", but read-only -> read-write is wider all the same: asked.
+            CHECK(call("POST", "/api/share/folders/access", "rw " + folder) && st == 403 && asked.size() == 1);
+            CHECK(asked[0].find("WSM Manager") != std::string::npos && asked[0].find("macOS") != std::string::npos);
+            CHECK(load_share_settings(r).folders[0].read_only && api.settings().folders[0].read_only);
+            CHECK(call("POST", "/api/share/mode", "folders") && st == 200 && asked.size() == 1);        // narrower: no question
+            CHECK(last_policy.mode() == ShareMode::Folders && last_policy.access(B + L"\\rw\\a.txt") == ShareAccess::ReadOnly);
+            answer = true;
+            CHECK(call("POST", "/api/share/folders/access", "rw " + folder) && st == 200 && !load_share_settings(r).folders[0].read_only);
+            CHECK(last_policy.access(B + L"\\rw\\a.txt") == ShareAccess::ReadWrite);
+            answer = false;
+            CHECK(call("POST", "/api/share/mode", "all") && st == 403 && load_share_settings(r).mode == ShareMode::Folders);
+            CHECK(call("POST", "/api/share", "off") && st == 200 && load_share_settings(r).mode == ShareMode::Off && !last_on);
+            CHECK(call("POST", "/api/share", "on") && st == 403 && load_share_settings(r).mode == ShareMode::Off);
+            answer = true;
+            CHECK(call("POST", "/api/share", "on") && st == 200 && load_share_settings(r).mode == ShareMode::Folders && last_on);   // the mode it had
+            // What was applied is the baseline, not the files: settings changed behind wsmd's back
+            // don't make "all drives" look like no change.
+            answer = false;
+            {
+                ShareSettings planted = api.settings();
+                planted.mode = ShareMode::AllDrives;
+                std::string perr;
+                CHECK(save_share_settings(r, planted, perr));
+            }
+            const size_t before = asked.size();
+            CHECK(call("POST", "/api/share/mode", "all") && st == 403 && asked.size() == before + 1);
+            CHECK(api.settings().mode == ShareMode::Folders && last_policy.mode() == ShareMode::Folders);
+            CHECK(call("POST", "/api/share/folders/access", "ro " + folder) && st == 200 && load_share_settings(r).mode == ShareMode::Folders);
+            // WSM's own folder is never shared: not picked, and hidden inside a folder that is.
+            fs::create_directories(root / L"runtime\\config");
+            picked = (root / L"runtime").wstring();
+            CHECK(call("POST", "/api/share/folders/add", "rw") && st == 400 && body.find("own folder") != std::string::npos);
+            picked = B;
+            CHECK(call("POST", "/api/share/folders/add", "rw") && st == 200);
+            CHECK(last_policy.access(B + L"\\wsmroot\\runtime\\config\\share-folders") == ShareAccess::Denied);
+            CHECK(last_policy.access(B + L"\\wsmroot") == ShareAccess::Denied && last_policy.holds_protected(B + L"\\wsmroot"));
+            CHECK(last_policy.access(B + L"\\outside\\secret.txt") == ShareAccess::ReadWrite);
+            CHECK(call("POST", "/api/share/folders/remove", utf8(B)) && st == 200);
+            picked = L"\\\\server\\share";
+            CHECK(call("POST", "/api/share/folders/add", "rw") && st == 400);
+            picked = B + L"\\missing";
+            CHECK(call("POST", "/api/share/folders/add", "rw") && st == 400);
+            picked.clear();
+            CHECK(call("POST", "/api/share/folders/add", "rw") && st == 200 && body.find("cancelled") != std::string::npos);
+            CHECK(call("POST", "/api/share/folders/add", "C:\\Windows") && st == 400);   // never a path from the request
+            CHECK(call("POST", "/api/share/folders/remove", folder) && st == 200 && load_share_settings(r).folders.empty());
+            CHECK(call("POST", "/api/share/folders/remove", folder) && st == 404);
+            CHECK(call("POST", "/api/share/mode", "everything") && st == 400);
+            CHECK(applied >= 8);
+        }
+        {
+            // Asynchronous, as in wsmd: handle() answers at once while the question is open, and
+            // there is only ever one question.
+            HANDLE go = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            int questions = 0;
+            bool yes = true;
+            ShareController api(r, nullptr, [&] { return B + L"\\rw"; },
+                                [&](const std::string&) { ++questions; WaitForSingleObject(go, 10000); return yes; });
+            int st = 0;
+            std::string body;
+            auto call = [&](const char* m, const char* p, const std::string& b) { body.clear(); return api.handle(m, p, b, st, body); };
+            CHECK(api.settings().mode == ShareMode::Folders);
+            CHECK(call("POST", "/api/share/mode", "all") && st == 202 && body.find("\"pending\":true") != std::string::npos);
+            CHECK(api.pending());
+            CHECK(call("POST", "/api/share/folders/add", "rw") && st == 409);   // another question: not now
+            CHECK(call("POST", "/api/share/mode", "all") && st == 409);
+            CHECK(call("GET", "/api/share", "") && st == 200 && body.find("\"pending\":true") != std::string::npos);
+            CHECK(call("POST", "/api/share", "off") && st == 200 && api.settings().mode == ShareMode::Off);   // narrower: at once
+            SetEvent(go);
+            api.wait_idle();
+            CHECK(!api.pending() && questions == 1 && api.settings().mode == ShareMode::AllDrives);
+            CHECK(load_share_settings(r).mode == ShareMode::AllDrives);
+            CHECK(call("GET", "/api/share", "") && body.find("\"pending\":false") != std::string::npos &&
+                  body.find("\"message\":\"\"") != std::string::npos);
+            yes = false;
+            CHECK(call("POST", "/api/share/folders/add", "rw") && st == 202);   // the picker is the consent
+            api.wait_idle();
+            CHECK(api.settings().folders.size() == 1 && !api.settings().folders[0].read_only);
+            CHECK(call("POST", "/api/share/folders/access", "ro " + folder) && st == 200);
+            CHECK(call("POST", "/api/share/folders/access", "rw " + folder) && st == 202);
+            api.wait_idle();
+            CHECK(questions == 2 && api.settings().folders[0].read_only);
+            CHECK(call("GET", "/api/share", "") && body.find("\"message\":\"Not changed.\"") != std::string::npos);
+            CloseHandle(go);
+        }
     }
 
     // ---------------------------------------------------------------- the server
@@ -414,6 +513,39 @@ int main() {
         CHECK(!leftovers);
         // Into another chosen folder, across a "share" boundary (same volume here).
         CHECK(c.xfer("MOVE", d + L"\\dst.txt", B + L"\\Share\\dst.txt").status == 201 && read_all(base / L"Share\\dst.txt") == "new");
+    }
+
+    // Overwrite never replaces a chosen folder, or a folder holding one (a read-only folder
+    // inside a read-write one), or WSM's own folder: the old one would be set aside and deleted.
+    {
+        ShareSettings nested = settings;
+        nested.folders.push_back({B + L"\\rw\\proj\\archive", true});
+        fs::create_directories(base / L"rw\\proj\\archive");
+        fs::create_directories(base / L"rw\\wsm\\runtime");
+        write_file(base / L"rw\\proj\\archive\\keep.txt", "keep");
+        write_file(base / L"rw\\wsm\\runtime\\disk.img", "disk");
+        server.set_policy(SharePolicy(nested, {B + L"\\rw\\wsm"}));
+        const std::wstring d = B + L"\\rw";
+        for (const char* m : {"COPY", "MOVE"}) {
+            CHECK(c.xfer(m, d + L"\\sub", d + L"\\proj", "Overwrite: T\r\n").status == 403);
+            CHECK(c.xfer(m, d + L"\\sub", d + L"\\proj\\archive", "Overwrite: T\r\n").status == 403);
+            CHECK(c.xfer(m, d + L"\\sub", B + L"\\Share", "Overwrite: T\r\n").status == 403);
+            CHECK(c.xfer(m, d + L"\\sub", d + L"\\wsm", "Overwrite: T\r\n").status == 403);
+        }
+        CHECK(read_all(base / L"rw\\proj\\archive\\keep.txt") == "keep" && read_all(base / L"Share\\dst.txt") == "new");
+        CHECK(read_all(base / L"rw\\sub\\b.txt") == "bee" && read_all(base / L"rw\\wsm\\runtime\\disk.img") == "disk");
+        bool leftovers = false;
+        for (auto& e : fs::recursive_directory_iterator(base / L"rw\\proj")) leftovers |= e.path().filename().wstring().find(L".wsm-replaced-") != std::wstring::npos;
+        CHECK(!leftovers);
+        // WSM's own folder: not readable, writable, deletable or movable, even inside a shared one.
+        CHECK(c.get(d + L"\\wsm\\runtime\\disk.img").status == 404);
+        CHECK(c.put(d + L"\\wsm\\runtime\\disk.img", "x").status == 403 && read_all(base / L"rw\\wsm\\runtime\\disk.img") == "disk");
+        CHECK(c.del(d + L"\\wsm").status == 403 && c.xfer("MOVE", d + L"\\wsm", d + L"\\wsm2").status == 403);
+        CHECK(c.propfind(d).body.find("/wsm/") == std::string::npos);
+        // Replacing an ordinary folder in the same place still works.
+        CHECK(c.xfer("COPY", d + L"\\sub", d + L"\\proj\\other").status == 201 && read_all(base / L"rw\\proj\\other\\b.txt") == "bee");
+        CHECK(c.xfer("COPY", d + L"\\sub", d + L"\\proj\\other", "Overwrite: T\r\n").status == 204);
+        server.set_policy(pol);
     }
 
     // Range requests (#50): never an underflowed length.

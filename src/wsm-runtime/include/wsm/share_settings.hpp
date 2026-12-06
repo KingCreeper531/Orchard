@@ -102,6 +102,17 @@ bool save_share_settings(const std::string& wsm_root, const ShareSettings& s, st
 std::string share_settings_json(const ShareSettings& s);
 // A folder the user picked: must be on a local fixed/removable drive. Returns its canonical path.
 bool validate_share_folder(const std::wstring& picked, std::wstring& canonical, std::string& error);
+
+// The first-run choice, made once: when nothing about sharing was ever saved, a new installation
+// (macOS never set up: no runtime-ready.json, nor the copy a storage reset keeps) starts in
+// "chosen folders" mode with `folders` (each validated; one that isn't available is skipped), and
+// an existing one is pinned to all drives, as it always had. Either way share-mode is written, so
+// this never runs again. Returns the mode chosen, or nothing when settings already existed.
+enum class ShareDefault { None, NewInstallFolders, ExistingAllDrives };
+ShareDefault apply_default_share_settings(const std::string& wsm_root, const std::vector<std::wstring>& folders);
+// This user's Desktop, Documents and Downloads, where Windows keeps them (OneDrive included):
+// the folders the Finder sidebar links in macOS point to.
+std::vector<std::wstring> default_share_folders();
 // True when `next` lets macOS see or change something `prev` didn't: a wider mode, or a folder
 // that is new or no longer read-only, whatever the mode (the list takes effect once the mode
 // is "chosen folders", so it must not change unnoticed meanwhile).

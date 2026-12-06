@@ -703,6 +703,9 @@ int main() {
     // What is shared (all drives, chosen folders, off): Settings > Files, see share_settings.hpp.
     // The policy is in place before the server starts; WSM's program folder is never shared in
     // "chosen folders" mode (its data folder, wsm_root, is hidden by ShareController itself).
+    // A new installation shares only Desktop, Documents and Downloads until the user chooses
+    // otherwise; an existing one keeps sharing all drives. Decided once, before the first load.
+    wsm::runtime::apply_default_share_settings(wsm_root, wsm::runtime::default_share_folders());
     wchar_t share_exe[MAX_PATH]{};
     GetModuleFileNameW(nullptr, share_exe, MAX_PATH);
     wsm::runtime::ShareController share_ctl(wsm_root,

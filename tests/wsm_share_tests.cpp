@@ -285,6 +285,27 @@ int main() {
         ShareSettings off_rw = off_ro; off_rw.folders[0].read_only = false;
         CHECK(share_settings_widen(off_ro, off_rw) && !share_settings_widen(off_ro, off_ro));
 
+        // First run: a new installation shares only the given folders (unavailable or repeated ones
+        // skipped); one where macOS was set up keeps all drives; decided once.
+        auto forget = [&] {
+            for (const wchar_t* f : {L"share-off", L"share-mode", L"share-folders", L"runtime-ready.json"})
+                fs::remove(root / L"runtime\\config" / f, ec);
+        };
+        forget();
+        CHECK(apply_default_share_settings(r, {B + L"\\rw", L"", B + L"\\not-there", B + L"\\rw"}) == ShareDefault::NewInstallFolders);
+        {
+            const ShareSettings d = load_share_settings(r);
+            CHECK(d.mode == ShareMode::Folders && d.folders.size() == 1 && !d.folders[0].read_only);
+        }
+        CHECK(apply_default_share_settings(r, {}) == ShareDefault::None && load_share_settings(r).folders.size() == 1);
+        forget();
+        std::ofstream(root / L"runtime\\config\\runtime-ready.json") << "{}";
+        CHECK(apply_default_share_settings(r, {B + L"\\rw"}) == ShareDefault::ExistingAllDrives);
+        CHECK(load_share_settings(r).mode == ShareMode::AllDrives && load_share_settings(r).folders.empty());
+        CHECK(apply_default_share_settings(r, {B + L"\\rw"}) == ShareDefault::None);
+        forget();
+        CHECK(!default_share_folders().empty());
+
         // Start from "all drives".
         fs::remove(root / L"runtime\\config\\share-off", ec);
         fs::remove(root / L"runtime\\config\\share-mode", ec);

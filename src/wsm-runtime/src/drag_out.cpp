@@ -387,6 +387,12 @@ bool DragOutController::swallow_input() const {
     return committed_;
 }
 
+bool DragOutController::on_move(int x, int y) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (press_.down && std::abs(x - press_.x) + std::abs(y - press_.y) > 2) press_.moved = true;
+    return committed_;
+}
+
 void DragOutController::request_baseline_locked() {
     want_baseline_ = true;
     baseline_ = -1;
@@ -441,6 +447,9 @@ bool DragOutController::on_left_button(uint64_t window_id, bool pressed, int x, 
     std::lock_guard<std::mutex> lk(mu_);
     if (committed_) return true;
     if (pressed) {
+        // The last press never reported its release (its window closed, capture was taken): it
+        // may have been a drag, so what the pasteboard holds is unknown until read again.
+        if (press_.down) { want_baseline_ = true; baseline_ = -1; }
         ++gen_;
         press_ = Press{};
         press_.window = window_id;
@@ -454,7 +463,7 @@ bool DragOutController::on_left_button(uint64_t window_id, bool pressed, int x, 
     }
     const bool was_down = press_.down;
     press_.down = false;
-    const bool moved = std::abs(x - press_.x) + std::abs(y - press_.y) > 2;
+    const bool moved = press_.moved || std::abs(x - press_.x) + std::abs(y - press_.y) > 2;
     // After anything that could have been a drag, the drag pasteboard's count is read again.
     if ((was_down && moved) || (baseline_ < 0 && !want_baseline_ && !reading_)) request_baseline_locked();
     else if (want_baseline_) run_worker_locked();   // was waiting for the button to come up

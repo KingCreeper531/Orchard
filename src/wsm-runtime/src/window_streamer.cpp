@@ -1812,7 +1812,7 @@ void WindowStreamer::input_loop() {
 bool WindowStreamer::on_mouse_move(const proto::InputMouseMoveEvent& ev) {
     GuestWin g;   // the Mac desktop: origin 0,0 (the compositor maps to runtime screen points)
     if (ev.window_id == kDesktopId ? !watching_.load() : !lookup(ev.window_id, g)) return ev.window_id == kDesktopId;
-    if (drag_out_ && drag_out_->swallow_input()) return true;   // Windows owns the drag now
+    if (drag_out_ && drag_out_->on_move(g.x + ev.x, g.y + ev.y)) return true;   // Windows owns the drag now
     // Hover alone stays on VNC (no screendump churn), but right after a click, key or scroll
     // the pointer is usually walking through a menu or popover: keep frames fast meanwhile.
     queue_abs(g.x + ev.x, g.y + ev.y, now_ms() - last_press_ms_.load() < 2500);

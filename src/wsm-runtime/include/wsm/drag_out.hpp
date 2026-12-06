@@ -17,7 +17,8 @@
 //     but only when the share policy serves that path (SharePolicy::shared_path_of) and it is an
 //     existing file; anything else from the Mac disk is copied with scp, before the drag starts,
 //     into <wsm_root>\cache\dragout\<random>\ under a sanitised name. Folders are skipped.
-//     Limits: 64 files, 512 MiB copied in all, 30 s of copying; past those, items are skipped.
+//     Limits: 64 files, 512 MiB copied in all; past those, items are skipped. No new file is
+//     started after 30 s of copying (one scp may itself run up to its own 120 s timeout).
 //  4. Right before the Windows drag starts (on the window thread, button still down, pointer
 //     still outside every WSM window) the Mac drag is called off: the pointer goes back to where
 //     the button went down, Escape is pressed and the button released there. Escape cancels an
@@ -141,7 +142,9 @@ public:
     // Every left button press/release on a WSM window, at runtime point (x, y). True: swallow it
     // (the Mac drag was called off and Windows owns the gesture).
     bool on_left_button(uint64_t window_id, bool pressed, int x, int y);
-    // Pointer moves are not forwarded while Windows owns the gesture.
+    // Every pointer move on a WSM window (runtime point): how far a press wandered counts, not
+    // only where it ended. True: don't forward it (Windows owns the gesture).
+    bool on_move(int x, int y);
     bool swallow_input() const;
     // The compositor: the left button is down in `window_id` and the pointer is over a window
     // that isn't WSM's. Returns at once; the work is on a worker thread.
@@ -156,6 +159,7 @@ private:
         int x = 0, y = 0;
         int64_t baseline = -1;   // the changeCount known before this press (-1: unknown)
         bool down = false;
+        bool moved = false;      // went more than 2 points from (x, y) at some point
         bool asked = false;
         uint64_t gen = 0;
     };

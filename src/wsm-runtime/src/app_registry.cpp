@@ -49,7 +49,9 @@ std::string arch_to_string(BinaryArch a) {
     }
 }
 
-bool inspect_macos_app(const std::string& path, AppBundleInfo& out, std::string& err) {
+namespace {
+
+bool inspect_macos_app_unchecked(const std::string& path, AppBundleInfo& out, std::string& err) {
     namespace fs = std::filesystem;
     if (!fs::exists(path)) {
         err = "Path does not exist: " + path;
@@ -79,28 +81,26 @@ bool inspect_macos_app(const std::string& path, AppBundleInfo& out, std::string&
         out.version = extract_plist_string(xml, "CFBundleShortVersionString");
         out.min_macos = extract_plist_string(xml, "LSMinimumSystemVersion");
 
+        // Only the executable the bundle names decides its architecture. A script launcher or
+        // an unreadable file stays Unknown: Contents/MacOS may also hold helpers, and an
+        // arm64-only helper must not get a runnable app refused (#62).
         std::string exec_name = extract_plist_string(xml, "CFBundleExecutable");
-        if (!exec_name.empty()) {
+        if (!exec_name.empty() && exec_name.find_first_of("\\/:") == std::string::npos) {
             fs::path exec_p = fs::path(path) / "Contents" / "MacOS" / exec_name;
             out.executable_path = exec_p.string();
             out.arch = inspect_macho_architecture(out.executable_path);
         }
 
-        // Fallback when the plist names no readable executable:
-        // scan Contents/MacOS/* directly for the primary Mach-O executable and Contents/Resources/*.icns for icon
-        if (out.executable_path.empty() || out.arch == BinaryArch::Unknown) {
+        // No executable named: show the first Mach-O in Contents/MacOS as the path, without
+        // taking its architecture for the app's.
+        if (out.executable_path.empty()) {
             std::error_code ec;
-            fs::path macos_dir = fs::path(path) / "Contents" / "MacOS";
-            if (fs::is_directory(macos_dir, ec)) {
-                for (const auto& entry : fs::directory_iterator(macos_dir, ec)) {
-                    if (!entry.is_regular_file(ec)) continue;
-                    BinaryArch a = inspect_macho_architecture(entry.path().string());
-                    if (a != BinaryArch::Unknown) {
-                        out.executable_path = entry.path().string();
-                        out.arch = a;
-                        break;
-                    }
-                }
+            fs::directory_iterator it(fs::path(path) / "Contents" / "MacOS", ec), end;
+            for (; !ec && it != end; it.increment(ec)) {
+                std::error_code fec;
+                if (!it->is_regular_file(fec) || macho_arch_of_file(it->path()) == BinaryArch::Unknown) continue;
+                try { out.executable_path = it->path().string(); } catch (...) { continue; }  // non-ANSI name
+                break;
             }
         }
 
@@ -112,14 +112,12 @@ bool inspect_macos_app(const std::string& path, AppBundleInfo& out, std::string&
         }
         if (out.icon_path.empty()) {
             std::error_code ec;
-            fs::path res_dir = fs::path(path) / "Contents" / "Resources";
-            if (fs::is_directory(res_dir, ec)) {
-                for (const auto& entry : fs::directory_iterator(res_dir, ec)) {
-                    if (entry.is_regular_file(ec) && entry.path().extension() == ".icns") {
-                        out.icon_path = entry.path().string();
-                        break;
-                    }
-                }
+            fs::directory_iterator it(fs::path(path) / "Contents" / "Resources", ec), end;
+            for (; !ec && it != end; it.increment(ec)) {
+                std::error_code fec;
+                if (!it->is_regular_file(fec) || it->path().extension() != ".icns") continue;
+                try { out.icon_path = it->path().string(); } catch (...) { continue; }  // non-ANSI name
+                break;
             }
         }
     } else {
@@ -135,6 +133,19 @@ bool inspect_macos_app(const std::string& path, AppBundleInfo& out, std::string&
 
     out.requires_arm64_translation = (out.arch == BinaryArch::Arm64);
     return true;
+}
+
+} // namespace
+
+bool inspect_macos_app(const std::string& path, AppBundleInfo& out, std::string& err) {
+    // std::filesystem throws for unreadable entries and names outside the ANSI code page; the
+    // callers (wsmd's HTTP thread among them) expect an error, not an exception.
+    try {
+        return inspect_macos_app_unchecked(path, out, err);
+    } catch (const std::exception& e) {
+        err = std::string("The app couldn't be read: ") + e.what();
+        return false;
+    }
 }
 
 AppRegistry::AppRegistry(std::string storage_file) : storage_file_(std::move(storage_file)) {}

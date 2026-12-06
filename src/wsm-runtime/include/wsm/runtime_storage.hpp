@@ -66,4 +66,8 @@ bool remove_tree_no_follow(const std::filesystem::path& path);
 // its target listed in kept. The chosen storage folder itself goes only if it ends up empty.
 bool remove_runtime_data(const std::filesystem::path& root, std::vector<std::filesystem::path>& kept,
                          std::string& error);
+
+// A path from GetFinalPathNameByHandle without its "\\?\" prefix: "\\?\D:\x" -> "D:\x" and
+// "\\?\UNC\server\share" -> "\\server\share". Anything else is returned as it is.
+std::string strip_extended_path_prefix(const std::string& path);
 }

@@ -343,4 +343,10 @@ bool remove_runtime_data(const fs::path& root, std::vector<fs::path>& kept, std:
         error = "WSM's data couldn't be removed."; return false;
     }
 }
+
+std::string strip_extended_path_prefix(const std::string& path) {
+    if (path.rfind("\\\\?\\UNC\\", 0) == 0) return "\\\\" + path.substr(8);
+    if (path.rfind("\\\\?\\", 0) == 0) return path.substr(4);
+    return path;
+}
 }

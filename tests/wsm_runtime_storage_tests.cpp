@@ -7,6 +7,7 @@
 #include <winioctl.h>
 #include <shlobj.h>
 #include <wrl/client.h>
+#include <cctype>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -301,6 +302,27 @@ int checks() {
 }
 }
 
+// Settings > Storage names the drive from GetFinalPathNameByHandle, which starts with "\\?\".
+int final_paths(const fs::path& base) {
+    CHECK(strip_extended_path_prefix("\\\\?\\D:\\WSM-Runtime\\vms\\disk.qcow2") == "D:\\WSM-Runtime\\vms\\disk.qcow2");
+    CHECK(strip_extended_path_prefix("\\\\?\\UNC\\server\\share\\x") == "\\\\server\\share\\x");
+    CHECK(strip_extended_path_prefix("C:\\WSM") == "C:\\WSM" && strip_extended_path_prefix("").empty());
+    CHECK(strip_extended_path_prefix("\\?\\C:\\x") == "\\?\\C:\\x");   // not the prefix: left alone
+    // What the API does with a real file: the drive letter comes out.
+    const auto file = base / "final-path-probe.txt";
+    std::ofstream(file) << "x";
+    HANDLE h = CreateFileW(file.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    char fin[MAX_PATH * 2] = {};
+    const DWORD n = GetFinalPathNameByHandleA(h, fin, sizeof(fin), FILE_NAME_NORMALIZED);
+    CloseHandle(h);
+    CHECK(n > 6 && n < sizeof(fin));
+    const std::string bare = strip_extended_path_prefix(fin);
+    CHECK(bare.size() > 2 && bare[1] == ':' && std::toupper(static_cast<unsigned char>(bare[0])) == std::toupper(static_cast<unsigned char>(base.string()[0])));
+    return 0;
+}
+
 int main() {
     const auto parent = fs::current_path();
     const auto base = parent / ("wsm-storage-test-" + std::to_string(GetCurrentProcessId()));
@@ -313,6 +335,7 @@ int main() {
         if (!failed) failed = classification(base);
         if (!failed) failed = removal(base);
         if (!failed) failed = checks();
+        if (!failed) failed = final_paths(base);
     } catch (const std::exception& e) {
         std::cerr << "FAILED with an exception: " << e.what() << '\n';
         failed = 8;

@@ -90,7 +90,10 @@ HWND manager_window() { return FindWindowW(L"WsmNativeManagerWindow", nullptr); 
 // ---------------------------------------------------------------- paths
 
 bool share_segment_ok(const std::string& s) {
-    if (s.empty() || s == "." || s == ".." || s.size() > 255) return false;
+    if (s.empty() || s == "." || s == "..") return false;
+    // NTFS allows 255 UTF-16 units per name (a CJK character is 3 UTF-8 bytes but 1 unit).
+    const int units = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (units <= 0 || units > 255) return false;
     for (unsigned char c : s)
         if (c < 0x20 || c == 0x7f || c == '\\' || c == '/' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' ||
             c == '>' || c == '|')
@@ -164,12 +167,19 @@ std::wstring resolve_share_path(const std::wstring& path) {
 
 // ---------------------------------------------------------------- policy
 
-SharePolicy::SharePolicy(const ShareSettings& s) : mode_(s.mode) {
+SharePolicy::SharePolicy(const ShareSettings& s, const std::vector<std::wstring>& hidden) : mode_(s.mode) {
     if (mode_ != ShareMode::Folders) return;
     for (const auto& f : s.folders) {
-        std::wstring c = final_path_of(f.path);
-        if (c.empty() || !is_dir(c)) continue;
-        roots_.push_back({c, f.read_only});
+        const std::wstring c = final_path_of(f.path);
+        if (!c.empty() && !is_dir(c)) continue;   // a file, not a folder
+        if (c.empty() && !drive_path(f.path)) continue;
+        roots_.push_back({c.empty() ? strip_trailing_sep(f.path) : c, f.read_only});
+    }
+    for (const auto& h : hidden) {
+        if (strip_trailing_sep(h).size() <= 3) continue;   // never a whole drive by accident
+        const std::wstring c = final_path_of(h);
+        if (!c.empty()) hidden_.push_back(c);
+        else if (drive_path(h)) hidden_.push_back(strip_trailing_sep(h));
     }
 }
 
@@ -196,11 +206,18 @@ ShareAccess SharePolicy::access(const std::wstring& path, std::wstring* resolved
     return a;
 }
 
+bool SharePolicy::hidden(const std::wstring& resolved) const {
+    for (const auto& h : hidden_) if (path_within(resolved, h)) return true;
+    return false;
+}
+
 ShareAccess SharePolicy::classify(const std::wstring& canonical) const {
+    if (hidden(canonical)) return ShareAccess::Denied;
     const SharedFolder* best = nullptr;
     for (const auto& root : roots_)
         if (path_within(canonical, root.path) && (!best || root.path.size() > best->path.size())) best = &root;
-    if (best) return best->read_only ? ShareAccess::ReadOnly : ShareAccess::ReadWrite;
+    // A chosen folder that isn't there (yet) shares nothing, so macOS can't create it either.
+    if (best) return !is_dir(best->path) ? ShareAccess::Denied : best->read_only ? ShareAccess::ReadOnly : ShareAccess::ReadWrite;
     for (const auto& root : roots_)
         if (path_within(root.path, canonical)) return ShareAccess::Listing;
     return ShareAccess::Denied;
@@ -213,6 +230,7 @@ std::vector<std::wstring> SharePolicy::listing(const std::wstring& resolved) con
         out.push_back(n);
     };
     for (const auto& root : roots_) {
+        if (!is_dir(root.path)) continue;   // not there right now
         if (resolved.empty()) { add(root.path.substr(0, 1)); continue; }
         if (root.path.size() <= resolved.size() || !path_within(root.path, resolved)) continue;
         size_t from = resolved.size() + (resolved.back() == L'\\' ? 0 : 1);
@@ -221,8 +239,9 @@ std::vector<std::wstring> SharePolicy::listing(const std::wstring& resolved) con
     return out;
 }
 
-bool SharePolicy::holds_chosen_folder(const std::wstring& resolved) const {
+bool SharePolicy::holds_protected(const std::wstring& resolved) const {
     for (const auto& root : roots_) if (path_within(root.path, resolved)) return true;
+    for (const auto& h : hidden_) if (path_within(h, resolved)) return true;
     return false;
 }
 
@@ -299,10 +318,10 @@ bool validate_share_folder(const std::wstring& picked, std::wstring& canonical, 
 }
 
 bool share_settings_widen(const ShareSettings& prev, const ShareSettings& next) {
-    if (next.mode == ShareMode::Off) return false;
-    if (prev.mode == ShareMode::Off) return true;
-    if (next.mode == ShareMode::AllDrives) return prev.mode != ShareMode::AllDrives;
-    if (prev.mode == ShareMode::AllDrives) return false;
+    if (next.mode != ShareMode::Off) {
+        if (prev.mode == ShareMode::Off) return true;
+        if (next.mode == ShareMode::AllDrives && prev.mode != ShareMode::AllDrives) return true;
+    }
     for (const auto& f : next.folders) {
         const SharedFolder* was = find_folder(prev.folders, f.path);
         if (!was || (was->read_only && !f.read_only)) return true;
@@ -312,71 +331,203 @@ bool share_settings_widen(const ShareSettings& prev, const ShareSettings& next) 
 
 // ---------------------------------------------------------------- API
 
-bool handle_share_api(const ShareApi& api, const std::string& method, const std::string& path,
-                      const std::string& request_body, int& status, std::string& body) {
+namespace {
+// Who may be asking: the request can't tell WSM Manager from a program in macOS.
+const char* kAsker = "WSM Manager, or a program inside macOS, asks to ";
+
+std::string widen_question(const ShareSettings& prev, const ShareSettings& next) {
+    if (next.mode == ShareMode::AllDrives && prev.mode != ShareMode::AllDrives)
+        return std::string(kAsker) + "let macOS read and change everything on your Windows drives (~/Windows in macOS).\n\nAllow it?";
+    if (prev.mode == ShareMode::Off && next.mode != ShareMode::Off)
+        return std::string(kAsker) + "let macOS see the folders chosen in WSM Settings > Files again.\n\nAllow it?";
+    std::string list;
+    for (const auto& f : next.folders) {
+        const SharedFolder* was = find_folder(prev.folders, f.path);
+        if (!was || (was->read_only && !f.read_only)) list += "\n  " + narrow(f.path);
+    }
+    return std::string(kAsker) + "let macOS change the files in:" + list + "\n\nAllow it?";
+}
+
+std::wstring path_of_root(const std::string& wsm_root) { return fs::path(wsm_root).wstring(); }   // ANSI, as wsmd keeps it
+} // namespace
+
+ShareController::ShareController(std::string wsm_root, Apply apply, std::function<std::wstring()> pick_folder,
+                                 std::function<bool(const std::string&)> confirm, std::vector<std::wstring> hidden, bool async)
+    : root_(std::move(wsm_root)), apply_(std::move(apply)), pick_(std::move(pick_folder)), confirm_(std::move(confirm)),
+      hidden_(std::move(hidden)), async_(async) {
+    // WSM's own folder: its runtime\config holds these settings, its runtime the Mac's disk.
+    hidden_.push_back(path_of_root(root_));
+    current_ = load_share_settings(root_);
+    on_mode_ = saved_on_mode(root_);
+    std::lock_guard<std::mutex> l(mu_);
+    if (apply_) apply_(SharePolicy(current_, hidden_), current_.mode != ShareMode::Off);
+}
+
+ShareController::~ShareController() { wait_idle(); }
+
+void ShareController::wait_idle() {
+    std::thread t;
+    {
+        std::lock_guard<std::mutex> l(mu_);
+        t = std::move(worker_);
+    }
+    if (t.joinable()) t.join();
+}
+
+ShareSettings ShareController::settings() const {
+    std::lock_guard<std::mutex> l(mu_);
+    return current_;
+}
+
+bool ShareController::pending() const {
+    std::lock_guard<std::mutex> l(mu_);
+    return busy_;
+}
+
+std::string ShareController::state_json_locked() const {
+    const std::string j = share_settings_json(current_);
+    return "{\"pending\":" + std::string(busy_ ? "true" : "false") + ",\"message\":\"" + jesc(message_) + "\"," + j.substr(1);
+}
+
+bool ShareController::commit_locked(const ShareSettings& next, std::string& error) {
+    if (!save_share_settings(root_, next, error)) return false;
+    current_ = next;
+    if (next.mode != ShareMode::Off) on_mode_ = next.mode;
+    if (apply_) apply_(SharePolicy(current_, hidden_), current_.mode != ShareMode::Off);
+    return true;
+}
+
+void ShareController::run_dialog(std::function<void()> job) {
+    // Called with busy_ set. The thread before this one has finished (busy_ was clear).
+    if (!async_) { job(); std::lock_guard<std::mutex> l(mu_); busy_ = false; return; }
+    std::thread old;
+    {
+        std::lock_guard<std::mutex> l(mu_);
+        old = std::move(worker_);
+    }
+    if (old.joinable()) old.join();
+    std::lock_guard<std::mutex> l(mu_);
+    worker_ = std::thread([this, job] {
+        job();
+        std::lock_guard<std::mutex> l2(mu_);
+        busy_ = false;
+    });
+}
+
+bool ShareController::handle(const std::string& method, const std::string& path, const std::string& request_body, int& status,
+                             std::string& body) {
     if (path != "/api/share" && path.rfind("/api/share/", 0) != 0) return false;
     std::string arg = request_body;
     while (!arg.empty() && (arg.back() == '\r' || arg.back() == '\n' || arg.back() == ' ')) arg.pop_back();
-    const ShareSettings prev = load_share_settings(api.wsm_root);
-    ShareSettings next = prev;
-    std::string question;
     status = 200;
+    auto done = [&](int st, const std::string& b) { status = st; body = b; return true; };
+    auto busy_reply = [&] {
+        return done(409, "{\"ok\":false,\"busy\":true,\"error\":\"Answer WSM's question on the Windows desktop first.\"}");
+    };
 
     if (method == "GET" && path == "/api/share") {
-        body = share_settings_json(prev);
-        return true;
-    } else if (method == "POST" && (path == "/api/share" || path == "/api/share/mode")) {
-        if (path == "/api/share" && (arg == "on" || arg == "off")) next.mode = arg == "on" ? saved_on_mode(api.wsm_root) : ShareMode::Off;
-        else if (path == "/api/share/mode" && (arg == "all" || arg == "folders" || arg == "off"))
-            next.mode = arg == "all" ? ShareMode::AllDrives : arg == "folders" ? ShareMode::Folders : ShareMode::Off;
-        else { status = 400; body = fail("Unknown sharing mode."); return true; }
-        question = next.mode == ShareMode::AllDrives
-                       ? "Let macOS read and change everything on your Windows drives?\n\nMac apps will see all of this PC's drives in ~/Windows."
-                       : "Let macOS see the folders chosen in WSM Settings > Files?";
-    } else if (method == "POST" && path == "/api/share/folders/add") {
-        if (arg != "ro" && arg != "rw") { status = 400; body = fail("Say ro or rw."); return true; }
-        if (next.folders.size() >= 64) { status = 400; body = fail("Up to 64 folders can be shared."); return true; }
-        // The folder comes from the Windows picker only, never from the request.
-        const std::wstring picked = api.pick_folder ? api.pick_folder() : std::wstring();
-        if (picked.empty()) { body = "{\"ok\":false,\"cancelled\":true}"; return true; }
-        std::wstring canonical;
-        std::string error;
-        if (!validate_share_folder(picked, canonical, error)) { status = 400; body = fail(error); return true; }
-        bool found = false;
-        for (auto& f : next.folders)
-            if (iequal(f.path, canonical)) { f.read_only = arg == "ro"; found = true; }
-        if (!found) next.folders.push_back({canonical, arg == "ro"});
-    } else if (method == "POST" && path == "/api/share/folders/remove") {
-        const std::wstring p = widen(arg);
-        auto it = std::remove_if(next.folders.begin(), next.folders.end(), [&](const SharedFolder& f) { return iequal(f.path, p); });
-        if (it == next.folders.end()) { status = 404; body = fail("That folder isn't shared."); return true; }
-        next.folders.erase(it, next.folders.end());
-    } else if (method == "POST" && path == "/api/share/folders/access") {
-        const bool ro = arg.rfind("ro ", 0) == 0;
-        if (!ro && arg.rfind("rw ", 0) != 0) { status = 400; body = fail("Say ro or rw and the folder."); return true; }
-        const std::wstring p = widen(arg.substr(3));
-        bool found = false;
-        for (auto& f : next.folders) if (iequal(f.path, p)) { f.read_only = ro; found = true; }
-        if (!found) { status = 404; body = fail("That folder isn't shared."); return true; }
-        question = "Let macOS change the files in " + arg.substr(3) + "?";
-    } else {
-        status = 404;
-        body = fail("Unknown request.");
-        return true;
+        std::lock_guard<std::mutex> l(mu_);
+        return done(200, state_json_locked());
+    }
+    if (method != "POST") return done(404, fail("Unknown request."));
+
+    if (path == "/api/share/folders/add") {
+        if (arg != "ro" && arg != "rw") return done(400, fail("Say ro or rw."));
+        const bool ro = arg == "ro";
+        {
+            std::lock_guard<std::mutex> l(mu_);
+            if (busy_) return busy_reply();
+            if (current_.folders.size() >= 64) return done(400, fail("Up to 64 folders can be shared."));
+            busy_ = true;
+            message_.clear();
+        }
+        // The folder comes from the Windows picker only, never from the request; picking it is
+        // the consent, so no second question.
+        run_dialog([this, ro] {
+            const std::wstring picked = pick_ ? pick_() : std::wstring();
+            std::lock_guard<std::mutex> l(mu_);
+            last_status_ = 200;
+            if (picked.empty()) { last_body_ = "{\"ok\":false,\"cancelled\":true}"; return; }
+            std::wstring canonical;
+            std::string error;
+            bool ok = validate_share_folder(picked, canonical, error);
+            for (const auto& h : hidden_) {
+                const std::wstring hc = final_path_of(h);
+                if (ok && path_within(canonical, hc.empty() ? h : hc)) { ok = false; error = "WSM's own folder can't be shared."; }
+            }
+            ShareSettings next = current_;
+            if (ok) {
+                bool found = false;
+                for (auto& f : next.folders) if (iequal(f.path, canonical)) { f.read_only = ro; found = true; }
+                if (!found) next.folders.push_back({canonical, ro});
+                ok = commit_locked(next, error);
+            }
+            message_ = ok ? std::string() : error;
+            last_status_ = ok ? 200 : 400;
+            last_body_ = ok ? with_ok(state_json_locked()) : fail(error);
+        });
+        if (!async_) { std::lock_guard<std::mutex> l(mu_); return done(last_status_, last_body_); }
+        std::lock_guard<std::mutex> l(mu_);
+        return done(202, "{\"ok\":true," + state_json_locked().substr(1));
     }
 
-    // The runtime (and any web page) can send these requests too: whatever widens access is
-    // confirmed by the person at the PC.
-    if (share_settings_widen(prev, next) && !question.empty() && !(api.confirm && api.confirm(question))) {
-        status = 403;
-        body = fail("Not changed.");
-        return true;
+    // Everything else is a change to the settings, kept as a function so a confirmed change is
+    // made to the settings as they are when the answer comes.
+    Change change;
+    if (path == "/api/share" && (arg == "on" || arg == "off")) {
+        change = [this, on = arg == "on"](ShareSettings& s) { s.mode = on ? on_mode_ : ShareMode::Off; return std::string(); };
+    } else if (path == "/api/share/mode" && (arg == "all" || arg == "folders" || arg == "off")) {
+        const ShareMode m = arg == "all" ? ShareMode::AllDrives : arg == "folders" ? ShareMode::Folders : ShareMode::Off;
+        change = [m](ShareSettings& s) { s.mode = m; return std::string(); };
+    } else if (path == "/api/share/folders/remove" && !arg.empty()) {
+        const std::wstring p = widen(arg);
+        change = [p](ShareSettings& s) {
+            auto it = std::remove_if(s.folders.begin(), s.folders.end(), [&](const SharedFolder& f) { return iequal(f.path, p); });
+            if (it == s.folders.end()) return std::string("That folder isn't shared.");
+            s.folders.erase(it, s.folders.end());
+            return std::string();
+        };
+    } else if (path == "/api/share/folders/access" && (arg.rfind("ro ", 0) == 0 || arg.rfind("rw ", 0) == 0)) {
+        const bool ro = arg[1] == 'o';
+        const std::wstring p = widen(arg.substr(3));
+        change = [p, ro](ShareSettings& s) {
+            bool found = false;
+            for (auto& f : s.folders) if (iequal(f.path, p)) { f.read_only = ro; found = true; }
+            return found ? std::string() : std::string("That folder isn't shared.");
+        };
+    } else {
+        return done(path == "/api/share" || path == "/api/share/mode" ? 400 : 404, fail("Unknown request."));
     }
+
+    std::unique_lock<std::mutex> l(mu_);
+    ShareSettings next = current_;
+    if (const std::string e = change(next); !e.empty()) return done(404, fail(e));
     std::string error;
-    if (!save_share_settings(api.wsm_root, next, error)) { status = 500; body = fail(error); return true; }
-    if (api.apply) api.apply(next);
-    body = with_ok(share_settings_json(next));
-    return true;
+    if (!share_settings_widen(current_, next)) {
+        if (!commit_locked(next, error)) return done(500, fail(error));
+        return done(200, with_ok(state_json_locked()));
+    }
+    // Wider access: asked on the Windows desktop, one question at a time.
+    if (busy_) return busy_reply();
+    busy_ = true;
+    message_.clear();
+    const std::string question = widen_question(current_, next);
+    l.unlock();
+    run_dialog([this, question, change] {
+        const bool yes = confirm_ && confirm_(question);
+        std::lock_guard<std::mutex> g(mu_);
+        std::string err;
+        ShareSettings now = current_;
+        if (!yes) err = "Not changed.";
+        else if (std::string e = change(now); !e.empty()) err = e;
+        else if (!commit_locked(now, err) && err.empty()) err = "WSM couldn't save the setting.";
+        message_ = err;
+        last_status_ = err.empty() ? 200 : err == "Not changed." ? 403 : 400;
+        last_body_ = err.empty() ? with_ok(state_json_locked()) : fail(err);
+    });
+    if (!async_) { std::lock_guard<std::mutex> g(mu_); return done(last_status_, last_body_); }
+    std::lock_guard<std::mutex> g(mu_);
+    return done(202, "{\"ok\":true," + state_json_locked().substr(1));
 }
 
 // ---------------------------------------------------------------- Windows dialogs
@@ -389,7 +540,8 @@ std::wstring pick_share_folder_dialog() {
         IFileOpenDialog* picker = nullptr;
         if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&picker)))) {
             picker->SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR);
-            picker->SetTitle(L"Choose a folder to share with macOS");
+            // The request may have come from macOS: say who asks.
+            picker->SetTitle(L"WSM: choose a folder to share with macOS (asked by WSM Manager or macOS; Cancel if you didn't)");
             HWND owner = manager_window();
             if (owner) SetForegroundWindow(owner);
             if (SUCCEEDED(picker->Show(owner))) {

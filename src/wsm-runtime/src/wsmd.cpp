@@ -703,19 +703,23 @@ int main() {
     }
     wsm::runtime::WebDavServer share(17422, share_token);
     // What is shared (all drives, chosen folders, off): Settings > Files, see share_settings.hpp.
-    wsm::runtime::ShareApi share_api{wsm_root, nullptr, wsm::runtime::pick_share_folder_dialog, wsm::runtime::confirm_share_dialog};
-    share_api.apply = [&](const wsm::runtime::ShareSettings& s) {
-        const bool on = s.mode != wsm::runtime::ShareMode::Off;
-        share.set_policy(wsm::runtime::SharePolicy(s));
-        share.set_enabled(on);
-        streamer.set_share(share.guest_url(), on);
-    };
+    // The policy is in place before the server starts; WSM's program folder is never shared in
+    // "chosen folders" mode (its data folder, wsm_root, is hidden by ShareController itself).
+    wchar_t share_exe[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, share_exe, MAX_PATH);
+    wsm::runtime::ShareController share_ctl(wsm_root,
+        [&](const wsm::runtime::SharePolicy& policy, bool on) {
+            share.set_policy(policy);
+            share.set_enabled(on);
+            // Mount only our own server: if it couldn't start, something else has the port.
+            if (share.running()) streamer.set_share(share.guest_url(), on);
+        },
+        wsm::runtime::pick_share_folder_dialog, wsm::runtime::confirm_share_dialog,
+        // <install>\bin\wsmd.exe: hide both (a drive's root is never hidden, so bin covers D:\bin).
+        {std::filesystem::path(share_exe).parent_path().wstring(), std::filesystem::path(share_exe).parent_path().parent_path().wstring()});
     streamer.set_share_paths([&](const std::wstring& p) { return share.shared_path_of(p); }, wsm::runtime::notify_not_shared);
     {
         std::string serr;
-        const auto settings = wsm::runtime::load_share_settings(wsm_root);
-        share.set_policy(wsm::runtime::SharePolicy(settings));
-        share.set_enabled(settings.mode != wsm::runtime::ShareMode::Off);
         if (share.start(serr)) streamer.set_share(share.guest_url(), share.enabled());
         else std::fprintf(stderr, "[wsmd] Windows drives not shared: %s\n", serr.c_str());
     }
@@ -1266,10 +1270,12 @@ int main() {
         } else if (method == "GET" && path == "/api/health") {
             resp = http_response(200, "OK", "{\"status\":\"ok\",\"version\":\"0.1.0\",\"service\":\"wsmd\"}");
         } else if (int share_status = 0; path.rfind("/api/share", 0) == 0 &&
-                   wsm::runtime::handle_share_api(share_api, method, path, extract_http_body(req), share_status, resp)) {
-            // /api/share...: what macOS sees of Windows (share_settings.hpp).
-            resp = http_response(share_status, share_status == 200 ? "OK" : share_status == 400 ? "Bad Request"
-                                 : share_status == 403 ? "Forbidden" : share_status == 404 ? "Not Found" : "Internal Server Error", resp);
+                   share_ctl.handle(method, path, extract_http_body(req), share_status, resp)) {
+            // /api/share...: what macOS sees of Windows (share_settings.hpp). Questions on the
+            // Windows desktop run on a thread of their own; this answers at once (202 = pending).
+            resp = http_response(share_status, share_status == 200 ? "OK" : share_status == 202 ? "Accepted"
+                                 : share_status == 400 ? "Bad Request" : share_status == 403 ? "Forbidden"
+                                 : share_status == 404 ? "Not Found" : share_status == 409 ? "Conflict" : "Internal Server Error", resp);
         } else if (method == "GET" && path == "/api/system/storage") {
             // Follow links: the runtime's disk may live on another drive than WSM itself.
             std::string where = wsm_root;

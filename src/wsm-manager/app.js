@@ -398,7 +398,8 @@ async function pollInstall() {
         s.apps.forEach((a) => { state.justInstalled.add(a.id); });
         const names = s.apps.map((a) => a.name).join(", ");
         if (s.warning) {
-          // Installed, but macOS reported it can't run there (#62); it's marked in the library.
+          // Installed, but macOS reported it can't run there (#62). The library marks arm64-only
+          // apps and ones needing a newer major macOS; a newer 26.x is only caught here.
           toast(s.warning, "bad");
         } else if (s.opens === false) {
           // Picked up by itself (an App Store download): it's in the library and Start menu now.

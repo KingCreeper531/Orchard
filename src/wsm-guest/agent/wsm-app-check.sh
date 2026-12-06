@@ -23,14 +23,15 @@ fi
 
 # file(1), not lipo: lipo is a Command Line Tools shim a fresh runtime doesn't have, so this
 # check found nothing there (and could pop up the tools installer).
-archs=$(file -b "$exe" 2>/dev/null | grep -oE 'x86_64h?|arm64e?|i386' | sort -u | tr '\n' ' ' | sed 's/ *$//')
+archs=$(file -bL "$exe" 2>/dev/null | grep -oE 'x86_64h?|arm64e?|i386' | sort -u | tr '\n' ' ' | sed 's/ *$//')
 if [[ "$archs" == *arm64* && "$archs" != *x86_64* ]]; then echo "CHECK arm64 $archs"; exit 0; fi
 
 need=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$plist" 2>/dev/null)
 have=$(sw_vers -productVersion)
-# is-at-least compares numerically and treats 26.1 and 26.1.0 as equal (sort did not).
+# is-at-least compares numerically and treats 26.1 and 26.1.0 as equal (sort did not). The
+# sanity call first: if it didn't load, every app would be "too new" and crashes never reported.
 autoload -Uz is-at-least
-if [[ -n "$need" && -n "$have" ]] && ! is-at-least "$need" "$have"; then
+if [[ -n "$need" && -n "$have" ]] && is-at-least 1 2 2>/dev/null && ! is-at-least "$need" "$have"; then
     echo "CHECK needs-macos $need $have"; exit 0
 fi
 

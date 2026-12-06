@@ -171,7 +171,8 @@ int install(const std::wstring& file) {
     // for a newer macOS, would install and then never open (#62). An older service has no such
     // check and answers without a verdict.
     const std::string pf = post("/api/apps/preflight", utf8(file));
-    if (!json_field(pf, "verdict").empty() && !confirm_unsupported(widen(json_field(pf, "message")))) return 0;
+    const bool warned = !json_field(pf, "verdict").empty();
+    if (warned && !confirm_unsupported(widen(json_field(pf, "message")))) return 0;
     std::string r = post("/api/apps/install", utf8(file));
     if (r.empty()) { error_box(L"WSM's service didn't respond."); return 1; }
     if (r.find("\"ok\":false") != std::string::npos) { error_box(widen(json_field(r, "error"))); return 1; }
@@ -205,7 +206,8 @@ int install(const std::wstring& file) {
         return 1;
     }
     // Installed, but found inside macOS to be unable to run there (a disk image or package).
-    if (const std::string w = json_field(ui.result, "warning"); !w.empty()) error_box(widen(w));
+    // Not repeated when the user just chose "Add anyway".
+    if (const std::string w = json_field(ui.result, "warning"); !w.empty() && !warned) error_box(widen(w));
     return 0;
 }
 

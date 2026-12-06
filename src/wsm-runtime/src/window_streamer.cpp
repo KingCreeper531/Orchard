@@ -1,5 +1,6 @@
 #include "wsm/child_processes.hpp"
 #include "wsm/window_streamer.hpp"
+#include "wsm/window_viewport.hpp"
 #include "wsm/setup_assistant.hpp"
 #include "wsm/ssh_private_key.hpp"
 #include "wsm/ssh_tools.hpp"
@@ -669,6 +670,12 @@ void WindowStreamer::start() {
 }
 
 void WindowStreamer::stop() {
+    if (!running_.load()) return;
+    // The Mac desktop showed the Dock: hidden again for the app windows (wsm-trim.sh also does
+    // that on the next connect, should this not get through). Not wanted any more first, or
+    // menubar_loop opened it again meanwhile.
+    desktop_wanted_.store(false);
+    if (desktop_on_.exchange(false) && watching_.load()) quick("defaults write com.apple.dock autohide-delay -float 86400; killall Dock", nullptr, 3000, false);
     if (!running_.exchange(false)) return;
     if (watch_proc_) TerminateProcess(static_cast<HANDLE>(watch_proc_), 0);
     in_cv_.notify_all();
@@ -717,7 +724,9 @@ bool WindowStreamer::debug_dump_frame(uint32_t wid, const std::string& path) {
 
 size_t WindowStreamer::window_count() const {
     std::lock_guard<std::mutex> lk(mu_);
-    return wins_.size() - wins_.count(kMenuBarWid);   // WSM's menu bar strip is no app window
+    // WSM's menu bar strip is no app window; the Mac desktop counts as one (the runtime must
+    // not pause or shut down for being idle under it).
+    return wins_.size() - wins_.count(kMenuBarWid) + (desktop_on_.load() ? 1 : 0);
 }
 
 void WindowStreamer::watch_loop() {
@@ -821,6 +830,7 @@ void WindowStreamer::watch_loop() {
                                 std::string out;
                                 int trc = guest_exec("zsh ~/Library/Caches/WSM/wsm-trim.sh", &out, 120000);
                                 trim_report_ = out;
+                                if (desktop_on_.load()) desktop_dock();   // trim hid the Dock again
                                 prewarm_apps();
                                 mount_share();
                                 // After the first app launch has had the disk to itself.
@@ -1115,7 +1125,7 @@ void WindowStreamer::sync_host_window(GuestWin& g) {
         d.pid = g.pid;
         d.style_flags = (1u << 3) | (1u << 6);   // guest-drawn, menu-like (no focus, topmost)
         d.bounds = {g.x + menubar_off_.first, g.y + menubar_off_.second, g.w, g.h};
-        d.visible = 1;
+        d.visible = desktop_on_.load() ? 0 : 1;
         compositor_.create_or_update_window(d, g.wid == kMenuBarWid ? "Menu bar" : g.owner);
         return;
     }
@@ -1141,7 +1151,7 @@ void WindowStreamer::sync_host_window(GuestWin& g) {
     d.pid = g.pid;
     d.style_flags = (1u << 3) | (!app_layer(g.layer) ? (1u << 6) : 0u);
     d.bounds = {g.x + off->second.first, g.y + off->second.second, g.w, g.h};
-    d.visible = 1;
+    d.visible = desktop_on_.load() ? 0 : 1;   // the Mac desktop shows it meanwhile (apply_desktop)
     compositor_.create_or_update_window(d, g.owner);
     if (!g.created) {
         g.created = true;
@@ -1371,6 +1381,9 @@ void WindowStreamer::capture_loop() {
     std::map<uint32_t, std::vector<uint8_t>> clean;
     std::set<uint32_t> redo;                          // shown while unsettled: render again once settled
     int64_t last_full = 0;
+    std::vector<uint8_t> desk;                        // the Mac desktop's last frame (BGRA)
+    int desk_w = 0, desk_h = 0;
+    bool was_desktop = false;
     while (running_.load()) {
         std::vector<GuestWin> list;
         uint64_t resizing = 0;
@@ -1391,7 +1404,16 @@ void WindowStreamer::capture_loop() {
             for (auto it = frames_by_win_.begin(); it != frames_by_win_.end();)
                 it = alive(it->first) ? std::next(it) : frames_by_win_.erase(it);
         }
-        if (list.empty()) {
+        // The Mac desktop, while macOS answers (no screendumps from a runtime that is gone).
+        const bool desktop = desktop_on_.load() && watching_.load();
+        if (desktop != was_desktop) {
+            // In or out of the Mac desktop: every window starts again from a whole frame.
+            was_desktop = desktop;
+            prev.clear(); prev_geom.clear(); clean.clear(); redo.clear();
+            desk.clear(); desk_w = desk_h = 0;
+            last_full = 0;
+        }
+        if (list.empty() && !desktop) {
             std::unique_lock<std::mutex> lk(cap_mu_);
             cap_cv_.wait_for(lk, std::chrono::milliseconds(150));
             continue;
@@ -1447,10 +1469,11 @@ void WindowStreamer::capture_loop() {
             dx0 = 0; dy0 = 0; dx1 = fw; dy1 = fh;
         }
 
-        int sw, sh;
-        { std::lock_guard<std::mutex> lk(mu_); sw = screen_w_; sh = screen_h_; }
+        int sw, sh, fs_top;
+        { std::lock_guard<std::mutex> lk(mu_); sw = screen_w_; sh = screen_h_; fs_top = fullscreen_top(); }
         double sx = static_cast<double>(fw) / sw, sy = static_cast<double>(fh) / sh;
         compositor_.set_frame_density(static_cast<float>(sx));
+        compositor_.set_fullscreen_area(sw, sh - fs_top);
         if (dy0 < static_cast<int>(48 * sy) && fw > 200 && fh > 100) {
             // The runtime's menu bar: its height (rows the colour of its top row), and the
             // app's menus between the Apple logo and the first long gap (the status icons are
@@ -1481,6 +1504,33 @@ void WindowStreamer::capture_loop() {
                     menubar_x0_ = static_cast<int>(x0 / sx);
                     menubar_x1_ = static_cast<int>(x1 / sx);
                     menubar_h_ = static_cast<int>(bar_h / sy);
+                }
+            }
+        }
+
+        if (desktop) {
+            // The Mac desktop: the whole screen in one window, only the rows that changed. The
+            // app windows are hidden meanwhile and not cut out at all.
+            const bool whole = desk_w != fw || desk_h != fh;
+            if (whole) { desk.assign(static_cast<size_t>(fw) * fh * 4, 0); desk_w = fw; desk_h = fh; dy0 = 0; dy1 = fh; }
+            const int y0 = std::clamp(dy0, 0, fh), y1 = std::clamp(dy1, 0, fh);
+            const size_t stride = static_cast<size_t>(fw) * 4;
+            for (int row = y0; row < y1; ++row) {
+                const uint8_t* r = src + static_cast<size_t>(row) * fw * bpp;
+                uint8_t* d = &desk[row * stride];
+                if (bpp == 4) { std::memcpy(d, r, stride); for (size_t i = 3; i < stride; i += 4) d[i] = 255; }   // X byte: opaque
+                else for (int c = 0; c < fw; ++c, r += 3, d += 4) { d[0] = r[2]; d[1] = r[1]; d[2] = r[0]; d[3] = 255; }
+            }
+            if (fb_lock.owns_lock()) fb_lock.unlock();
+            list.clear();
+            if (y1 > y0) {
+                const bool ok = whole ? compositor_.present_bgra_frame(kDesktopId, fw, fh, fw * 4, desk.data())
+                                      : compositor_.present_bgra_frame(kDesktopId, fw, fh, fw * 4, desk.data(), 0, y0, fw, y1 - y0);
+                if (ok) {
+                    frames_.fetch_add(1);
+                    if (diag_wait_.exchange(false)) diag_lat_ms_.store(now_ms() - last_input_ms_.load());
+                } else if (whole) {
+                    desk_w = desk_h = 0;   // its window isn't there yet: the whole frame again next time
                 }
             }
         }
@@ -1721,8 +1771,8 @@ void WindowStreamer::input_loop() {
 }
 
 bool WindowStreamer::on_mouse_move(const proto::InputMouseMoveEvent& ev) {
-    GuestWin g;
-    if (!lookup(ev.window_id, g)) return false;
+    GuestWin g;   // the Mac desktop: origin 0,0 (the compositor maps to runtime screen points)
+    if (ev.window_id == kDesktopId ? !watching_.load() : !lookup(ev.window_id, g)) return ev.window_id == kDesktopId;
     // Hover alone stays on VNC (no screendump churn), but right after a click, key or scroll
     // the pointer is usually walking through a menu or popover: keep frames fast meanwhile.
     queue_abs(g.x + ev.x, g.y + ev.y, now_ms() - last_press_ms_.load() < 2500);
@@ -1731,16 +1781,17 @@ bool WindowStreamer::on_mouse_move(const proto::InputMouseMoveEvent& ev) {
 
 bool WindowStreamer::on_mouse_button(const proto::InputMouseButtonEvent& ev) {
     GuestWin g;
-    if (!lookup(ev.window_id, g)) return false;
+    const bool desk = ev.window_id == kDesktopId;   // the whole screen: macOS raises what's clicked
+    if (desk ? !watching_.load() : !lookup(ev.window_id, g)) return desk;
     if (ev.button > 2) return true;
     const uint32_t bit = 1u << ev.button;
     if (g.wid == kMenuBarWid && ev.pressed) menubar_click_ms_.store(now_ms());
     release_held_input(false, {}, static_cast<int>(ev.button));
     if (!ev.pressed && (suppressed_buttons_.fetch_and(~bit) & bit)) return true;
-    if (ev.pressed && !focus_guest_window(g, true, g.x + ev.x, g.y + ev.y)) {
+    if (!desk && ev.pressed && !focus_guest_window(g, true, g.x + ev.x, g.y + ev.y)) {
         suppressed_buttons_.fetch_or(bit); return true;
     }
-    if (ev.pressed && ev.button == 0 && app_layer(g.layer) && ev.x >= 0 && ev.x < 90 && ev.y >= 0 && ev.y < 44) {
+    if (!desk && ev.pressed && ev.button == 0 && app_layer(g.layer) && ev.x >= 0 && ev.x < 90 && ev.y >= 0 && ev.y < 44) {
         std::lock_guard<std::mutex> lk(mu_);   // the red close button area of the title bar
         user_close_ms_[g.pid] = now_ms();
     }
@@ -1758,9 +1809,10 @@ bool WindowStreamer::on_mouse_button(const proto::InputMouseButtonEvent& ev) {
 
 bool WindowStreamer::on_scroll(const proto::InputScrollEvent& ev) {
     GuestWin g;
-    if (!lookup(ev.window_id, g)) return false;
+    const bool desk = ev.window_id == kDesktopId;
+    if (desk ? !watching_.load() : !lookup(ev.window_id, g)) return desk;
     release_held_input(false);
-    if (!focus_guest_window(g, true, g.x + ev.x, g.y + ev.y)) return true;
+    if (!desk && !focus_guest_window(g, true, g.x + ev.x, g.y + ev.y)) return true;
     queue_abs(g.x + ev.x, g.y + ev.y);
     wheel_remainder_ += ev.delta_y;
     int steps = static_cast<int>(wheel_remainder_);
@@ -1820,6 +1872,7 @@ void WindowStreamer::on_focus_lost() {
 
 bool WindowStreamer::on_key(const proto::InputKeyEvent& ev) {
     if ((ev.window_id & kIdBase) == 0) return false;
+    if (ev.window_id == kDesktopId && !watching_.load()) return true;
     std::string q = vk_to_qcode(ev.vk_code);
     if (q.empty()) return true;
     // Windows' auto-repeat (another key-down ~30 times a second while held): macOS repeats keys
@@ -1836,8 +1889,9 @@ bool WindowStreamer::on_key(const proto::InputKeyEvent& ev) {
         else held_keys_.erase(q);
     }
     if (q == "meta_l" || q == "meta_r") command_down_.store(ev.pressed != 0);
-    if (ev.pressed && command_down_.load() && (q == "w" || q == "q")) {
-        // Command+W / Command+Q: the frontmost app (top normal window) is being closed.
+    if (ev.pressed && command_down_.load() && (q == "w" || q == "q") && !desktop_on_.load()) {
+        // Command+W / Command+Q: the frontmost app (top normal window) is being closed. (On the
+        // Mac desktop an app stays open without windows, as macOS has it.)
         std::lock_guard<std::mutex> lk(mu_);
         const GuestWin* top = nullptr;
         for (const auto& [wid, w] : wins_) if (app_layer(w.layer) && (!top || w.z > top->z)) top = &w;
@@ -2008,8 +2062,23 @@ void WindowStreamer::menubar_loop() {
     int64_t hover_until = 0;
     int64_t last_fit = 0;
     int64_t edge_since = 0, edge_last = 0;   // pointer resting against the top edge (no room above the window)
+    int64_t desktop_lost = 0;                 // the Mac desktop is open but macOS stopped answering at
     while (running_.load()) {
         Sleep(40);
+        // macOS went away under the Mac desktop (shut down, put to sleep, crashed): it stays, frozen
+        // and taking no input, through a reconnect, and closes after 10 s of that; app windows
+        // were destroyed with the disconnect and come back with the runtime.
+        if (desktop_on_.load() && !watching_.load()) {
+            if (!desktop_lost) desktop_lost = now_ms();
+            if (now_ms() - desktop_lost > 10000) desktop_wanted_.store(false);
+        } else {
+            desktop_lost = 0;
+        }
+        // The Mac desktop opens once macOS is up and closes when asked. While it is open WSM
+        // moves no Mac windows and shows no menu bar strip: the user has the pointer.
+        const bool want_desktop = desktop_wanted_.load();
+        if (want_desktop != desktop_on_.load() && (!want_desktop || desktop_ready())) apply_desktop(want_desktop);
+        if (desktop_on_.load()) continue;
         if (now_ms() - last_fit > 1000) { last_fit = now_ms(); fit_offscreen_windows(); }
         const uint64_t fid = focused_host_id_.load();
         const float k = compositor_.ui_scale();
@@ -2081,6 +2150,49 @@ void WindowStreamer::menubar_loop() {
     }
 }
 
+// Mac desktop mode (#109). The app windows are hidden while it is open, not closed: the desktop
+// shows the same Mac windows, a second Windows window for each would take input as well, and
+// WSM's own pointer work for them (dragging a window onto the screen or to a new size, leaving
+// macOS' full screen, the menu bar strip) would move the pointer under the user. They come back
+// where they were, with fresh pixels, when it closes. Not called with mu_ held.
+void WindowStreamer::apply_desktop(bool on) {
+    release_held_input(true);
+    int sw = 0, sh = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        desktop_on_.store(on);
+        if (menubar_pid_) { compositor_.destroy_window(kIdBase | kMenuBarWid); wins_.erase(kMenuBarWid); menubar_pid_ = 0; }
+        place_req_.clear();
+        for (auto& [wid, g] : wins_) sync_host_window(g);
+        sw = screen_w_; sh = screen_h_;
+    }
+    focused_host_id_.store(0);
+    if (on) {
+        proto::WindowDescriptor d{};
+        d.window_id = kDesktopId;
+        d.style_flags = compositor::kStyleScaleToFit;   // a normal Windows window, frame scaled to fit
+        d.bounds = {0, 0, sw, sh};                      // the runtime's screen: what input maps to
+        d.visible = 1;
+        compositor_.create_or_update_window(d, "Mac desktop");
+    } else {
+        compositor_.destroy_window(kDesktopId);
+    }
+    cap_kick_.store(true);
+    cap_cv_.notify_one();
+    if (watching_.load()) desktop_dock();   // else wsm-trim.sh hides it on the next connect
+}
+
+// The Dock is the desktop's way to open apps, but WSM keeps it out of reach (wsm-trim.sh: it
+// shows after 86400 s) because it would appear inside app windows. Shown at the screen's bottom
+// edge while the Mac desktop is open, hidden again after; one change at a time, the last wins.
+void WindowStreamer::desktop_dock() {
+    std::thread([this] {
+        std::lock_guard<std::mutex> lk(dock_mu_);
+        const char* delay = desktop_on_.load() ? "0" : "86400";
+        quick(std::string("defaults write com.apple.dock autohide-delay -float ") + delay + "; killall Dock", nullptr, 15000, false);
+    }).detach();
+}
+
 void WindowStreamer::on_resize_drag(uint64_t window_id, int phase, int edge, int x, int y, int w, int h) {
     // macOS resizes its own window: the pointer presses on the window's edge, follows the
     // Windows edge, and releases with it. Live, native resizing with the app's own minimum and
@@ -2130,6 +2242,12 @@ void WindowStreamer::on_resize_drag(uint64_t window_id, int phase, int edge, int
 }
 
 bool WindowStreamer::on_window_action(const proto::WindowActionEvent& ev) {
+    if (ev.window_id == kDesktopId) {
+        // Its own Windows window: moves, sizes and fullscreen don't touch the runtime.
+        if (ev.action == static_cast<uint32_t>(proto::WindowActionKind::Close)) desktop_wanted_.store(false);
+        if (ev.action == static_cast<uint32_t>(proto::WindowActionKind::Focus)) release_held_input(false);
+        return true;
+    }
     GuestWin g;
     if (!lookup(ev.window_id, g)) return (ev.window_id & kIdBase) != 0;
     if (ev.action == static_cast<uint32_t>(proto::WindowActionKind::Focus)) {
@@ -2144,10 +2262,16 @@ bool WindowStreamer::on_window_action(const proto::WindowActionEvent& ev) {
     }
     if (ev.action == static_cast<uint32_t>(proto::WindowActionKind::Move)) {
         // Moved natively on Windows: the runtime window stays put; remember the new offset
-        // so later geometry updates from the runtime keep the Windows position.
+        // so later geometry updates from the runtime keep the Windows position. Not for the
+        // other windows of an app in WSM's fullscreen: the compositor places them over it.
         if (app_layer(g.layer)) {
             std::lock_guard<std::mutex> lk(mu_);
-            pid_offset_[g.pid] = {ev.arg1 - g.x, ev.arg2 - g.y};
+            bool follows = false;
+            for (const auto& [wid, saved] : host_fullscreen_) {
+                auto w = wins_.find(wid);
+                follows |= wid != g.wid && w != wins_.end() && w->second.pid == g.pid;
+            }
+            if (!follows) pid_offset_[g.pid] = {ev.arg1 - g.x, ev.arg2 - g.y};
         }
         return true;
     }
@@ -2202,17 +2326,26 @@ void WindowStreamer::set_host_fullscreen(const GuestWin& g, bool on) {
     p.wid = g.wid;
     p.has_host = true;
     if (on) {
-        // Fill the runtime's screen below its menu bar, shown 1:1 on the monitor. Menus and
-        // sheets of the app then open where the monitor shows them.
+        // As many points as the monitor shows at the UI scale, up to the runtime's screen below
+        // its menu bar (#134). Always the whole runtime screen made the fullscreen scale
+        // monitor / runtime screen instead: a 1080p monitor at 150 % showed apps smaller than
+        // in their window, a 1440p one at 100 % zoomed, and sheets and panels (placed at the UI
+        // scale) no longer lined up. Again when the window is already fullscreen: its monitor
+        // changed (the compositor refits it), the saved frame stays.
         int l = 0, t = 0, r = 0, b = 0;
         const float k = compositor_.ui_scale();
-        if (compositor_.window_screen_rect(id, l, t, r, b)) { p.host_x = std::lround(l / k); p.host_y = std::lround(t / k); }
+        const bool have_rect = compositor_.window_screen_rect(id, l, t, r, b);
+        if (have_rect) { p.host_x = std::lround(l / k); p.host_y = std::lround(t / k); }
         std::lock_guard<std::mutex> lk(mu_);
-        if (host_fullscreen_.count(g.wid)) return;
-        const auto off = pid_offset_.count(g.pid) ? pid_offset_[g.pid] : std::make_pair(0, 0);
-        host_fullscreen_[g.wid] = {g.x, g.y, g.w, g.h, g.x + off.first, g.y + off.second};
-        const int top = menubar_h_ > 0 ? menubar_h_ : 30;
-        p.x = 0; p.y = top; p.w = screen_w_; p.h = screen_h_ - top;
+        if (host_fullscreen_.count(g.wid) && !have_rect) return;   // minimized or hidden: stays as it is
+        if (!host_fullscreen_.count(g.wid)) {
+            const auto off = pid_offset_.count(g.pid) ? pid_offset_[g.pid] : std::make_pair(0, 0);
+            host_fullscreen_[g.wid] = {g.x, g.y, g.w, g.h, g.x + off.first, g.y + off.second};
+        }
+        const int top = fullscreen_top();
+        const auto target = have_rect ? compositor::fullscreen_target(r - l, b - t, k, screen_w_, screen_h_ - top)
+                                      : compositor::PointSize{screen_w_, screen_h_ - top};
+        p.x = 0; p.y = top; p.w = target.width; p.h = target.height;
     } else {
         std::lock_guard<std::mutex> lk(mu_);
         auto it = host_fullscreen_.find(g.wid);
@@ -2226,6 +2359,7 @@ void WindowStreamer::set_host_fullscreen(const GuestWin& g, bool on) {
 }
 
 void WindowStreamer::request_place(const Place& p) {
+    if (desktop_on_.load()) return;   // the user has the pointer on the Mac desktop
     {
         std::lock_guard<std::mutex> lk(mu_);
         place_req_[p.wid] = p;
@@ -2378,14 +2512,20 @@ void WindowStreamer::drag_place(const Place& p) {
     auto it = wins_.find(p.wid);
     if (it == wins_.end()) return;
     // Wherever macOS let it go (minimum sizes, the screen's edge): the Windows window keeps its
-    // origin and takes the size the app really has.
+    // origin and takes the size the app really has. Into or out of fullscreen the app's other
+    // windows take the new offset at once (in fullscreen they are placed relative to this one).
     pid_offset_[it->second.pid] = {hx - it->second.x, hy - it->second.y};
     it->second.last_hash = 0;
+    if (p.has_host)
+        for (auto& [wid, w] : wins_)
+            if (wid != kMenuBarWid && !w.menubar_child && w.pid == it->second.pid && wid != p.wid) sync_host_window(w);
     sync_host_window(it->second);
 }
 
 // Caller holds mu_.
 void WindowStreamer::leave_native_fullscreen() {
+    // On the Mac desktop macOS' own full screen is what the user sees and asked for.
+    if (desktop_on_.load()) return;
     // Per app: macOS shows a second full-screen window during the transition, and a second
     // Control+Command+F would put the app straight back.
     for (auto it = native_fs_.begin(); it != native_fs_.end();)

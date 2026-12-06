@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -295,9 +296,13 @@ int main() {
             if (out) out->clear();
             return 0;
         };
-        h.copy_from_guest = [&](const std::string& remote, const std::string& local) {
-            std::ofstream(local, std::ios::binary) << "from mac: " << remote;
-            return true;
+        const std::string src = (scratch / "mac-file.txt").string();
+        std::ofstream(src, std::ios::binary) << "from mac";
+        std::atomic<int> fetches{0};
+        h.fetch_command = [&](const std::string& remote) {
+            ++fetches;
+            CHECK(remote.rfind("Library/Caches/WSM/dragout/", 0) == 0);
+            return "cmd.exe /c type \"" + src + "\"";
         };
         h.shared_path = shared;
         h.cancel_guest_drag = [&](int x, int y) { std::lock_guard<std::mutex> lk(m); cancels.push_back({x, y}); };
@@ -338,6 +343,13 @@ int main() {
             if (dragged.size() == 2) {
                 CHECK(dragged[0] == share_dir + L"\\a.txt");
                 CHECK(fs::path(dragged[1]).filename() == L"it's here.txt" && fs::exists(dragged[1]));
+                std::ifstream in(dragged[1], std::ios::binary);
+                std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                CHECK(body == "from mac");
+                // Mark of the Web on the copy, as a download has.
+                std::ifstream zone(dragged[1] + L":Zone.Identifier", std::ios::binary);
+                std::string z((std::istreambuf_iterator<char>(zone)), std::istreambuf_iterator<char>());
+                CHECK(z.find("ZoneId=3") != std::string::npos);
                 CHECK(fs::path(dragged[1]).parent_path().parent_path() == fs::path(drag_out_staging_root(root)));
             }
             bool linked = false, removed = false;
@@ -393,6 +405,75 @@ int main() {
         CHECK(drags.load() == 1);
         c.on_left_button(7, false, 60, 60);
         CHECK(wait_for([&] { return c.baseline() == 8; }));
+    }
+
+    // ---------------------------------------------------------------- capped copies
+    {
+        const std::string big = (scratch / "big.bin").string();
+        { std::ofstream o(big, std::ios::binary); o << std::string(100000, 'x'); }
+        const std::wstring dst = (scratch / "copy.part").wstring();
+        const int64_t later = drag_out_steady_ms() + 60000;
+        CHECK(run_capped_copy("cmd.exe /c type \"" + big + "\"", dst, 200000, later, {}) == CopyResult::Ok);
+        CHECK(fs::file_size(dst, ec) == 100000);
+        // More than the budget arrives: stopped, nothing left on disk.
+        CHECK(run_capped_copy("cmd.exe /c type \"" + big + "\"", dst, 1000, later, {}) == CopyResult::TooBig);
+        CHECK(!fs::exists(dst));
+        CHECK(run_capped_copy("cmd.exe /c exit 3", dst, 1000, later, {}) == CopyResult::Failed && !fs::exists(dst));
+        CHECK(run_capped_copy("no-such-program-wsm.exe", dst, 1000, later, {}) == CopyResult::Failed);
+        // A transfer that never ends: cut off by the deadline, or when cancelled.
+        auto t0 = std::chrono::steady_clock::now();
+        CHECK(run_capped_copy("ping.exe -n 30 127.0.0.1", dst, 1 << 20, drag_out_steady_ms() + 300, {}) == CopyResult::TimedOut);
+        CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5) && !fs::exists(dst));
+        t0 = std::chrono::steady_clock::now();
+        CHECK(run_capped_copy("ping.exe -n 30 127.0.0.1", dst, 1 << 20, later,
+                              [&] { return std::chrono::steady_clock::now() - t0 > std::chrono::milliseconds(300); }) == CopyResult::Cancelled);
+        CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5) && !fs::exists(dst));
+
+        const std::wstring marked = (scratch / "marked.txt").wstring();
+        std::ofstream(marked) << "x";
+        CHECK(mark_from_internet(marked));
+        std::ifstream zone(marked + L":Zone.Identifier", std::ios::binary);
+        std::string z((std::istreambuf_iterator<char>(zone)), std::istreambuf_iterator<char>());
+        CHECK(z == "[ZoneTransfer]\r\nZoneId=3\r\n");
+    }
+
+    // ---------------------------------------------------------------- shutdown during a copy
+    {
+        const std::string root = (scratch / "root").string();
+        std::atomic<bool> copying{false};
+        DragOutController::Hooks h;
+        std::atomic<int64_t> count{1};
+        h.quick = [&](const std::string& c, std::string* out, uint32_t) {
+            if (c == drag_pasteboard_command()) {
+                if (out) *out = "WSMDRAG 1\nC " + std::to_string(count.load()) + "\nH %2FUsers%2Fwsm\nF f 1 %2FUsers%2Fwsm%2Fx.bin\nEND\n";
+                return 0;
+            }
+            if (out) *out = c.find("ln -s") != std::string::npos ? "WSM_LINKED\n" : "";
+            return 0;
+        };
+        h.fetch_command = [&](const std::string&) { copying = true; return std::string("ping.exe -n 60 127.0.0.1"); };
+        std::atomic<int> drags{0};
+        h.host_drag = [&](uint64_t, std::vector<std::wstring>, std::function<bool()>, std::function<void(bool, bool)>) { ++drags; return true; };
+        auto c = std::make_unique<DragOutController>(root, h);
+        CHECK(wait_for([&] { return c->baseline() == 1; }));
+        count = 2;
+        c->on_left_button(3, true, 5, 5);
+        c->on_pointer_left(3);
+        CHECK(wait_for([&] { return copying.load(); }));
+        const auto t0 = std::chrono::steady_clock::now();
+        c.reset();   // wsmd stopping mid-copy: the transfer is killed, not waited out
+        CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(3));
+        CHECK(drags.load() == 0);
+    }
+    {
+        using wsm::compositor::drop_is_own_drag;
+        const std::wstring x = L"C:\\a\\x.txt", y = L"D:\\cache\\y.txt";
+        const std::vector<std::wstring> offered{x, y};
+        CHECK(drop_is_own_drag({L"c:\\A\\X.txt"}, offered, 100));
+        CHECK(drop_is_own_drag({x, y}, offered, 9000));
+        CHECK(!drop_is_own_drag({x, L"C:\\other.txt"}, offered, 100));
+        CHECK(!drop_is_own_drag({x}, offered, 20000));
+        CHECK(!drop_is_own_drag({}, offered, 100) && !drop_is_own_drag({x}, {}, 100));
     }
 
     // ---------------------------------------------------------------- the OLE data object

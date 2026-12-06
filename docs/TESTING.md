@@ -208,10 +208,11 @@ winget install JRSoftware.InnoSetup
 ```
 
 ```powershell
-.\packaging\build-installer.ps1
+.\packaging\build-installer.ps1 -BinDir .\dist\dev-build
 ```
 
-This makes `dist\WSM-Setup-0.2.7-dev.exe` (and its `.sha256`). Its installer and its uninstall script have not
+`-BinDir .\dist\dev-build` packs the same ready-made build the swap used. If you built it yourself with `.\build.ps1`,
+leave `-BinDir` out and it uses that build instead. This makes `dist\WSM-Setup-0.2.7-dev.exe` (and its `.sha256`). Its installer and its uninstall script have not
 been compiled or run before this test, so watch for errors.
 
 | # | Do | Expect |

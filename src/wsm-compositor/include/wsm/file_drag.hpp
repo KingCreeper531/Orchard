@@ -18,4 +18,10 @@ HRESULT create_file_data_object(const std::vector<std::wstring>& paths, IDataObj
 // whatever HGLOBAL formats a drop target or the drag image helper sets on it.
 HRESULT make_hdrop_data_object(const std::vector<std::wstring>& paths, IDataObject** out);
 
+// A WM_DROPFILES that is our own drag out coming back (OLE posts it, so it can arrive after the
+// drag ended): every dropped path was offered (case-insensitive) and the drag ended at most 10 s
+// ago (`ended_ms_ago`).
+bool drop_is_own_drag(const std::vector<std::wstring>& dropped, const std::vector<std::wstring>& offered,
+                      unsigned long long ended_ms_ago);
+
 } // namespace wsm::compositor

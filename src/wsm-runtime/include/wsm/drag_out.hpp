@@ -15,10 +15,11 @@
 //     leaving the window must not pick those up.
 //  3. Files under ~/Windows/<drive>/ map back to their Windows path and are offered in place,
 //     but only when the share policy serves that path (SharePolicy::shared_path_of) and it is an
-//     existing file; anything else from the Mac disk is copied with scp, before the drag starts,
-//     into <wsm_root>\cache\dragout\<random>\ under a sanitised name. Folders are skipped.
-//     Limits: 64 files, 512 MiB copied in all; past those, items are skipped. No new file is
-//     started after 30 s of copying (one scp may itself run up to its own 120 s timeout).
+//     existing file; anything else from the Mac disk is copied (ssh cat, through a link with a
+//     name chosen here) before the drag starts into <wsm_root>\cache\dragout\<random>\ under
+//     a sanitised name, with Mark of the Web (Zone.Identifier, ZoneId=3). Folders are skipped.
+//     Limits: 64 files, 512 MiB, 30 s, enforced while bytes arrive (the transfer is killed past
+//     them), whatever sizes macOS claimed. Releasing the button or wsmd stopping kills it too.
 //  4. Right before the Windows drag starts (on the window thread, button still down, pointer
 //     still outside every WSM window) the Mac drag is called off: the pointer goes back to where
 //     the button went down, Escape is pressed and the button released there. Escape cancels an
@@ -117,13 +118,26 @@ size_t clean_drag_out_staging(const std::string& wsm_root, std::chrono::seconds 
 std::string new_drag_out_staging(const std::string& wsm_root);
 std::string random_hex16();
 
+// Writes <path>:Zone.Identifier as a download from the Internet (ZoneId=3). False when it can't
+// (not NTFS).
+bool mark_from_internet(const std::wstring& path);
+
+enum class CopyResult { Ok, TooBig, TimedOut, Cancelled, Failed };
+// Runs `cmdline` (its stdout = the file's bytes; stdin and stderr go to NUL) into `local`. It is
+// killed and `local` deleted as soon as more than `max_bytes` arrive, steady-clock ms passes
+// `deadline_ms`, or `cancelled()` says so (checked every ~20 ms). Ok only on exit code 0.
+CopyResult run_capped_copy(const std::string& cmdline, const std::wstring& local, uint64_t max_bytes, int64_t deadline_ms,
+                           const std::function<bool()>& cancelled);
+int64_t drag_out_steady_ms();
+
 // ---------------------------------------------------------------- the controller
 
 class DragOutController {
 public:
     struct Hooks {
         std::function<int(const std::string& command, std::string* out, uint32_t timeout_ms)> quick;
-        std::function<bool(const std::string& remote_rel, const std::string& local)> copy_from_guest;
+        // The command line (ssh) whose stdout is the guest file at $HOME/<remote_rel>.
+        std::function<std::string(const std::string& remote_rel)> fetch_command;
         std::function<std::wstring(const std::wstring&)> shared_path;
         // Calls off the Mac drag at runtime point (x, y) where the button went down.
         std::function<void(int x, int y)> cancel_guest_drag;
@@ -150,6 +164,9 @@ public:
     // that isn't WSM's. Returns at once; the work is on a worker thread.
     void on_pointer_left(uint64_t window_id);
 
+    // Stops for good: no new guest commands, a copy in progress is killed, the worker joined.
+    void shutdown();
+
     // Diagnostics/tests.
     int64_t baseline() const;
 
@@ -169,6 +186,7 @@ private:
     void read_baseline();
     void drag_job(uint64_t gen, uint64_t window, int64_t baseline);
     bool still_down(uint64_t gen) const;
+    bool stopping() const;
     void log(const std::string& s) const { if (hooks_.log) hooks_.log(s); }
 
     std::string root_;

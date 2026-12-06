@@ -708,6 +708,7 @@ void WindowStreamer::stop() {
     in_cv_.notify_all();
     if (vnc_sock_ != static_cast<uintptr_t>(INVALID_SOCKET)) closesocket(static_cast<SOCKET>(vnc_sock_));
     if (sh_proc_) TerminateProcess(static_cast<HANDLE>(sh_proc_), 0);
+    if (drag_out_) drag_out_->shutdown();   // kills a copy in progress
     if (vnc_thread_.joinable()) vnc_thread_.join();
     if (watch_thread_.joinable()) watch_thread_.join();
     if (capture_thread_.joinable()) capture_thread_.join();

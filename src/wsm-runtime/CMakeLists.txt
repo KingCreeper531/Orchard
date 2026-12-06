@@ -1,4 +1,5 @@
 add_library(wsm-appman STATIC
+    src/app_compat.cpp
     src/app_registry.cpp
     src/guest_bridge.cpp
     src/shell_integration.cpp

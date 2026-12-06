@@ -162,9 +162,18 @@ function syncTileState(node, app) {
   const running = state.running.has(app.name);
   node.toggleAttribute("data-busy", busy);
   node.toggleAttribute("data-running", running && !busy);
-  const note = busy ? "Opening…" : running ? "Open" : app.requires_arm64_translation ? "Apple silicon only" : "";
+  const note = busy ? "Opening…" : running ? "Open" : unsupportedNote(app);
   const el = node.querySelector(".tile-note");
   if (el.textContent !== note) el.textContent = note;
+  // Can't run in WSM's Intel macOS (#62): dimmed, with the reason on hover.
+  node.toggleAttribute("data-unsupported", !!app.unsupported);
+  if (app.unsupported && node.title !== app.unsupported_message) node.title = app.unsupported_message || "";
+}
+
+function unsupportedNote(app) {
+  if (app.unsupported === "arm64") return "Needs Apple silicon";
+  if (app.unsupported === "needs-macos") return `Needs macOS ${app.min_macos}`;
+  return "";
 }
 
 function installTile(job) {
@@ -282,10 +291,15 @@ function renderSystemApps(shelf) {
 
 async function openApp(app) {
   if (state.busy.has(app.id)) return;
+  // Known not to run (#62): say why at once rather than bouncing until the window check.
+  if (app.unsupported) { toast(app.unsupported_message || `${app.name} can't run in WSM's macOS.`, "bad"); return; }
   state.busy.add(app.id); renderApps();
   try {
     const r = await api("/api/apps/launch", { method: "POST", body: app.id });
-    if (r.ok === false) toast(r.error || `${app.name} couldn't open.`, "bad");
+    if (r.ok === false) {
+      toast(r.error || `${app.name} couldn't open.`, "bad");
+      if (r.unsupported) { state.busy.delete(app.id); renderApps(); refreshApps(); return; }
+    }
     else if (r.hint) toast(r.hint);
   } catch { toast("WSM's background service isn't responding. Close and reopen WSM.", "bad"); }
   // Keep bouncing until its window shows up (or give up after a while).
@@ -354,6 +368,12 @@ async function addBuiltin(b) {
 
 async function installFile(path) {
   const name = path.split(/[\\/]/).pop();
+  // Read the app first where Windows can (an .app folder): one built only for Apple silicon, or
+  // for a newer macOS, would install and never open (#62). Disk images are checked in macOS.
+  try {
+    const p = await api("/api/apps/preflight", { method: "POST", body: path });
+    if (p.ok && p.verdict && !confirm(`${p.message}\n\nAdd it anyway? It will be listed in your apps but won't open.`)) return;
+  } catch {}
   let r;
   try { r = await api("/api/apps/install", { method: "POST", body: path }); }
   catch { toast("WSM's background service isn't responding. Close and reopen WSM.", "bad"); return; }
@@ -377,7 +397,11 @@ async function pollInstall() {
       if (s.ok) {
         s.apps.forEach((a) => { state.justInstalled.add(a.id); });
         const names = s.apps.map((a) => a.name).join(", ");
-        if (s.opens === false) {
+        if (s.warning) {
+          // Installed, but macOS reported it can't run there (#62). The library marks arm64-only
+          // apps and ones needing a newer major macOS; a newer 26.x is only caught here.
+          toast(s.warning, "bad");
+        } else if (s.opens === false) {
           // Picked up by itself (an App Store download): it's in the library and Start menu now.
           toast(`${names} was added to your apps.`, "ok");
         } else {

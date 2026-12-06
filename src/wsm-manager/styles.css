@@ -538,3 +538,7 @@ body.dropping .drop-card { transform: none; }
   font: inherit; color: var(--ink); background: var(--glass-strong); border: 1px solid var(--line);
   border-radius: 8px; padding: 5px 8px; min-width: 6.5em;
 }
+
+/* Apps that can't run in WSM's Intel macOS (#62): dimmed icon, the reason as the note. */
+.tile[data-unsupported] .tile-icon img, .tile[data-unsupported] .fallback-icon { filter: grayscale(1); opacity: .5; }
+.tile[data-unsupported] .tile-note { color: var(--warn); }

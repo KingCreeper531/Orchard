@@ -8,8 +8,21 @@ WSM distinguishes clearly between execution modes:
    - **`maclator`** (`upstream\maclator` in the checkout, pinned commit `2d2f5b3`): Rust-based ARM64 interpreter + x86-64 JIT + persistent AOT cache + arm64e dyld shared cache loader + ANGLE/Metal GPU bridge (verified upstream on ARM64 Chromium 157 and VS Code).
 3. **Full-System ARM64 Emulation (Optional)**: `reims-vgpu` also supports ARM64 macOS guests via Ambrosia UEFI firmware under QEMU TCG (slow on x86-64 hosts, intended only for compatibility testing; native virtualization on future Windows ARM64 hosts).
 
-## Automatic Routing in WSM
+## Status in WSM: not wired in
 
-`wsm-appman` (`src/wsm-runtime/src/app_registry.cpp`) parses Mach-O headers (`MH_MAGIC_64`, `FAT_MAGIC`, `FAT_CIGAM`) on import:
-- If an x86-64 slice exists (`X86_64` or `Universal`), `requires_arm64_translation = false`.
-- If only an ARM64 slice exists (`Arm64`), `requires_arm64_translation = true` and `wsm-guest-agent` routes execution through `rebar` / `maclator` inside the macOS guest.
+Nothing in the shipped code path runs `rebar` or `maclator`: no WSM component builds, installs or
+launches them; apps are opened with plain `/usr/bin/open` (`gui_open_command`) or NSWorkspace
+(guest agent). Only their licenses are packaged. **ARM64-only Mac apps therefore can't run in WSM**, and WSM says so instead of
+implying they will work (upstream issue #62):
+
+- `src/wsm-runtime/src/app_compat.cpp` reads Mach-O headers (`MH_MAGIC_64`, `FAT_MAGIC`,
+  `FAT_MAGIC_64`) and Info.plist (`LSMinimumSystemVersion`, XML or binary) and decides whether an
+  app can run in the runtime's Intel macOS.
+- Before installing, an `.app` folder is read on Windows (`POST /api/apps/preflight`); the manager
+  and the Explorer handler ask before adding an app that can't run.
+- Disk images and packages are checked inside macOS by `wsm-install.sh`, which reports each app's
+  architectures and minimum macOS; such apps are kept but marked in the library.
+- Launching a marked app explains why at once (`/api/apps/launch` returns `unsupported`), and
+  `wsm-app-check.sh` still diagnoses apps added before architectures were recorded.
+
+`requires_arm64_translation` in `apps.json` keeps its name for compatibility; it means "arm64 only".

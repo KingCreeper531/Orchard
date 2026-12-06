@@ -3,8 +3,9 @@
 // Discovers genuine macOS application windows via CoreGraphics / AppKit,
 // streams per-window surfaces to WSM DirectComposition compositor,
 // injects host keyboard/mouse/scroll events via CGEventPost,
-// syncs NSPasteboard <-> Windows Clipboard, and launches .app bundles
-// (routing ARM64-only binaries through rebar/maclator when on x86_64 guest).
+// syncs NSPasteboard <-> Windows Clipboard, and launches .app bundles.
+// ARM64-only apps can't run on the x86_64 guest; nothing here translates them (see
+// src/wsm-arm64/README.md), and WSM marks them on the Windows side instead.
 
 #import <Foundation/Foundation.h>
 #import <AppKit/AppKit.h>

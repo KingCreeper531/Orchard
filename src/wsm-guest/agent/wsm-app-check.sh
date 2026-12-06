@@ -21,14 +21,18 @@ if pgrep -f "$app/Contents/MacOS/" >/dev/null 2>&1; then
     echo "CHECK running window"; exit 0
 fi
 
-archs=$(lipo -archs "$exe" 2>/dev/null)
-if [[ -n "$archs" && "$archs" != *x86_64* ]]; then echo "CHECK arm64 $archs"; exit 0; fi
+# file(1), not lipo: lipo is a Command Line Tools shim a fresh runtime doesn't have, so this
+# check found nothing there (and could pop up the tools installer).
+archs=$(file -bL "$exe" 2>/dev/null | grep -oE 'x86_64h?|arm64e?|i386' | sort -u | tr '\n' ' ' | sed 's/ *$//')
+if [[ "$archs" == *arm64* && "$archs" != *x86_64* ]]; then echo "CHECK arm64 $archs"; exit 0; fi
 
 need=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$plist" 2>/dev/null)
 have=$(sw_vers -productVersion)
-if [[ -n "$need" ]]; then
-    newer=$(printf '%s\n%s\n' "$need" "$have" | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)
-    if [[ "$newer" == "$need" && "$need" != "$have" ]]; then echo "CHECK needs-macos $need $have"; exit 0; fi
+# is-at-least compares numerically and treats 26.1 and 26.1.0 as equal (sort did not). The
+# sanity call first: if it didn't load, every app would be "too new" and crashes never reported.
+autoload -Uz is-at-least
+if [[ -n "$need" && -n "$have" ]] && is-at-least 1 2 2>/dev/null && ! is-at-least "$need" "$have"; then
+    echo "CHECK needs-macos $need $have"; exit 0
 fi
 
 # A crash report written in the last 3 minutes.

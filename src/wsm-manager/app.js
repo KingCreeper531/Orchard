@@ -289,17 +289,24 @@ function renderSystemApps(shelf) {
   }
 }
 
-async function openApp(app) {
+// Known not to run (#62): say why, and let the user try anyway (detection can be wrong).
+function confirmOpenAnyway(app, message) {
+  return confirm(`${message || `${app.name} can't run in WSM's macOS.`}\n\nTry to open it anyway? It will most likely not open.`);
+}
+
+async function openApp(app, force = false) {
   if (state.busy.has(app.id)) return;
-  // Known not to run (#62): say why at once rather than bouncing until the window check.
-  if (app.unsupported) { toast(app.unsupported_message || `${app.name} can't run in WSM's macOS.`, "bad"); return; }
+  // Asked at once rather than bouncing until the window check.
+  if (app.unsupported && !force) { if (confirmOpenAnyway(app, app.unsupported_message)) openApp(app, true); return; }
   state.busy.add(app.id); renderApps();
   try {
-    const r = await api("/api/apps/launch", { method: "POST", body: app.id });
-    if (r.ok === false) {
-      toast(r.error || `${app.name} couldn't open.`, "bad");
-      if (r.unsupported) { state.busy.delete(app.id); renderApps(); refreshApps(); return; }
+    const r = await api(`/api/apps/launch${force ? "?force=1" : ""}`, { method: "POST", body: app.id });
+    if (r.ok === false && r.unsupported) {
+      state.busy.delete(app.id); renderApps(); refreshApps();
+      if (confirmOpenAnyway(app, r.error)) openApp(app, true);
+      return;
     }
+    if (r.ok === false) toast(r.error || `${app.name} couldn't open.`, "bad");
     else if (r.hint) toast(r.hint);
   } catch { toast("WSM's background service isn't responding. Close and reopen WSM.", "bad"); }
   // Keep bouncing until its window shows up (or give up after a while).

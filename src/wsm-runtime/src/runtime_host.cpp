@@ -81,7 +81,10 @@ bool RuntimeHost::qmp(const std::string& json, std::string& resp, uint32_t timeo
 
 RtStatus RuntimeHost::status() const {
     RtStatus s;
-    if (!fs::exists(vm_dir_ + "\\vm.toml")) { s.state = RtState::NotInstalled; return s; }
+    // vms may be a junction to a drive that is gone or locked: unreachable reads as not installed,
+    // rather than an exception that ends wsmd (#148).
+    std::error_code ec;
+    if (!fs::exists(vm_dir_ + "\\vm.toml", ec)) { s.state = RtState::NotInstalled; return s; }
     s.pid = pid();
     if (!s.pid) { s.state = RtState::Off; return s; }
     std::string r;
@@ -150,7 +153,8 @@ bool RuntimeHost::ensure_running(std::string& err, uint64_t* took_ms) {
     std::lock_guard<std::mutex> l(mu_);
     // A PID may now belong to another program. Preserve its file for diagnostics, and
     // never let a stale PID prevent startup or cause an unrelated process to be stopped.
-    if (!pid() && fs::exists(vm_dir_ + "\\qemu.pid")) {
+    std::error_code pid_ec;
+    if (!pid() && fs::exists(vm_dir_ + "\\qemu.pid", pid_ec)) {
         std::string reply;
         if (qmp("{\"execute\":\"query-status\"}", reply, 500)) {
             err = "The runtime process identity couldn't be verified. Save a diagnostic report."; return false;
@@ -182,7 +186,8 @@ void RuntimeHost::resources(int& cpus, uint64_t& memory_mib) const {
 }
 
 bool RuntimeHost::set_resources(int cpus, uint64_t memory_mib, std::string& err) {
-    if (!fs::exists(vm_dir_ + "\\vm.toml")) { err = "The macOS runtime isn't installed."; return false; }
+    std::error_code ec;
+    if (!fs::exists(vm_dir_ + "\\vm.toml", ec)) { err = "The macOS runtime isn't installed."; return false; }
     if (fs::exists(root_ + "\\runtime\\config\\setup-running")) { err = "macOS is still being set up."; return false; }
     std::lock_guard<std::mutex> l(mu_);
     if (reims("set " + vm_ + " --cpus " + std::to_string(cpus) + " --memory " + std::to_string(memory_mib) + "M") != 0) {

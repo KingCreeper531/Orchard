@@ -1,53 +1,266 @@
 #include "wsm/runtime_storage.hpp"
+#include "wsm/reims_registry.hpp"
+#include "wsm/runtime_host.hpp"
+#include "wsm/setup_checks.hpp"
+#include "wsm/shell_integration.hpp"
 #include <windows.h>
+#include <winioctl.h>
+#include <shlobj.h>
+#include <wrl/client.h>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <vector>
 
-int main() {
-    namespace fs = std::filesystem;
-    const auto parent = fs::current_path();
-    const auto base = parent / ("wsm-storage-test-" + std::to_string(GetCurrentProcessId()));
+namespace wsm::runtime {
+bool create_app_shortcuts_in(const std::string&, const std::string&, const std::string&,
+                             const std::filesystem::path&, const std::filesystem::path&, std::string&);
+}
+namespace fs = std::filesystem;
+using namespace wsm::runtime;
+
+#define CHECK(x) do { if (!(x)) { std::cerr << "FAILED line " << __LINE__ << ": " #x "\n"; return __LINE__; } } while (0)
+
+namespace {
+// Plenty of space, whatever this PC's drives have: the free-space rule is checked on its own below.
+constexpr std::uintmax_t kRoomy = 100000000000ull;
+
+// A junction to any path, even one on a drive that doesn't exist (select_runtime_storage only
+// links folders it has just created).
+bool make_junction(const fs::path& link, const std::wstring& target) {
+    const std::wstring substitute = L"\\??\\" + target;
+    const size_t sb = substitute.size() * 2, pb = target.size() * 2, bytes = sb + pb + 4;
+    std::vector<unsigned char> buffer(16 + bytes, 0);
+    const DWORD tag = IO_REPARSE_TAG_MOUNT_POINT;
+    const WORD fields[] = {static_cast<WORD>(8 + bytes), 0, 0, static_cast<WORD>(sb), static_cast<WORD>(sb + 2), static_cast<WORD>(pb)};
+    std::memcpy(buffer.data(), &tag, 4);
+    std::memcpy(buffer.data() + 4, fields, sizeof(fields));
+    std::memcpy(buffer.data() + 16, substitute.c_str(), sb + 2);
+    std::memcpy(buffer.data() + 18 + sb, target.c_str(), pb + 2);
+    fs::create_directories(link);
+    HANDLE h = CreateFileW(link.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD got = 0;
+    const bool ok = DeviceIoControl(h, FSCTL_SET_REPARSE_POINT, buffer.data(), static_cast<DWORD>(buffer.size()), nullptr, 0, &got, nullptr);
+    CloseHandle(h);
+    return ok;
+}
+bool is_link(const fs::path& p) {
+    const DWORD a = GetFileAttributesW(p.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_REPARSE_POINT);
+}
+bool plain_folder(const fs::path& p) {
+    const DWORD a = GetFileAttributesW(p.c_str());
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) && !(a & FILE_ATTRIBUTE_REPARSE_POINT);
+}
+// Junctions first, so the final recursive clean-up of the test folder never runs through one.
+void drop_links(const fs::path& root) {
+    for (auto suffix : kStorageLinks) if (is_link(root / suffix)) RemoveDirectoryW((root / suffix).c_str());
+}
+// A drive letter nothing is mounted on (0 if every letter is taken).
+wchar_t missing_drive() {
+    const DWORD drives = GetLogicalDrives();
+    for (wchar_t c = L'Z'; c >= L'G'; --c) if (!(drives & (1u << (c - L'A')))) return c;
+    return 0;
+}
+bool write_foreign_link(const fs::path& lnk) {
+    Microsoft::WRL::ComPtr<IShellLinkW> link;
+    Microsoft::WRL::ComPtr<IPersistFile> persist;
+    return SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link))) &&
+           SUCCEEDED(link->SetPath(L"C:\\Windows\\notepad.exe")) && SUCCEEDED(link.As(&persist)) &&
+           SUCCEEDED(persist->Save(lnk.c_str(), TRUE));
+}
+
+int selection(const fs::path& base, const fs::path& parent) {
     const auto root = base / "app", target = base / "data with spaces";
     fs::create_directories(root);
     std::string error;
-    if (!wsm::runtime::select_runtime_storage(root, target, error)) {
-        std::cerr << error << '\n'; return 1;
-    }
+    // The drive must have room for the download and the disk; nothing is linked when it hasn't.
+    CHECK(!select_runtime_storage(root, target, error, 1000000000ull));
+    CHECK(error.find("59.7 GB") != std::string::npos);
+    CHECK(!is_link(root / "runtime/reims-ctl/vms") && !fs::exists(root / "runtime/config/storage-path.txt"));
+    if (!select_runtime_storage(root, target, error, kRoomy)) { std::cerr << error << '\n'; return __LINE__; }
     const auto vms = root / "runtime/reims-ctl/vms";
     std::ofstream(vms / "disk-test.txt") << "preserve";
     std::ofstream(root / "runtime/reims-ctl/installers/download-test.txt") << "download";
     std::ofstream(root / "cache/tmp/temporary-test.txt") << "temporary";
-    if (!fs::exists(target / "vms/disk-test.txt") || !fs::exists(target / "installers/download-test.txt") ||
-        !fs::exists(target / "tmp/temporary-test.txt") || wsm::runtime::runtime_storage_path(root) != target) return 2;
-    if (wsm::runtime::select_runtime_storage(root, base / "other", error)) return 3;
-    if (!fs::exists(target / "vms/disk-test.txt")) return 4;
+    CHECK(fs::exists(target / "vms/disk-test.txt") && fs::exists(target / "installers/download-test.txt") &&
+          fs::exists(target / "tmp/temporary-test.txt") && runtime_storage_path(root) == target);
+    CHECK(check_runtime_storage(root).ok);
+    CHECK(!select_runtime_storage(root, base / "other", error, kRoomy));
+    CHECK(fs::exists(target / "vms/disk-test.txt"));
     const auto other_root = base / "existing-app";
     fs::create_directories(other_root / "runtime/reims-ctl/vms");
     std::ofstream(other_root / "runtime/reims-ctl/vms/existing.qcow2") << "untouched";
-    if (wsm::runtime::select_runtime_storage(other_root, base / "refused", error)) return 5;
-    if (!fs::exists(other_root / "runtime/reims-ctl/vms/existing.qcow2")) return 6;
-    if (wsm::runtime::select_runtime_storage(base / "unsafe", base / "unsafe/cache/tmp/child", error)) return 7;
-    // Exercise a genuinely different volume, rather than only two folders on the same drive.
+    CHECK(!select_runtime_storage(other_root, base / "refused", error, kRoomy));
+    CHECK(fs::exists(other_root / "runtime/reims-ctl/vms/existing.qcow2"));
+    CHECK(!select_runtime_storage(base / "unsafe", base / "unsafe/cache/tmp/child", error, kRoomy));
+    // Exercise a genuinely different volume, rather than only two folders on the same drive. Space is
+    // injected (only a few bytes are written), so any fixed second drive takes part; DVD and network
+    // drives are skipped because they may be read-only.
     for (auto drive : {"D:\\", "E:\\"}) {
         std::error_code ec;
-        if (!fs::exists(drive, ec) || fs::space(drive, ec).available < 59700000000ull || ec || fs::path(drive).root_name() == parent.root_name()) continue;
+        if (GetDriveTypeA(drive) != DRIVE_FIXED || !fs::exists(drive, ec) || ec || fs::path(drive).root_name() == parent.root_name()) continue;
         const auto external = fs::path(drive) / ("WSM-Storage-Test-" + std::to_string(GetCurrentProcessId()));
-        if (fs::exists(external)) return 10;
+        CHECK(!fs::exists(external));
         const auto cross_root = base / "cross-volume";
-        if (!wsm::runtime::select_runtime_storage(cross_root, external, error)) { std::cerr << error; return 11; }
+        if (!select_runtime_storage(cross_root, external, error, kRoomy)) { std::cerr << error; return __LINE__; }
         std::ofstream(cross_root / "runtime/reims-ctl/vms/cross-volume.txt") << "cross-volume";
-        if (!fs::exists(external / "vms/cross-volume.txt")) return 12;
-        for (auto suffix : {"runtime/reims-ctl/vms", "runtime/reims-ctl/installers", "cache/tmp"})
-            if (!RemoveDirectoryW((cross_root / suffix).c_str())) return 13;
-        if (external.parent_path() != fs::path(drive) || external.filename().string().rfind("WSM-Storage-Test-", 0) != 0) return 14;
+        CHECK(fs::exists(external / "vms/cross-volume.txt"));
+        for (auto suffix : kStorageLinks) CHECK(RemoveDirectoryW((cross_root / suffix).c_str()));
+        CHECK(external.parent_path() == fs::path(drive) && external.filename().string().rfind("WSM-Storage-Test-", 0) == 0);
         fs::remove_all(external);
         break;
     }
-    // Delete the test junctions themselves before recursively cleaning this verified unique test directory.
-    for (auto suffix : {"runtime/reims-ctl/vms", "runtime/reims-ctl/installers", "cache/tmp"})
-        if (!RemoveDirectoryW((root / suffix).c_str())) return 8;
+    drop_links(root);
+    return 0;
+}
+
+// #148: the chosen folder disappears; wsmd must start, say so and offer a reset.
+int dangling(const fs::path& base) {
+    const auto root = base / "dangling-app", target = base / "gone-storage";
+    std::string error;
+    CHECK(select_runtime_storage(root, target, error, kRoomy));
+    fs::create_directories(root / "runtime/config");
+    std::ofstream(root / "runtime/config/runtime-ready.json") << "{}";
+    fs::remove_all(target);   // the drive's folders vanish
+    const auto health = check_runtime_storage(root);
+    CHECK(!health.ok && !health.drive_missing && !health.message.empty());
+    CHECK(health.unreachable.size() == 4);   // three links and the chosen folder
+    // What used to end wsmd at start (WindowStreamer::start) and in every status poll.
+    std::error_code ec;
+    fs::create_directories(root / "cache/tmp", ec);
+    CHECK(ec);
+    CHECK(RuntimeHost(root.string()).status().state == RtState::NotInstalled);
+    CHECK(!should_isolate_reims_registry(root));   // unknown, not absent: keep the legacy registry
+    CHECK(!fs::exists(root / "runtime/config/reims-ctl"));
+    // Choosing again is refused until storage is reset.
+    CHECK(!select_runtime_storage(root, base / "new-storage", error, kRoomy));
+    CHECK(reset_runtime_storage(root, error));
+    for (auto suffix : kStorageLinks) CHECK(plain_folder(root / suffix) && fs::is_empty(root / suffix));
+    CHECK(!fs::exists(root / "runtime/config/storage-path.txt") && fs::exists(root / "runtime/config/storage-path-before-reset.txt"));
+    CHECK(!fs::exists(root / "runtime/config/runtime-ready.json") && fs::exists(root / "runtime/config/runtime-ready-before-reset.json"));
+    CHECK(check_runtime_storage(root).ok && runtime_storage_path(root) == root / "runtime/reims-ctl");
+    CHECK(!reset_runtime_storage(root, error));   // healthy now: nothing to reset
+    CHECK(select_runtime_storage(root, base / "new-storage", error, kRoomy));
+    drop_links(root);
+
+    // Only some links broken: the reachable one and its data stay.
+    const auto partial = base / "partial-app", storage = base / "partial-storage";
+    CHECK(select_runtime_storage(partial, storage, error, kRoomy));
+    std::ofstream(partial / "runtime/reims-ctl/vms/disk.qcow2") << "keep me";
+    fs::remove_all(storage / "tmp");
+    CHECK(!check_runtime_storage(partial).ok);
+    CHECK(reset_runtime_storage(partial, error));
+    CHECK(is_link(partial / "runtime/reims-ctl/vms") && fs::exists(storage / "vms/disk.qcow2"));
+    CHECK(plain_folder(partial / "cache/tmp") && fs::exists(partial / "runtime/config/storage-path.txt"));
+    CHECK(check_runtime_storage(partial).ok);
+    drop_links(partial);
+
+    // A drive letter that isn't there at all: "reconnect it" rather than "it was deleted".
+    if (const wchar_t letter = missing_drive()) {
+        const auto unplugged = base / "unplugged-app";
+        fs::create_directories(unplugged / "runtime/reims-ctl");
+        CHECK(make_junction(unplugged / "runtime/reims-ctl/vms", std::wstring(1, letter) + L":\\WSM-Runtime\\vms"));
+        const auto h = check_runtime_storage(unplugged);
+        CHECK(!h.ok && h.drive_missing && h.message.find("isn't connected") != std::string::npos);
+        drop_links(unplugged);
+    }
+    return 0;
+}
+
+// Uninstall: WSM's own folders go, even behind junctions; nothing a link merely leads to does.
+int removal(const fs::path& base) {
+    const auto root = base / "installed", storage = base / "picked" / "WSM-Runtime", unrelated = base / "unrelated";
+    std::string error;
+    CHECK(select_runtime_storage(root, storage, error, kRoomy));
+    std::ofstream(root / "runtime/reims-ctl/vms/disk.qcow2") << "macOS";
+    std::ofstream(root / "cache/tmp/scratch") << "temp";
+    fs::create_directories(root / "runtime/config/guest");
+    std::ofstream(root / "runtime/config/apps.json") << "[]";
+    fs::create_directories(root / "logs");
+    std::ofstream(root / "logs/provision.log") << "log";
+    fs::create_directories(unrelated);
+    std::ofstream(unrelated / "precious.txt") << "not WSM's";
+    std::ofstream(base / "picked" / "own-file.txt") << "the user's";
+    // A link inside WSM's data to someone else's folder, and the installers link pointed elsewhere.
+    CHECK(make_junction(root / "runtime/reims-ctl/vms/link-out", unrelated.wstring()));
+    CHECK(make_junction(root / "runtime/shared-out", unrelated.wstring()));
+    CHECK(RemoveDirectoryW((root / "runtime/reims-ctl/installers").c_str()));
+    CHECK(make_junction(root / "runtime/reims-ctl/installers", unrelated.wstring()));
+    std::vector<fs::path> kept;
+    CHECK(remove_runtime_data(root, kept, error));
+    CHECK(!fs::exists(storage / "vms") && !fs::exists(storage / "tmp"));
+    CHECK(fs::exists(storage / "installers"));            // the link didn't lead there any more
+    CHECK(fs::exists(unrelated / "precious.txt") && fs::exists(base / "picked" / "own-file.txt"));
+    CHECK(!fs::exists(root / "runtime") && !fs::exists(root / "cache") && !fs::exists(root / "logs"));
+    bool listed = false;
+    for (const auto& p : kept) listed = listed || fs::equivalent(p, unrelated);
+    CHECK(listed);
+    // A drive root is never taken for a WSM folder (tried on a letter with no drive behind it).
+    if (const wchar_t letter = missing_drive()) CHECK(!remove_runtime_data(fs::path(std::wstring(1, letter) + L":\\"), kept, error));
+
+    // A WSM folder whose storage link is dangling still uninstalls, and the link goes too.
+    const auto broken = base / "broken-install", broken_storage = base / "broken-storage";
+    CHECK(select_runtime_storage(broken, broken_storage, error, kRoomy));
+    fs::remove_all(broken_storage);
+    kept.clear();
+    CHECK(remove_runtime_data(broken, kept, error));
+    CHECK(!fs::exists(broken / "runtime") && !is_link(broken / "cache/tmp"));
+
+    // Shortcuts: only those that start this installation's launcher.
+    wchar_t self[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    const std::wstring launcher = (fs::path(self).parent_path() / L"wsmlaunch.exe").wstring();
+    const auto programs = base / "start", desktop = base / "desktop";
+    fs::create_directories(programs); fs::create_directories(desktop);
+    std::string lnk;
+    CHECK(create_app_shortcuts_in("Sketch", "com.example.sketch", "", programs, desktop, lnk));
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    CHECK(write_foreign_link(desktop / "Notepad.lnk"));
+    CoUninitialize();
+    std::ofstream(programs / "Broken.lnk") << "not a shortcut";
+    CHECK(remove_launcher_shortcuts_in({programs, desktop, base / "missing"}, launcher) == 2);
+    CHECK(!fs::exists(programs / "Sketch.lnk") && !fs::exists(desktop / "Sketch.lnk"));
+    CHECK(fs::exists(desktop / "Notepad.lnk") && fs::exists(programs / "Broken.lnk"));
+    return 0;
+}
+
+int checks() {
+    CHECK(memory_check(4ull << 30).level == "warn");
+    CHECK(memory_check(6ull << 30).level == "info");          // exactly the minimum is enough
+    CHECK(memory_check(8ull << 30).detail.find("iOS Simulator") != std::string::npos);
+    CHECK(memory_check(16ull << 30).level == "ok");
+    CHECK(processor_check("AuthenticAMD", "AMD Ryzen 7", false).level == "warn");
+    CHECK(processor_check("GenuineIntel", "Intel Core i7", false).level == "ok");
+    CHECK(processor_check("AuthenticAMD", "", true).level == "ok");   // the emulation note covers ARM PCs
+    CHECK(drive_checks("E:", "FAT32", false).at(0).level == "fail");
+    CHECK(drive_checks("E:", "exFAT", false).at(0).level == "warn");
+    CHECK(drive_checks("C:", "NTFS", false).at(0).level == "ok");
+    const auto removable = drive_checks("E:", "NTFS", true);
+    CHECK(removable.size() == 2 && removable[1].id == "removable" && removable[1].level == "warn");
+    return 0;
+}
+}
+
+int main() {
+    const auto parent = fs::current_path();
+    const auto base = parent / ("wsm-storage-test-" + std::to_string(GetCurrentProcessId()));
+    fs::create_directories(base);
+    int failed = selection(base, parent);
+    if (!failed) failed = dangling(base);
+    if (!failed) failed = removal(base);
+    if (!failed) failed = checks();
+    // Delete every test junction before recursively cleaning this verified unique test directory.
+    for (const auto& name : {"app", "dangling-app", "partial-app", "unplugged-app", "installed", "broken-install"})
+        drop_links(base / name);
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(base, ec), end; !ec && it != end; it.increment(ec))
+        if (is_link(it->path())) { RemoveDirectoryW(it->path().c_str()); it.disable_recursion_pending(); }
     if (base.parent_path() != parent || base.filename().string().rfind("wsm-storage-test-", 0) != 0) return 9;
     fs::remove_all(base);
-    std::cout << "PASS: VM, installer and temporary files redirected; existing runtime and unsafe targets protected\n";
+    if (failed) return failed;
+    std::cout << "PASS: storage redirected; dangling storage detected and reset; uninstall removes only WSM's folders\n";
 }

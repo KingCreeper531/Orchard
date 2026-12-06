@@ -95,7 +95,8 @@ Manager → Settings → **What macOS can see**. In macOS, check in Finder under
 
 | # | Do | Expect |
 |---|----|--------|
-| 6.1 | **All drives** | Drives visible, as before |
+| 6.0 | Before changing anything (a new installation) | **Only chosen folders** with your Desktop, Documents and Downloads (where Windows keeps them, OneDrive included); in macOS the Finder sidebar's Windows Desktop/Documents/Downloads open them, other folders aren't visible. An installation where macOS was set up before keeps **All drives** |
+| 6.1 | **All drives** | A confirmation dialog first; then drives visible, as before |
 | 6.2 | **Only chosen folders**, add a folder with **Add folder…** | A Windows confirmation dialog first; then only that folder is visible; WSM's own folder is never listed |
 | 6.3 | **Add read-only folder…** (or tick **Read-only**) | Files open in Mac apps; creating, editing, renaming, deleting fail. Also try `mv`/`cp` over a file in it from Terminal: refused |
 | 6.4 | Try to overwrite or move a shared folder itself with `mv`/`cp -R` from Terminal | Refused; nothing on Windows deleted |
@@ -121,15 +122,39 @@ you can safely disconnect.
 
 | # | Do | Expect |
 |---|----|--------|
-| 8.1 | Settings → **Check now** | "Up to date" (0.2.6); `runtime\config\auto-update` stays absent |
+| 8.1 | Settings → Updates | Shows **WSM 0.2.7-dev**, so you can see the swapped-in build is running |
+| 8.2 | **Check now** | "Up to date" (0.2.6 is older); `runtime\config\auto-update` stays absent. Once 0.2.7 is released, it is offered |
 
 Signature checking of a downloaded update needs a release newer than the build and a signed installer. It's
 covered by `wsm_update_verify_tests`.
 
-## 9. Finish
+## 9. Our own installer and uninstall (last)
 
-- `.\scripts\dev-swap.ps1 -Restore` to go back to the official 0.2.6, or keep the build.
-- Uninstall (keep data / delete everything) is **not** covered here: the swap leaves the official uninstaller in
-  place. Testing it needs an installer built from this checkout (`packaging\wsm-setup.iss`, Inno Setup 6). See
-  [UNINSTALL.md](UNINSTALL.md).
+The swap leaves the official uninstaller in place, so uninstalling needs an installer built from this checkout.
+It uses the runtime parts of your installed WSM and needs Inno Setup 6:
+
+```powershell
+winget install JRSoftware.InnoSetup
+```
+
+```powershell
+.\packaging\build-installer.ps1
+```
+
+This makes `dist\WSM-Setup-0.2.7-dev.exe` (and its `.sha256`). Its installer and its uninstall script have not
+been compiled or run before this test, so watch for errors.
+
+| # | Do | Expect |
+|---|----|--------|
+| 9.1 | Run `dist\WSM-Setup-0.2.7-dev.exe` over the installed WSM | Upgrades in place: macOS, apps, settings and storage on D: are kept; Settings shows 0.2.7-dev; `dev-build.txt` and `dev-backup` may stay (harmless) |
+| 9.2 | Settings → Apps → WSM → Uninstall; to "Keep your macOS runtime, Mac apps and settings?" answer **Yes** | Programs and shortcuts gone, `.dmg/.pkg/.app` no longer open with WSM; `runtime\` and `D:\WSM-Runtime` still there |
+| 9.3 | Install `WSM-Setup-0.2.7-dev.exe` again | macOS starts without being set up again |
+
+> **Only if you're done with WSM:** uninstall and answer **No** (delete everything), then confirm. That deletes the macOS disk
+> (about 20 GB+, setup must run again), your Mac apps and settings, and the `D:\WSM-Runtime` folders WSM created.
+> It doesn't touch anything else on D:. Check afterwards that `D:\` holds everything else it held before.
+
+## 10. Finish
+
+- `.\scripts\dev-swap.ps1 -Restore` to go back to the official 0.2.6 (only before step 9), or keep the build.
 - Logs for anything that failed: `<WSM>\logs\`. Note the commit from `<WSM>\dev-build.txt` with each result.

@@ -13,15 +13,37 @@
 #   runtime\reims-ctl\qemu\current\   QEMU with reims-vgpu, x86-64 only, debug info stripped
 #   runtime\reims-ctl\prebuilt\       the GPU option ROM and macOS GPU kexts
 #   licenses\
-param([string]$Version = "0.2.0", [switch]$NoZip, [string]$BinDir = "", [string]$QemuDir = "")
+#
+# -FromInstall <WSM folder> takes the runtime parts (reims-ctl, QEMU, GPU files, QEMU patch notes)
+# from an installed WSM instead of a full build tree, so WSM programs built with build.ps1 can be
+# packaged without building QEMU. Only those folders are read; never macOS, apps or settings.
+param([string]$Version = "", [switch]$NoZip, [string]$BinDir = "", [string]$QemuDir = "", [string]$FromInstall = "")
 
 $ErrorActionPreference = 'Stop'
 $root  = Split-Path -Parent $PSScriptRoot
+if (-not $Version) {
+    # The version the programs report.
+    $hpp = Get-Content -Raw (Join-Path $root 'src\wsm-runtime\include\wsm\version.hpp')
+    if ($hpp -notmatch 'kWsmVersion\s*=\s*"([^"]+)"') { throw 'kWsmVersion not found in version.hpp' }
+    $Version = $Matches[1]
+}
+$runtimeRoot = $root
+if ($FromInstall) {
+    $runtimeRoot = (Get-Item -LiteralPath $FromInstall).FullName
+    if (-not (Test-Path -LiteralPath (Join-Path $runtimeRoot 'cache\cargo\bin\reims-ctl.exe'))) {
+        throw "$runtimeRoot is not a WSM installation (cache\cargo\bin\reims-ctl.exe is missing)"
+    }
+}
 if ($Version -notmatch '^[0-9A-Za-z][0-9A-Za-z._-]*$') { throw 'Invalid package version' }
 $stage = Join-Path $root "dist\WSM-$Version-win64"
 $zip   = Join-Path $root "dist\WSM-$Version-win64.zip"
 $strip = Join-Path $root "toolchains\msys64\clang64\bin\llvm-strip.exe"
-if (-not $BinDir) { $BinDir = Join-Path $root 'build\native\bin' }
+if (-not $BinDir) {
+    # Where build.ps1 puts the programs (a deep checkout builds under %LOCALAPPDATA%).
+    $BinDir = @((Join-Path $root 'build\native\bin\Release'), (Join-Path $env:LOCALAPPDATA 'WSM-build\native\bin\Release'),
+                (Join-Path $root 'build\native\bin')) | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'wsmd.exe') } | Select-Object -First 1
+    if (-not $BinDir) { throw 'No build found: run .\build.ps1 first, or pass -BinDir' }
+}
 
 function Copy-Dir($from, $to, [string[]]$excludeFiles = @(), [string[]]$excludeDirs = @()) {
     New-Item -ItemType Directory -Force -Path $to | Out-Null
@@ -51,13 +73,13 @@ foreach ($d in 'agent', 'provision') {
 
 # 2. The runtime owner.
 New-Item -ItemType Directory -Force -Path "$stage\cache\cargo\bin" | Out-Null
-foreach ($exe in 'reims-ctl.exe', 'reims-util.exe') { Copy-Item (Join-Path $root "cache\cargo\bin\$exe") "$stage\cache\cargo\bin\" -Force }
-Copy-Dir (Join-Path $root 'runtime\reims-ctl\prebuilt') "$stage\runtime\reims-ctl\prebuilt"
+foreach ($exe in 'reims-ctl.exe', 'reims-util.exe') { Copy-Item (Join-Path $runtimeRoot "cache\cargo\bin\$exe") "$stage\cache\cargo\bin\" -Force }
+Copy-Dir (Join-Path $runtimeRoot 'runtime\reims-ctl\prebuilt') "$stage\runtime\reims-ctl\prebuilt"
 
 # 3. QEMU, as a real folder (reims-ctl loads qemu\current\bin\qemu-system-x86_64.exe).
 #    Only what an x86-64 macOS guest uses: no firmware for other CPUs, no second (windowless)
 #    QEMU build, no developer tools.
-if (-not $QemuDir) { $QemuDir = Join-Path $root 'runtime\reims-ctl\qemu\current' }
+if (-not $QemuDir) { $QemuDir = Join-Path $runtimeRoot 'runtime\reims-ctl\qemu\current' }
 $qemu = (Get-Item -LiteralPath $QemuDir).FullName
 $t = (Get-Item $qemu).Target; if ($t) { $qemu = @($t)[0] }
 $otherCpus = @('edk2-aarch64-*', 'edk2-riscv64-*', 'edk2-loongarch64-*', 'hexagon*', 'hppa-firmware*', 'openbios-*',
@@ -94,6 +116,10 @@ foreach ($l in Get-ChildItem $qemu -File -Filter 'COPYING*' -ErrorAction Silentl
 foreach ($l in @('edk2-licenses.txt')) { $p = Join-Path $qemu "share\$l"; if (Test-Path $p) { Copy-Item $p "$stage\licenses\$l" } }
 if ($QemuDir -and (Test-Path (Join-Path $PSScriptRoot 'patches\QEMU-SOURCES.txt'))) {
     Copy-Dir (Join-Path $PSScriptRoot 'patches') "$stage\licenses\qemu-patches"
+}
+# QEMU from an installed release: ship that release's own QEMU source and patch notes with it (GPL).
+if ($FromInstall -and (Test-Path -LiteralPath (Join-Path $runtimeRoot 'licenses\qemu-patches'))) {
+    Copy-Dir (Join-Path $runtimeRoot 'licenses\qemu-patches') "$stage\licenses\qemu-patches"
 }
 
 # 5. Nothing personal may be in the package.

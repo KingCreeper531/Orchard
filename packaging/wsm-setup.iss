@@ -53,6 +53,9 @@ Filename: "{app}\bin\WsmManager.exe"; Description: "Launch WSM"; Flags: nowait p
 var
   ConfirmedDirectory: String;
   RegisteredDirectory: String;
+  // Uninstall: the user chose to delete the macOS runtime and every WSM folder (#85).
+  RemoveAllData: Boolean;
+  CleanupFailed: Boolean;
 
 function NormalPath(Path: String): String;
 begin
@@ -117,27 +120,40 @@ begin
   end;
 end;
 
-function CloseInstalledPrograms: Boolean;
+// The macOS runtime (QEMU) or reims-ctl of this installation is running.
+function RuntimeRunning: Boolean;
+begin
+  Result := FileInUse(ExpandConstant('{app}\runtime\reims-ctl\qemu\current\bin\qemu-system-x86_64.exe')) or
+     FileInUse(ExpandConstant('{app}\runtime\reims-ctl\qemu\current\bin\qemu-system-x86_64w.exe')) or
+     FileInUse(ExpandConstant('{app}\runtime\reims-ctl\qemu\current\bin\qemu-img.exe')) or
+     FileInUse(ExpandConstant('{app}\cache\cargo\bin\reims-ctl.exe')) or
+     FileInUse(ExpandConstant('{app}\cache\cargo\bin\reims-util.exe'));
+end;
+
+// This installation's programs only, matched by path. WithRuntime also stops its QEMU and
+// reims-ctl: a power cut for macOS, so only for an uninstall the user agreed to.
+function CloseInstallationPrograms(WithRuntime: Boolean): Boolean;
 var
   Locator, Services, Processes, Process: Variant;
   I, Code: Integer;
-  FileName, TargetBin: String;
+  FileName, AppDir, Query: String;
 begin
   Result := False;
-  TargetBin := NormalPath(ExpandConstant('{app}\bin')) + '\';
+  AppDir := NormalPath(ExpandConstant('{app}')) + '\';
+  Query := 'Name="wsmd.exe" OR Name="WsmManager.exe" OR Name="wsm.exe" OR Name="wsmlaunch.exe"';
+  if WithRuntime then
+    Query := Query + ' OR Name="qemu-system-x86_64.exe" OR Name="qemu-system-x86_64w.exe" OR Name="qemu-img.exe"' +
+      ' OR Name="reims-ctl.exe" OR Name="reims-util.exe"';
   try
     Locator := CreateOleObject('WbemScripting.SWbemLocator');
     Services := Locator.ConnectServer('', 'root\CIMV2');
-    Processes := Services.ExecQuery('SELECT ExecutablePath, ProcessId FROM Win32_Process WHERE ' +
-      'Name="wsmd.exe" OR Name="WsmManager.exe" OR Name="wsm.exe" OR Name="wsmlaunch.exe"');
+    Processes := Services.ExecQuery('SELECT ExecutablePath, ProcessId FROM Win32_Process WHERE ' + Query);
     for I := 0 to Processes.Count - 1 do begin
       Process := Processes.ItemIndex(I);
       if not VarIsNull(Process.ExecutablePath) then begin
         FileName := NormalPath(Process.ExecutablePath);
-        if (FileName = TargetBin + 'wsmd.exe') or
-           (FileName = TargetBin + 'wsmmanager.exe') or
-           (FileName = TargetBin + 'wsm.exe') or
-           (FileName = TargetBin + 'wsmlaunch.exe') then begin
+        if (ExtractFilePath(FileName) = AppDir + 'bin\') or
+           (WithRuntime and (Copy(FileName, 1, Length(AppDir)) = AppDir)) then begin
           Log('Closing this installation''s WSM program: ' + FileName);
           Code := Process.Terminate(0);
           if Code <> 0 then exit;
@@ -150,28 +166,17 @@ begin
   end;
 end;
 
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+function CloseInstalledPrograms: Boolean;
+begin
+  Result := CloseInstallationPrograms(False);
+end;
+
+// Waits up to 2 s for the closed programs to let go of their files.
+function ProgramsClosed: Boolean;
 var
   I: Integer;
 begin
-  Result := '';
-  if not ExistingInstallation then exit;
-  if ConfirmedDirectory <> NormalPath(ExpandConstant('{app}')) then begin
-    Result := 'The update was not confirmed. Existing files have not been replaced.';
-    exit;
-  end;
-  if FileInUse(ExpandConstant('{app}\runtime\reims-ctl\qemu\current\bin\qemu-system-x86_64.exe')) or
-     FileInUse(ExpandConstant('{app}\runtime\reims-ctl\qemu\current\bin\qemu-system-x86_64w.exe')) or
-     FileInUse(ExpandConstant('{app}\runtime\reims-ctl\qemu\current\bin\qemu-img.exe')) or
-     FileInUse(ExpandConstant('{app}\cache\cargo\bin\reims-ctl.exe')) or
-     FileInUse(ExpandConstant('{app}\cache\cargo\bin\reims-util.exe')) then begin
-    Result := 'The macOS runtime or its installation is still running. Save your Mac documents, stop macOS in WSM Settings and close setup, then try again. Nothing has been replaced.';
-    exit;
-  end;
-  if not CloseInstalledPrograms then begin
-    Result := 'Close WSM Manager and its background service, then try again. Nothing has been replaced.';
-    exit;
-  end;
+  Result := True;
   for I := 0 to 19 do begin
     if not FileInUse(ExpandConstant('{app}\bin\wsmd.exe')) and
        not FileInUse(ExpandConstant('{app}\bin\WsmManager.exe')) and
@@ -179,7 +184,27 @@ begin
        not FileInUse(ExpandConstant('{app}\bin\wsmlaunch.exe')) then exit;
     Sleep(100);
   end;
-  Result := 'WSM is still closing. Please try again in a moment. Nothing has been replaced.';
+  Result := False;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  if not ExistingInstallation then exit;
+  if ConfirmedDirectory <> NormalPath(ExpandConstant('{app}')) then begin
+    Result := 'The update was not confirmed. Existing files have not been replaced.';
+    exit;
+  end;
+  if RuntimeRunning then begin
+    Result := 'The macOS runtime or its installation is still running. Save your Mac documents, stop macOS in WSM Settings and close setup, then try again. Nothing has been replaced.';
+    exit;
+  end;
+  if not CloseInstalledPrograms then begin
+    Result := 'Close WSM Manager and its background service, then try again. Nothing has been replaced.';
+    exit;
+  end;
+  if not ProgramsClosed then
+    Result := 'WSM is still closing. Please try again in a moment. Nothing has been replaced.';
 end;
 
 function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo,
@@ -190,4 +215,81 @@ begin
     Result := 'Update/repair existing WSM program files.' + NewLine +
       'Keep the macOS runtime, Mac apps and settings.' + NewLine + NewLine + Result;
   Result := Result + NewLine + MemoGroupInfo + NewLine + MemoTasksInfo;
+end;
+
+// ---------------------------------------------------------------- uninstall (#85)
+// Inno removes only the files it installed. WSM's data (runtime\, cache\, logs\, fs\), folders on
+// another drive behind "Choose storage location" junctions, app shortcuts and file associations
+// are handled by "wsm.exe uninstall-cleanup", which never follows a link and deletes a link's
+// target only when it is exactly the folder WSM created there. docs/UNINSTALL.md lists it all.
+
+function UninstallParam(const Name: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+    if (CompareText(ParamStr(I), Name) = 0) or (CompareText(ParamStr(I), Name + '=1') = 0) then Result := True;
+end;
+
+function InitializeUninstall: Boolean;
+var
+  Choice: Integer;
+begin
+  Result := False;
+  // Stopping QEMU is a power cut for macOS: a silent uninstall does it, otherwise only when asked.
+  if RuntimeRunning and not UninstallSilent then
+    if MsgBox('macOS is still running from this WSM installation.' + #13#10#13#10 +
+      'Best: select No, save your work in Mac apps, shut macOS down in WSM, then uninstall again.' + #13#10#13#10 +
+      'Stop macOS now and continue? Unsaved work in Mac apps is lost.',
+      mbConfirmation, MB_YESNO or MB_DEFBUTTON2) <> IDYES then exit;
+  // Silent uninstalls (winget) keep the data unless /REMOVEDATA is given.
+  if UninstallSilent then
+    RemoveAllData := UninstallParam('/REMOVEDATA')
+  else begin
+    Choice := MsgBox('Keep your macOS runtime, Mac apps and settings?' + #13#10#13#10 +
+      'Yes: keep them. Reinstalling WSM into the same folder continues where you left off. They take 20 GB or more.' + #13#10#13#10 +
+      'No: delete everything: the macOS disk and the Mac apps and files in it, downloaded installers, settings and logs, ' +
+      'including WSM''s folders on another drive chosen with "Choose storage location".' + #13#10#13#10 +
+      'Cancel: don''t uninstall.', mbConfirmation, MB_YESNOCANCEL or MB_DEFBUTTON1);
+    if Choice = IDCANCEL then exit;
+    RemoveAllData := Choice = IDNO;
+    if RemoveAllData and (MsgBox('Permanently delete the macOS runtime and all WSM data? This can''t be undone.',
+        mbConfirmation, MB_YESNO or MB_DEFBUTTON2) <> IDYES) then exit;
+  end;
+  Result := True;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Code, I: Integer;
+  Params: String;
+begin
+  if CurUninstallStep = usUninstall then begin
+    // Before Inno removes the program files: wsm.exe is still there to run.
+    if not CloseInstallationPrograms(True) or not ProgramsClosed then
+      Log('Some WSM programs were still running at uninstall');
+    for I := 0 to 49 do
+      if RuntimeRunning then Sleep(100);
+    Params := 'uninstall-cleanup "' + ExpandConstant('{app}') + '"';
+    if RemoveAllData then Params := Params + ' --remove-data';
+    if not Exec(ExpandConstant('{app}\bin\wsm.exe'), Params, ExpandConstant('{app}\bin'), SW_HIDE,
+                ewWaitUntilTerminated, Code) or (Code <> 0) then begin
+      Log('wsm.exe ' + Params + ' failed: ' + IntToStr(Code));
+      CleanupFailed := True;
+    end;
+  end else if CurUninstallStep = usPostUninstall then begin
+    // Only removes {app} when empty: it may hold files WSM never created.
+    RemoveDir(ExpandConstant('{app}'));
+    if UninstallSilent then exit;
+    if CleanupFailed then
+      MsgBox('WSM was uninstalled, but some of its files, shortcuts or settings couldn''t be removed.' + #13#10 +
+        'What is left is listed in ' + ExpandConstant('{%TEMP}') + '\WSM-uninstall.txt (if it exists) and described in ' +
+        'docs/UNINSTALL.md in WSM''s GitHub repository.', mbInformation, MB_OK)
+    else if not RemoveAllData then
+      MsgBox('WSM was uninstalled. Your macOS runtime, Mac apps and settings were kept in ' + ExpandConstant('{app}') +
+        ' (and in the storage location you chose, if you chose one).' + #13#10#13#10 +
+        'Reinstall WSM into the same folder to use them again, or delete them as described in docs/UNINSTALL.md ' +
+        'in WSM''s GitHub repository.', mbInformation, MB_OK);
+  end;
 end;

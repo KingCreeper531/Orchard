@@ -4,8 +4,6 @@
 #include <wincodec.h>
 
 #include <algorithm>
-#include <filesystem>
-#include <system_error>
 
 namespace wsm::runtime::covered {
 
@@ -142,7 +140,7 @@ const char* const kJxa = R"JXA(
         if (granted === false) return stop("no-screen-recording-permission");
       }
     }
-    var cov = windows();
+    var t0 = Date.now(), cov = windows(), look = Date.now() - t0;
     // Windows no longer covered are forgotten: covered again, they are captured and sent at once.
     var live = {}, i;
     for (i = 0; i < cov.length; i++) live[cov[i].wid] = true;
@@ -154,15 +152,23 @@ const char* const kJxa = R"JXA(
       if (hs.w !== c.w || hs.h !== c.h) { hs.w = c.w; hs.h = c.h; hs.at = 0; hs.key = ""; }   // resized: at once
       if (hs.at <= now && (!due || hs.at < st.hist[due.wid].at)) due = c;
     }
-    if (!due) { st.next = now + (cov.length ? 100 : 300); return; }
-    var h = st.hist[due.wid], t0 = Date.now(), r;
+    if (!due) {
+      // Next look: when the first covered window is due (but within 500 ms, for newly covered
+      // ones); reading the window list counts against the duty cycle too.
+      var soonest = now + (cov.length ? 500 : 300);
+      for (i = 0; i < cov.length; i++) soonest = Math.min(soonest, st.hist[cov[i].wid].at);
+      st.next = Math.max(soonest, now + 100, Date.now() + DUTY * look);
+      return;
+    }
+    var h = st.hist[due.wid], r;
+    t0 = Date.now();
     try {
       r = grab(due, function (key) { return key !== h.key || now - h.sent >= HEARTBEAT_MS; });
     } catch (e) {
       r = { fail: "error " + e, fatal: true };
     }
     var spent = Date.now() - t0;
-    st.next = Date.now() + Math.max(100, DUTY * spent);
+    st.next = Date.now() + Math.max(100, DUTY * (spent + look));
     if (spent > 1500) { if (++st.slow >= 3) return stop("slow " + spent + "ms"); } else st.slow = 0;
     if (r.fail) {
       h.at = now + BACKOFF_MS;
@@ -196,8 +202,14 @@ template <class T> void release(T*& p) { if (p) { p->Release(); p = nullptr; } }
 } // namespace
 
 bool enabled(const std::string& wsm_root) {
-    std::error_code ec;
-    return std::filesystem::exists(std::filesystem::u8path(wsm_root + "\\runtime\\config\\experimental-covered-windows"), ec);
+    // Runs for everyone at WindowStreamer's construction: the same narrow path as the other
+    // runtime\config checks, and nothing that can throw.
+    try {
+        const DWORD a = GetFileAttributesA((wsm_root + "\\runtime\\config\\experimental-covered-windows").c_str());
+        return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+    } catch (...) {
+        return false;
+    }
 }
 
 const std::string& reporter_jxa() {
@@ -393,6 +405,10 @@ ImageStore::Status ImageStore::on_image_line(const std::string& payload, int scr
 
 std::string ImageStore::on_cap_line(const std::string& payload) {
     std::lock_guard<std::mutex> lk(mu_);
+    // The reporter has stopped capturing: no image it sent earlier gets newer, so none is used.
+    images_.clear();
+    order_.clear();
+    fresh_.clear();
     if (logged_cap_) return {};
     logged_cap_ = true;
     return "Covered windows: macOS can't capture windows (" + sanitize_reason(payload) + "); covered parts keep the old fill";

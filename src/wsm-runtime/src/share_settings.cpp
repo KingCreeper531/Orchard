@@ -286,9 +286,14 @@ bool save_share_settings(const std::string& wsm_root, const ShareSettings& s, st
         if (!out) { error = "WSM couldn't save the shared folders."; return false; }
     }
     if (s.mode == ShareMode::Off) {
-        std::ofstream(dir + "\\share-off") << "off\n";
+        std::ofstream off(dir + "\\share-off");
+        off << "off\n";
+        if (!off) { error = "WSM couldn't save the sharing setting."; return false; }
     } else {
-        std::ofstream(dir + "\\share-mode", std::ios::trunc) << mode_name(s.mode) << "\n";
+        std::ofstream mode(dir + "\\share-mode", std::ios::trunc);
+        mode << mode_name(s.mode) << "\n";
+        if (!mode) { error = "WSM couldn't save the sharing setting."; return false; }
+        mode.close();
         fs::remove(dir + "\\share-off", ec);
     }
     return true;
@@ -322,7 +327,9 @@ bool validate_share_folder(const std::wstring& picked, std::wstring& canonical, 
 ShareDefault apply_default_share_settings(const std::string& wsm_root, const std::vector<std::wstring>& folders) {
     std::error_code ec;
     const std::string dir = config_dir(wsm_root);
-    for (const char* f : {"share-mode", "share-off", "share-folders"})
+    // Decided once a mode is saved. share-folders alone doesn't count: it is written first, so a
+    // save cut short there must not leave a new installation on the all-drives fallback.
+    for (const char* f : {"share-mode", "share-off"})
         if (fs::exists(dir + "\\" + f, ec)) return ShareDefault::None;
     const bool existing = fs::exists(dir + "\\runtime-ready.json", ec) || fs::exists(dir + "\\runtime-ready-before-reset.json", ec);
     ShareSettings s;

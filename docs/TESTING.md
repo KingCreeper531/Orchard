@@ -123,10 +123,16 @@ you can safely disconnect.
 | # | Do | Expect |
 |---|----|--------|
 | 8.1 | Settings → Updates | Shows **WSM 0.2.7-dev**, so you can see the swapped-in build is running |
-| 8.2 | **Check now** | "Up to date" (0.2.6 is older); `runtime\config\auto-update` stays absent. Once 0.2.7 is released, it is offered |
+| 8.2 | Same place | "Updates are off in this development build…"; no **Check now** button and no "Install updates automatically" row |
+| 8.3 | Leave WSM running for a day (or set your clock forward) | It never offers an update, and `runtime\config\update-checked` isn't written |
 
-Signature checking of a downloaded update needs a release newer than the build and a signed installer. It's
-covered by `wsm_update_verify_tests`.
+This fork has no release source of its own. It shares the original WSM's installer ID, so installing an official
+release would replace the fork; that's why updates are off. To update, build and swap again (or run
+`build-installer.ps1`). A fork that publishes its own releases sets the source at build time with
+`/DWSM_RELEASE_REPO="owner/name"`. Signature checking of a downloaded update is covered by `wsm_update_verify_tests`.
+
+Installing the official WSM over the fork by hand (its own installer, or `winget upgrade mxhm11cr.WSM`) still
+replaces it: don't do that unless you want to go back.
 
 ## 8b. Microphone (probably already there: verify, nothing new to build)
 

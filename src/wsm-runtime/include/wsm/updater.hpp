@@ -1,7 +1,9 @@
 #pragma once
 // Updates for WSM itself.
 //
-// Once a day (and when Settings asks) the newest release of github.com/mxhm11cr/WSM is read.
+// Once a day (and when Settings asks) the newest release of the build's release source is read
+// (WSM_RELEASE_REPO in updater.cpp). This fork has none: it never checks, offers or installs
+// anything, because an upstream release installs over it (same installer AppId).
 // Installing an update:
 //   - WSM installed with winget: `winget upgrade --id mxhm11cr.WSM` (winget verifies the
 //     installer against its manifest);
@@ -55,7 +57,14 @@ bool verify_installer(const std::wstring& file, const std::string& asset_name, c
 // What this build pins (both empty unless a fork sets them).
 UpdateTrust update_trust();
 
+// The GitHub "owner/name" releases come from; empty when this build has none (updates off).
+std::string release_source();
+bool release_source_valid(const std::string& repo);
+inline constexpr const char* kUpdatesOffMessage =
+    "This development build doesn't install updates. Install new versions of this fork yourself.";
+
 struct UpdateState {
+    bool enabled = false;        // the build has a release source
     std::string current;
     std::string latest;          // newest release version, without a leading "v"
     std::string installer_url;   // its WSM-Setup-*.exe

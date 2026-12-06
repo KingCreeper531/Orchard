@@ -589,6 +589,10 @@ async function refreshUpdate() {
   const b = $("update-action"), note = $("update-note");
   const auto = $("update-auto"); auto.setAttribute("aria-pressed", String(!!u.automatic)); auto.textContent = u.automatic ? "On" : "Off";
   b.disabled = !!(u.checking || u.installing);
+  // A build with no release source (this fork's dev builds): nothing to check or install.
+  const off = u.enabled === false;
+  b.hidden = off; $("update-auto-row").hidden = off;
+  if (off) { note.textContent = "Updates are off in this development build. Install new versions of this fork yourself."; clearTimeout(updatePoll); return; }
   if (u.installing) { note.textContent = `Installing WSM ${u.latest}… WSM closes and opens again.`; b.textContent = "Updating"; }
   else if (u.checking) { note.textContent = "Checking for updates…"; b.textContent = "Checking"; }
   else if (u.available) { note.textContent = `WSM ${u.latest} is available.` + (u.winget ? " It installs through winget." : ""); b.textContent = `Update to ${u.latest}`; }

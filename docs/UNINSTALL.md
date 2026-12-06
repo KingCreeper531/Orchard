@@ -115,9 +115,12 @@ Use this when the uninstaller is missing or failed.
 
 If the drive holding the chosen storage location is disconnected, reformatted or gets another letter, or its
 `WSM-Runtime` folder is deleted, the WSM Manager and the setup wizard say so. Earlier versions crashed at start
-instead (issue #148). You can then:
+instead (issue #148). The message says which case it is: the drive isn't connected; the drive is there but
+can't be read (locked by BitLocker, still starting up, offline or access denied); or the drive is readable and the
+WSM folders on it are gone. You can then:
 
-- **Reconnect the drive** under the same letter and restart WSM. Nothing has changed.
+- **Reconnect or unlock the drive** under the same letter, then select **Check again**. Nothing has changed. In the
+  first two cases your macOS runtime is probably still intact, so try this before resetting.
 - **Use the default location.** WSM replaces the broken junctions with empty local folders. Nothing on the other drive
   is deleted. It renames `storage-path.txt` to `storage-path-before-reset.txt` and `runtime-ready.json` to
   `runtime-ready-before-reset.json`, then setup installs macOS again.

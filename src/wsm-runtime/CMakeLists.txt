@@ -34,7 +34,8 @@ target_link_libraries(wsm-appman PUBLIC
     psapi
     winhttp
     bcrypt
-    windowsapp   # C++/WinRT toasts (notification_toast.cpp)
+    runtimeobject  # C++/WinRT toasts (notification_toast.cpp). Not windowsapp: that umbrella
+    oleaut32       # library reroutes every kernel32 import through api-ms-win-* sets at startup.
     windowscodecs  # covered windows: JPEG from macOS
 )
 

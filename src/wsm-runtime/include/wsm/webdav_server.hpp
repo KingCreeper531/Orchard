@@ -45,6 +45,7 @@ public:
     void set_enabled(bool on) { enabled_.store(on); }   // off: every request gets 403
     bool enabled() const { return enabled_.load(); }
     uint16_t port() const { return port_; }
+    bool running() const { return running_.load(); }   // false: nothing of ours on port() to mount
     void set_policy(const SharePolicy& p);
     std::shared_ptr<const SharePolicy> policy() const;
     // Drag and drop: the Windows path the share serves `path` at; empty when it isn't shared.

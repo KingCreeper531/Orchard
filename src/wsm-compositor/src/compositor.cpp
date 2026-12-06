@@ -73,6 +73,7 @@ struct WindowEntry {
     bool applying = false;       // SetWindowPos from the runtime's own geometry (not a Windows resize)
     bool suppress_escape_release = false;
     bool menu = false;
+    bool fit = false;            // kStyleScaleToFit: the Mac desktop window
     RECT restored_rect{};
     LONG_PTR restored_style = 0;
     uint64_t frames_presented = 0;
@@ -222,7 +223,7 @@ struct RootlessCompositor::Impl {
     const WindowEntry* fullscreen_parent(const WindowEntry& entry) const {
         if (entry.fullscreen) return nullptr;
         for (const auto& [id, parent] : windows)
-            if (parent.get() != &entry && parent->fullscreen && parent->pid == entry.pid && parent->hwnd) return parent.get();
+            if (parent.get() != &entry && parent->fullscreen && !parent->fit && parent->pid == entry.pid && parent->hwnd) return parent.get();
         return nullptr;
     }
 
@@ -244,6 +245,7 @@ struct RootlessCompositor::Impl {
     WindowViewport frame_view(const WindowEntry& entry, int client_w, int client_h) {
         const int sw = entry.surface_w ? static_cast<int>(entry.surface_w) : entry.bounds.width;
         const int sh = entry.surface_h ? static_cast<int>(entry.surface_h) : entry.bounds.height;
+        if (entry.fit) return window_viewport(client_w, client_h, sw, sh, true);   // the Mac desktop, any size
         if (entry.fullscreen) { float pw = 0, ph = 0; return fullscreen_view(entry, client_w, client_h, pw, ph); }
         if (entry.bounds.width <= 0 || entry.bounds.height <= 0)
             return window_viewport(client_w, client_h, sw, sh, false);
@@ -266,7 +268,9 @@ struct RootlessCompositor::Impl {
         const auto view = frame_view(entry, client.right, client.bottom);
         D2D_MATRIX_3X2_F transform{view.width / entry.surface_w, 0, 0, view.height / entry.surface_h, view.x, view.y};
         entry.dcomp_visual->SetTransform(transform);
-        if (entry.fullscreen && !entry.background_visual) {
+        // Black behind a fitted frame (WS_EX_NOREDIRECTIONBITMAP: nothing would be see-through).
+        const bool letterbox = entry.fullscreen || entry.fit;
+        if (letterbox && !entry.background_visual) {
             if (SUCCEEDED(dcomp_device->CreateSurface(1, 1, DXGI_FORMAT_B8G8R8A8_UNORM,
                     DXGI_ALPHA_MODE_PREMULTIPLIED, &entry.background_surface))) {
                 ComPtr<ID3D11Texture2D> texture; POINT offset{};
@@ -286,7 +290,7 @@ struct RootlessCompositor::Impl {
         if (entry.background_visual) {
             D2D_MATRIX_3X2_F background{static_cast<float>(client.right), 0, 0, static_cast<float>(client.bottom), 0, 0};
             entry.background_visual->SetTransform(background);
-            entry.background_visual->SetContent(entry.fullscreen ? entry.background_surface.Get() : nullptr);
+            entry.background_visual->SetContent(letterbox ? entry.background_surface.Get() : nullptr);
         }
         dcomp_device->Commit();
     }
@@ -300,7 +304,11 @@ struct RootlessCompositor::Impl {
         // Window-local runtime points: the view covers the drawn part of the window.
         WindowViewport view;
         int src_w = 1, src_h = 1;
-        if (entry.fullscreen) {
+        if (entry.fit) {   // the Mac desktop: runtime screen points
+            view = frame_view(entry, client.right, client.bottom);
+            src_w = std::max(1, static_cast<int>(entry.bounds.width));
+            src_h = std::max(1, static_cast<int>(entry.bounds.height));
+        } else if (entry.fullscreen) {
             float pw = 0, ph = 0;
             view = fullscreen_view(entry, client.right, client.bottom, pw, ph);
             src_w = std::max(1, static_cast<int>(std::lround(pw)));
@@ -510,12 +518,19 @@ struct RootlessCompositor::Impl {
         }
 
         uint64_t wid = 0;
+        bool native_frame = false;   // the Mac desktop window with its Windows title bar
         {
             std::lock_guard<std::recursive_mutex> lock(self->mutex);
             auto it = self->hwnd_to_id.find(hwnd);
-            if (it != self->hwnd_to_id.end()) wid = it->second;
+            if (it != self->hwnd_to_id.end()) {
+                wid = it->second;
+                if (auto w = self->windows.find(wid); w != self->windows.end()) native_frame = w->second->fit && !w->second->fullscreen;
+            }
         }
         if (wid == 0) return DefWindowProcW(hwnd, msg, wParam, lParam);
+        // Its title bar and frame are Windows' own (move, close, maximize, the window menu), not
+        // a Mac title bar drawn in the frame.
+        if (native_frame && msg >= WM_NCLBUTTONDOWN && msg <= WM_NCMBUTTONDBLCLK) return DefWindowProcW(hwnd, msg, wParam, lParam);
 
         switch (msg) {
             case WM_DROPFILES: {
@@ -701,7 +716,7 @@ struct RootlessCompositor::Impl {
                 {
                     std::lock_guard<std::recursive_mutex> lock(self->mutex);
                     auto it = self->windows.find(wid);
-                    if (it == self->windows.end() || it->second->menu || it->second->fullscreen ||
+                    if (it == self->windows.end() || it->second->menu || it->second->fullscreen || it->second->fit ||
                         self->fullscreen_parent(*it->second)) break;
                     auto& e = *it->second;
                     if (!e.sizing_edge) { e.sizing_edge = edge; phase = 0; }
@@ -736,8 +751,8 @@ struct RootlessCompositor::Impl {
                   if (it != self->windows.end()) {
                       self->layout(*it->second);
                       const auto& e = *it->second;
-                      windows_size = !e.applying && !e.in_move && !e.fullscreen && !e.menu && wParam != SIZE_MINIMIZED &&
-                                     !self->fullscreen_parent(e);
+                      windows_size = !e.applying && !e.in_move && !e.fullscreen && !e.menu && !e.fit &&
+                                     wParam != SIZE_MINIMIZED && !self->fullscreen_parent(e);
                   } }
                 if (windows_size && self->callbacks.on_window_action) {
                     proto::WindowActionEvent ev{};
@@ -881,12 +896,23 @@ struct RootlessCompositor::Impl {
             const bool popup = (desc.style_flags & (1u << 3)) != 0;
             const bool menu = (desc.style_flags & (1u << 6)) != 0;
             entry->menu = menu;
+            entry->fit = !popup && !menu && (desc.style_flags & kStyleScaleToFit) != 0;
             DWORD style = popup ? (WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX) : WS_OVERLAPPEDWINDOW;
             DWORD ex_style = WS_EX_NOREDIRECTIONBITMAP;
             if (menu) ex_style |= WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
             else if (popup) ex_style |= WS_EX_APPWINDOW;
 
-            const auto display = display_rect(*entry);
+            auto display = display_rect(*entry);
+            if (entry->fit) {
+                // Its client area: the runtime's screen at the UI scale, or smaller to fit the work
+                // area of the monitor the pointer is on, centred there; the frame goes around it.
+                POINT cursor{}; GetCursorPos(&cursor);
+                MONITORINFO monitor{sizeof(monitor)};
+                GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY), &monitor);
+                const auto c = desktop_client_rect({monitor.rcWork.left, monitor.rcWork.top, monitor.rcWork.right, monitor.rcWork.bottom},
+                                                   desc.bounds.width, desc.bounds.height, drawn_scale.load());
+                display = {c.left, c.top, c.right, c.bottom};
+            }
             int w = display.right > display.left ? display.right - display.left : 800;
             int h = display.bottom > display.top ? display.bottom - display.top : 600;
             std::wstring wtitle = utf8_to_wide(title.empty() ? "macOS Application (WSM)" : title);
@@ -898,6 +924,15 @@ struct RootlessCompositor::Impl {
             );
             if (!hwnd) return;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+            if (entry->fit) {
+                // Grow the window by its frame so the client area is the rectangle chosen above
+                // (the frame's size depends on the monitor's DPI: measured, not assumed).
+                RECT wr{}, cr{}; GetWindowRect(hwnd, &wr); GetClientRect(hwnd, &cr);
+                POINT origin{0, 0}; ClientToScreen(hwnd, &origin);
+                const LONG l = origin.x - wr.left, t = origin.y - wr.top;
+                const LONG r = wr.right - (origin.x + cr.right), b = wr.bottom - (origin.y + cr.bottom);
+                SetWindowPos(hwnd, nullptr, display.left - l, display.top - t, w + l + r, h + t + b, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
             if (popup) {
                 // The window's shape comes from its own pixels (transparent corners cut by the
                 // streamer to macOS's radius), so Windows must not round or frame it.
@@ -931,7 +966,7 @@ struct RootlessCompositor::Impl {
             const auto display = display_rect(entry);
             bool same = cur.left == display.left && cur.top == display.top &&
                         cur.right == display.right && cur.bottom == display.bottom;
-            if (!same && !entry.in_move && !entry.fullscreen) {
+            if (!same && !entry.in_move && !entry.fullscreen && !entry.fit) {   // the desktop: the user sizes it
                 entry.applying = true;
                 SetWindowPos(entry.hwnd, nullptr, display.left, display.top,
                              display.right - display.left, display.bottom - display.top,

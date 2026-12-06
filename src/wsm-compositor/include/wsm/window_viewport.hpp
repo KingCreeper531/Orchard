@@ -59,4 +59,16 @@ inline float viewport_scale(WindowViewport view, float source_w) {
     return source_w > 0 ? view.width / source_w : 0.0f;
 }
 
+// The Mac desktop window's first client area (#109): the runtime's screen at the UI scale,
+// shrunk to `fraction` of the work area if it doesn't fit, aspect kept, centred in it.
+struct PixelRect { long left = 0, top = 0, right = 0, bottom = 0; };
+inline PixelRect desktop_client_rect(PixelRect work, int source_w, int source_h, float ui_scale, float fraction = 0.85f) {
+    const float ww = static_cast<float>(work.right - work.left), wh = static_cast<float>(work.bottom - work.top);
+    if (ww <= 0 || wh <= 0 || source_w <= 0 || source_h <= 0) return work;
+    const float scale = std::min(std::max(ui_scale, 0.25f), std::min(ww * fraction / source_w, wh * fraction / source_h));
+    const long w = std::lround(source_w * scale), h = std::lround(source_h * scale);
+    const long x = work.left + std::lround((ww - w) / 2), y = work.top + std::lround((wh - h) / 2);
+    return {x, y, x + w, y + h};
+}
+
 }

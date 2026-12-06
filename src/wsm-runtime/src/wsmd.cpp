@@ -993,6 +993,13 @@ int main() {
             wchar_t executable[32768]{}; GetModuleFileNameW(nullptr, executable, 32768);
             const auto manager = std::filesystem::path(executable).parent_path() / "WsmManager.exe";
             ShellExecuteW(nullptr, L"open", manager.c_str(), nullptr, manager.parent_path().c_str(), SW_SHOWNORMAL);
+        } else if (tray_action == static_cast<int>(wsm::runtime::TrayAction::Desktop)) {
+            // The Mac desktop (#109): wakes macOS if needed; the window opens once it is up.
+            ++foreground_requests;
+            std::string start_err;
+            const bool was_running = runtime.status().state == wsm::runtime::RtState::Running;
+            if (!provisioner.busy() && runtime.ensure_running(start_err) && (!was_running || !streamer.watching())) streamer.kick();
+            streamer.set_desktop(true);
         } else if (tray_action == static_cast<int>(wsm::runtime::TrayAction::StopRuntime)) {
             if (!provisioner.busy()) {
                 if (streamer.watching()) streamer.quick("sudo shutdown -h now", nullptr, 5000);
@@ -1651,6 +1658,26 @@ int main() {
                                  ",\"windows\":" + std::to_string(streamer.window_count()) +
                                  ",\"frames\":" + std::to_string(streamer.frames_presented()) +
                                  ",\"transport\":\"" + (streamer.vnc_live() ? "vnc" : "screendump") + "\"}");
+        } else if (path == "/api/stream/desktop" && (method == "GET" || method == "POST")) {
+            // The Mac desktop (#109). POST "on" / "off" / "toggle"; "on" wakes macOS like opening
+            // an app, and the window opens once it is up ("open" says whether it is already).
+            bool ok = true;
+            if (method == "POST") {
+                const std::string value = extract_http_body(req);
+                const bool on = value == "toggle" ? !streamer.desktop_wanted() : value == "on";
+                ok = value == "on" || value == "off" || value == "toggle";
+                if (ok && on) {
+                    ++foreground_requests;
+                    std::string start_err;
+                    const bool was_running = runtime.status().state == wsm::runtime::RtState::Running;
+                    runtime.ensure_running(start_err);
+                    if (!was_running || !streamer.watching()) streamer.kick();
+                }
+                if (ok) streamer.set_desktop(on);
+            }
+            resp = ok ? http_response(200, "OK", std::string("{\"ok\":true,\"wanted\":") + (streamer.desktop_wanted() ? "true" : "false") +
+                                                 ",\"open\":" + (streamer.desktop_open() ? "true" : "false") + "}")
+                      : http_response(400, "Bad Request", "{\"ok\":false}");
         } else if (method == "GET" && path == "/api/stream/latency") {
             resp = http_response(200, "OK", streamer.latency_json());
         } else if (method == "POST" && path == "/api/stream/key") {

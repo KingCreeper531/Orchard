@@ -153,6 +153,23 @@ int main() {
         } else {
             CHECK(!"GetSecurityInfo");
         }
+        // Medium integrity, no read up: a same-user low-integrity sandbox can't read it.
+        PACL sacl = nullptr;
+        sd = nullptr;
+        if (map && GetSecurityInfo(map, SE_KERNEL_OBJECT, LABEL_SECURITY_INFORMATION, nullptr, nullptr, nullptr, &sacl, &sd) == ERROR_SUCCESS) {
+            void* ace = nullptr;
+            CHECK(sacl && sacl->AceCount == 1 && GetAce(sacl, 0, &ace));
+            if (ace) {
+                auto* label = static_cast<SYSTEM_MANDATORY_LABEL_ACE*>(ace);
+                CHECK(label->Header.AceType == SYSTEM_MANDATORY_LABEL_ACE_TYPE);
+                CHECK(label->Mask & SYSTEM_MANDATORY_LABEL_NO_READ_UP);
+                auto* sid = reinterpret_cast<PSID>(&label->SidStart);
+                CHECK(*GetSidSubAuthority(sid, *GetSidSubAuthorityCount(sid) - 1) == SECURITY_MANDATORY_MEDIUM_RID);
+            }
+            LocalFree(sd);
+        } else {
+            CHECK(!"read the integrity label");
+        }
         if (map) CloseHandle(map);
     }
 

@@ -67,3 +67,8 @@ add_test(NAME wsm_api_auth_tests COMMAND wsm_api_auth_tests)
 add_executable(wsm_guest_channel_tests wsm_guest_channel_tests.cpp)
 target_link_libraries(wsm_guest_channel_tests PRIVATE wsm-appman)
 add_test(NAME wsm_guest_channel_tests COMMAND wsm_guest_channel_tests)
+
+# Mac notifications: line parsing, base64, text sanitising, rate limiting, the reporter extension.
+add_executable(wsm_notification_tests wsm_notification_tests.cpp)
+target_link_libraries(wsm_notification_tests PRIVATE wsm-appman)
+add_test(NAME wsm_notification_tests COMMAND wsm_notification_tests)

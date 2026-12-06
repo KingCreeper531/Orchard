@@ -26,7 +26,7 @@ typeset -a installed
 # Command Line Tools shim that a fresh runtime lacks (it would ask to install them).
 mach_archs() {
     [[ -f "$1" ]] || return 0
-    file -b "$1" 2>/dev/null | grep -oE 'x86_64h?|arm64e?|i386' | sort -u | tr '\n' ' ' | sed 's/ *$//'
+    file -bL "$1" 2>/dev/null | grep -oE 'x86_64h?|arm64e?|i386' | sort -u | tr '\n' ' ' | sed 's/ *$//'
 }
 
 # Make an installed app launchable in the runtime. Apps "appeared but never opened" when:

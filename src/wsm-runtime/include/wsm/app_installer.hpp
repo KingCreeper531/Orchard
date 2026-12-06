@@ -46,6 +46,9 @@ struct AppPreflight {
     std::string message;             // empty when it can run (or WSM can't tell)
 };
 AppPreflight preflight_app(const std::string& utf8_path);
+// Only plain paths on a local drive are read (no UNC, device or mapped network paths): the check
+// runs on wsmd's HTTP thread, and reaching a share opens an SMB connection that stalls it.
+bool preflight_path_allowed(const std::string& utf8_path);
 std::string preflight_json(const AppPreflight& p);
 
 class AppInstaller {

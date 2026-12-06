@@ -141,35 +141,61 @@ bool png_to_ico(const std::string& png_path, const std::string& ico_path) {
     return static_cast<bool>(out);
 }
 
+bool preflight_path_allowed(const std::string& path) {
+    // UNC and device paths (\\server\share, \\?\UNC\..., \\.\...) and root-relative ones.
+    if (path.size() < 3 || path[0] == '\\' || path[0] == '/') return false;
+    const unsigned char d = static_cast<unsigned char>(path[0]);
+    if (!std::isalpha(d) || path[1] != ':' || (path[2] != '\\' && path[2] != '/')) return false;
+    // A mapped network drive: GetDriveTypeW answers from the drive table, without connecting.
+    const wchar_t root[] = {static_cast<wchar_t>(d), L':', L'\\', 0};
+    const UINT type = GetDriveTypeW(root);
+    return type == DRIVE_FIXED || type == DRIVE_REMOVABLE || type == DRIVE_CDROM || type == DRIVE_RAMDISK;
+}
+
 AppPreflight preflight_app(const std::string& raw) {
     AppPreflight r;
     std::string path = raw;
     while (!path.empty() && (path.back() == '\r' || path.back() == '\n' || path.back() == ' ' || path.back() == '"')) path.pop_back();
     while (!path.empty() && (path.front() == '"' || path.front() == ' ')) path.erase(0, 1);
-    std::error_code ec;
-    fs::path app = path.empty() ? fs::path() : resolve_local(path);
-    if (app.empty() || !fs::is_directory(app, ec)) return r;
-    // A folder holding the app (an unpacked .zip) is installed like the app itself.
-    if (!fs::exists(app / "Contents" / "Info.plist", ec)) {
-        fs::path inner;
-        for (const auto& e : fs::directory_iterator(app, ec)) {
-            if (e.is_directory(ec) && lower(e.path().extension().string()) == ".app") { inner = e.path(); break; }
+    // Runs on wsmd's HTTP thread: never reach out over the network (an SMB connection stalls
+    // it), and never let a std::filesystem exception out (nothing above catches it).
+    if (!preflight_path_allowed(path)) return r;
+    try {
+        std::error_code ec;
+        fs::path app = resolve_local(path);
+        if (app.empty() || !fs::is_directory(app, ec)) return r;
+        // A folder holding the app (an unpacked .zip) is installed like the app itself. Names are
+        // compared wide: path::string() throws for names outside the ANSI code page.
+        if (!fs::exists(app / "Contents" / "Info.plist", ec)) {
+            fs::path inner;
+            fs::directory_iterator it(app, ec), end;
+            for (int n = 0; !ec && it != end && n < 1000; it.increment(ec), ++n) {
+                std::error_code dir_ec;
+                if (it->is_directory(dir_ec) && _wcsicmp(it->path().extension().c_str(), L".app") == 0) { inner = it->path(); break; }
+            }
+            if (inner.empty()) return r;
+            app = inner;
         }
-        if (inner.empty()) return r;
-        app = inner;
+        const fs::path plist_path = app / "Contents" / "Info.plist";
+        const auto plist_size = fs::file_size(plist_path, ec);
+        if (ec || plist_size > 8 * 1024 * 1024) return r;       // Info.plists are kilobytes
+        std::ifstream in(plist_path, std::ios::binary);
+        if (!in) return r;
+        const std::string plist((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        r.name = plist_string(plist, "CFBundleDisplayName");
+        if (r.name.empty()) r.name = plist_string(plist, "CFBundleName");
+        if (r.name.empty()) r.name = utf8_stem(narrow_utf8(app.wstring()));
+        r.min_macos = plist_string(plist, "LSMinimumSystemVersion");
+        const std::string exe = plist_string(plist, "CFBundleExecutable");
+        // A bare file name only: an absolute one ("\\server\x") would replace the whole path.
+        if (!exe.empty() && exe.find_first_of("\\/:") == std::string::npos)
+            r.arch = macho_arch_of_file(app / "Contents" / "MacOS" / fs::path(widen(exe, CP_UTF8)));
+        r.inspected = true;
+        r.verdict = app_verdict(r.arch, r.min_macos);
+        r.message = verdict_message(r.verdict, r.name, r.min_macos);
+    } catch (...) {
+        return AppPreflight{};       // can't tell: install as usual, macOS checks it then
     }
-    std::ifstream in(app / "Contents" / "Info.plist", std::ios::binary);
-    if (!in) return r;
-    const std::string plist((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    r.name = plist_string(plist, "CFBundleDisplayName");
-    if (r.name.empty()) r.name = plist_string(plist, "CFBundleName");
-    if (r.name.empty()) r.name = utf8_stem(narrow_utf8(app.wstring()));
-    r.min_macos = plist_string(plist, "LSMinimumSystemVersion");
-    const std::string exe = plist_string(plist, "CFBundleExecutable");
-    if (!exe.empty()) r.arch = macho_arch_of_file(app / "Contents" / "MacOS" / fs::path(widen(exe, CP_UTF8)));
-    r.inspected = true;
-    r.verdict = app_verdict(r.arch, r.min_macos);
-    r.message = verdict_message(r.verdict, r.name, r.min_macos);
     return r;
 }
 

@@ -360,6 +360,90 @@ int main() {
         WSM_CHECK(!p.inspected);
     }
 
+    std::cout << "[test] the pre-install check stays local and never throws\n";
+    {
+        // UNC, device and relative paths are refused before touching the filesystem (an SMB
+        // connection would stall wsmd's HTTP thread).
+        WSM_CHECK(!preflight_path_allowed("\\\\server\\share\\Some.app"));
+        WSM_CHECK(!preflight_path_allowed("//server/share/Some.app"));
+        WSM_CHECK(!preflight_path_allowed("\\\\?\\UNC\\server\\share\\Some.app"));
+        WSM_CHECK(!preflight_path_allowed("\\\\?\\C:\\Some.app"));
+        WSM_CHECK(!preflight_path_allowed("\\\\.\\pipe\\wsm"));
+        WSM_CHECK(!preflight_path_allowed("\\Users\\Some.app"));
+        WSM_CHECK(!preflight_path_allowed("Some.app"));
+        WSM_CHECK(!preflight_path_allowed("C:"));
+        WSM_CHECK(!preflight_path_allowed(""));
+        WSM_CHECK(preflight_path_allowed(utf8_of(root)));                 // %TEMP% is on a local drive
+        const DWORD t0 = GetTickCount();
+        AppPreflight p = preflight_app("\"\\\\wsm-test-no-such-host.invalid\\share\\Some.app\"");
+        WSM_CHECK(!p.inspected && p.verdict == AppVerdict::Ok);
+        p = preflight_app("\\\\?\\UNC\\wsm-test-no-such-host.invalid\\share\\Some.app");
+        WSM_CHECK(!p.inspected);
+        WSM_CHECK(GetTickCount() - t0 < 1000);                             // no network lookup
+
+        // Entries outside the ANSI code page next to the app: path::string() would throw here.
+        const fs::path holder = root / "holder2";
+        fs::create_directories(holder / L"a1.\u30c6\u30b9\u30c8");
+        write(holder / L"a2.\u30c6\u30b9\u30c8", std::string("x"));
+        write(holder / "Zed.app" / "Contents" / "Info.plist", info_plist("Zed", ""));
+        write(holder / "Zed.app" / "Contents" / "MacOS" / "Zed", thin(ARM));
+        p = preflight_app(utf8_of(holder));
+        WSM_CHECK(p.inspected && p.verdict == AppVerdict::NeedsAppleSilicon && p.name == "Zed");
+        // ...and an app whose own folder name is outside the ANSI code page.
+        const fs::path jp = root / L"\u30c6\u30b9\u30c8.app";
+        write(jp / "Contents" / "Info.plist", bplist({{"CFBundleExecutable", {false, "T", {}}}}));
+        write(jp / "Contents" / "MacOS" / "T", thin(X64));
+        p = preflight_app(utf8_of(jp));
+        WSM_CHECK(p.inspected && p.arch == BinaryArch::X86_64 && p.name == "\xE3\x83\x86\xE3\x82\xB9\xE3\x83\x88");
+
+        // CFBundleExecutable must be a bare name: an absolute one would replace the whole path.
+        const fs::path sneaky = root / "Sneaky.app";
+        write(sneaky / "Contents" / "Info.plist", info_plist("\\\\wsm-test-no-such-host.invalid\\share\\x", ""));
+        p = preflight_app(utf8_of(sneaky));
+        WSM_CHECK(p.inspected && p.arch == BinaryArch::Unknown && p.verdict == AppVerdict::Ok);
+    }
+
+    std::cout << "[test] only the bundle's own executable decides its architecture\n";
+    {
+        // A script launcher next to an arm64-only helper: unknown, not "needs Apple silicon".
+        const fs::path script = root / "Script.app";
+        write(script / "Contents" / "Info.plist", info_plist("run.sh", ""));
+        write(script / "Contents" / "MacOS" / "run.sh", std::string("#!/bin/sh\nexec ./helper\n"));
+        write(script / "Contents" / "MacOS" / "helper", thin(ARM));
+        AppBundleInfo info;
+        std::string err;
+        WSM_CHECK(inspect_macos_app(script.string(), info, err));
+        WSM_CHECK(info.arch == BinaryArch::Unknown && !info.requires_arm64_translation);
+        WSM_CHECK(app_verdict(info.arch, info.min_macos) == AppVerdict::Ok);
+
+        // The named executable missing: unknown too.
+        const fs::path gone = root / "Gone2.app";
+        write(gone / "Contents" / "Info.plist", info_plist("Gone2", ""));
+        write(gone / "Contents" / "MacOS" / "other", thin(ARM));
+        WSM_CHECK(inspect_macos_app(gone.string(), info, err));
+        WSM_CHECK(info.arch == BinaryArch::Unknown);
+
+        // No executable named at all: a Mach-O there becomes the path shown, not the arch.
+        const fs::path unnamed = root / "Unnamed.app";
+        write(unnamed / "Contents" / "Info.plist", std::string("<plist><dict></dict></plist>"));
+        write(unnamed / "Contents" / "MacOS" / "helper", thin(ARM));
+        write(unnamed / "Contents" / "Resources" / L"\u30c6\u30b9\u30c8.icns", std::string("icns"));
+        WSM_CHECK(inspect_macos_app(unnamed.string(), info, err));        // non-ANSI icon: no throw
+        WSM_CHECK(info.arch == BinaryArch::Unknown);
+        WSM_CHECK(info.executable_path.find("helper") != std::string::npos);
+
+        // The named executable decides, whatever else is there.
+        const fs::path real = root / "Real.app";
+        write(real / "Contents" / "Info.plist", info_plist("Real", ""));
+        write(real / "Contents" / "MacOS" / "Real", thin(ARM));
+        write(real / "Contents" / "MacOS" / "x64helper", thin(X64));
+        WSM_CHECK(inspect_macos_app(real.string(), info, err));
+        WSM_CHECK(info.arch == BinaryArch::Arm64 && info.requires_arm64_translation);
+        write(real / "Contents" / "MacOS" / "Real", fat({X64, ARM}));
+        WSM_CHECK(inspect_macos_app(real.string(), info, err));
+        WSM_CHECK(info.arch == BinaryArch::Universal);
+    }
+
     std::error_code ec;
     fs::remove_all(root, ec);
     std::cout << "[test] all app compatibility checks passed\n";

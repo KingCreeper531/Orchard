@@ -2,6 +2,7 @@ add_library(wsm-appman STATIC
     src/api_auth.cpp
     src/app_compat.cpp
     src/app_registry.cpp
+    src/covered_windows.cpp
     src/guest_bridge.cpp
     src/guest_channel.cpp
     src/notification_bridge.cpp
@@ -32,6 +33,7 @@ target_link_libraries(wsm-appman PUBLIC
     winhttp
     bcrypt
     windowsapp   # C++/WinRT toasts (notification_toast.cpp)
+    windowscodecs  # covered windows: JPEG from macOS
 )
 
 add_executable(wsm src/wsm_cli.cpp)

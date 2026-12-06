@@ -382,7 +382,7 @@ bool NotificationBridge::attach(WindowStreamer& streamer, AppName app_name, Acti
     streamer.add_reporter_extension(notification_reporter_jxa());
     app_name_ = std::move(app_name);
     click_ = std::make_shared<ClickTarget>();
-    click_->activate = std::move(activate);
+    activator_ = std::thread([this, a = std::move(activate)]() mutable { activate_loop(std::move(a)); });
     worker_ = std::thread([this] { run(); });
     inbox_->log("Mac notifications (experimental) are on: runtime\\config\\experimental-notifications exists");
     return true;
@@ -402,10 +402,39 @@ void NotificationBridge::stop() {
     inbox_->cv.notify_all();
     if (worker_.joinable()) worker_.join();
     set_balloon({});
-    // Toasts still on screen share the target; their clicks now do nothing.
     if (click_) {
-        std::lock_guard<std::mutex> lk(click_->mu);
-        click_->activate = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(click_->mu);
+            click_->stopping = true;   // clicks from now on are ignored
+            click_->pending.clear();
+        }
+        click_->cv.notify_all();
+    }
+    // An activation in progress (launch_app: bounded by its own timeout) finishes first.
+    if (activator_.joinable()) activator_.join();
+    forget_app_toasts();
+}
+
+void NotificationBridge::ClickTarget::click(const std::string& bundle) {
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        if (stopping) return;
+        pending = bundle;
+    }
+    cv.notify_all();
+}
+
+void NotificationBridge::activate_loop(Activate activate) {
+    ClickTarget& t = *click_;
+    std::unique_lock<std::mutex> lk(t.mu);
+    for (;;) {
+        t.cv.wait(lk, [&] { return t.stopping || !t.pending.empty(); });
+        if (t.stopping) return;
+        const std::string bundle = std::move(t.pending);
+        t.pending.clear();
+        lk.unlock();
+        try { if (activate) activate(bundle); } catch (...) {}
+        lk.lock();
     }
 }
 
@@ -494,10 +523,8 @@ void NotificationBridge::present(const GuestNotification& n) {
     }
     // A registered Mac app with its Start menu shortcut: a toast from that app.
     if (!name.empty() && app_toast_ready(n.bundle)) {
-        auto on_click = [target = click_, bundle = n.bundle] {
-            std::lock_guard<std::mutex> lk(target->mu);
-            if (target->activate) target->activate(bundle);
-        };
+        // Holds only the shared target: safe even if Windows reports a click after stop().
+        auto on_click = [target = click_, bundle = n.bundle] { target->click(bundle); };
         if (show_app_toast(notification_aumid(n.bundle), n.title, n.subtitle, n.body, on_click)) return;
         if (!logged_toast_failed_) {
             logged_toast_failed_ = true;

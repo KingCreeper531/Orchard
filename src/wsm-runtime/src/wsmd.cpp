@@ -691,9 +691,9 @@ int main() {
             wsm::runtime::AppBundleInfo info;
             return apps.find(bundle, info) ? (info.name.empty() ? bundle : info.name) : std::string();
         },
-        [&](const std::string& bundle) {
-            std::thread([&streamer, bundle] { std::string e; streamer.launch_app(bundle, e); }).detach();
-        });
+        // On the bridge's own thread, which notifications.stop() (and its destructor, which
+        // runs before streamer's) waits for: no launch outlives the streamer.
+        [&](const std::string& bundle) { std::string e; streamer.launch_app(bundle, e); });
 
     // (The old in-guest agent bridge isn't started: windows, input and launching go through the
     // streamer, and nothing listens on the agent port, so it only spun reconnecting.)

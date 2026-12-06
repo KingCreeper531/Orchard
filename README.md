@@ -205,6 +205,8 @@ The macOS runtime needs to start after a full shutdown. Opening an app while it 
 
 ## Building from source
 
+On a PC with Visual Studio 2022 or newer ("Desktop development with C++"), run `.\build.ps1` from the checkout (add `-Test` to run the headless tests). It finds CMake, fetches the pinned WebView2 SDK when it is missing and builds the WSM programs; on a deep checkout path it builds under `%LOCALAPPDATA%\WSM-build` to stay inside MSBuild's 260-character limit. The runtime parts are built with `scripts\build-reims-vgpu.ps1`, which works relative to the checkout (`toolchains\msys64`, `upstream\reims-vgpu`).
+
 The native components use C++20, CMake, MSVC and WebView2. Extract the Microsoft.Web.WebView2 SDK into `third_party/webview2`, or configure `-DWSM_WEBVIEW2_DIR=<SDK directory>`. The Windows CI workflow documents a pinned SDK version and builds the native targets with selected headless tests. Release packaging additionally needs the prepared runtime binaries and firmware; CI does not prove that real macOS installation or app/device workflows work.
 
 ## Contributing, support and security

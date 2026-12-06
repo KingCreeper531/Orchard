@@ -431,7 +431,9 @@ void NotificationBridge::Inbox::on_line(const std::string& payload) {
         else if (s == "schema")
             log("Mac notifications: macOS's notification database is not laid out as expected; retrying every 30 s");
         else
-            log("Mac notifications: cannot read macOS's notification database (" + s + "); retrying every 30 s");
+            // macOS's privacy protection can also look like a missing or unopenable file.
+            log("Mac notifications: cannot read macOS's notification database (" + s + "); if it exists, Remote "
+                "Login / sshd probably needs Full Disk Access in macOS's Privacy & Security settings; retrying every 30 s");
         return;
     }
     {

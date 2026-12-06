@@ -39,6 +39,8 @@ public:
         if (!window) return false;
         NOTIFYICONDATAW data{}; data.cbSize = sizeof(data); data.hWnd = window; data.uID = 1;
         data.uFlags = NIF_INFO; data.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON | NIIF_RESPECT_QUIET_TIME;
+        data.hBalloonIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1));   // NIIF_USER's icon
+        if (!data.hBalloonIcon) data.hBalloonIcon = LoadIconW(nullptr, IDI_APPLICATION);
         wcsncpy_s(data.szInfoTitle, title.c_str(), _TRUNCATE);
         wcsncpy_s(data.szInfo, text.empty() ? L" " : text.c_str(), _TRUNCATE);   // empty would hide it
         return Shell_NotifyIconW(NIM_MODIFY, &data) != FALSE;

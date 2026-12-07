@@ -1,6 +1,11 @@
 <p align="center"><img src="assets/brand/orchard-256.png" width="128" alt="Orchard icon"></p>
 <h1 align="center">Orchard</h1>
 <p align="center"><strong>Mac apps on Windows</strong></p>
+<p align="center"><a href="https://github.com/KingCreeper531/Orchard/releases/latest"><b>Download the latest Orchard installer</b></a></p>
+
+**Installing:** run `Orchard-Setup-<version>.exe`. Windows may say it "protected your PC" because the installer isn't code-signed: choose **More info**, then **Run anyway**. Orchard then sets up macOS, downloading it from Apple (about 40 GB of free space and an hour or so). Your PC needs virtualization turned on; setup checks and can switch on Windows Hypervisor Platform for you. Orchard checks this page for updates once a day and installs only releases signed with Orchard's release key.
+
+**Apple Account:** create it at [account.apple.com](https://account.apple.com) or on an iPhone, then sign in inside Orchard. Apple often refuses to create new accounts on a virtual Mac. iMessage and FaceTime need real Apple hardware and usually don't work. Most Mac apps don't need an Apple Account: download their `.dmg` or `.pkg` and add it with **Add app**.
 
 > **Orchard is a modified version of [WSM](https://github.com/mxhm11cr/WSM)**, used under the Apache License 2.0. See [ORCHARD.md](ORCHARD.md) for what changed. Please don't report Orchard problems to WSM's issue tracker. The rest of this README is WSM's and describes WSM.
 

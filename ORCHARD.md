@@ -19,7 +19,14 @@ history lists each change and why. In short:
 - **Installer.** `packaging/wsm-setup.iss` builds `Orchard-Setup-<version>.exe`. It keeps WSM's
   AppId and install folder on purpose, so it replaces an installed WSM and keeps its macOS
   runtime, apps and settings.
-- **Updates.** Updates from WSM's releases are switched off.
+- **Updates.** Orchard updates from its own releases (github.com/KingCreeper531/Orchard), never
+  from WSM's. It installs only installers signed with Orchard's release key
+  (`packaging\sign-update.ps1`).
+- **Faster opening.** Opening an app while macOS is starting no longer stalls the Manager: the
+  app opens in the background once macOS is up.
+- **Memory.** The Manager warns when Windows runs short of free memory, the main cause of slow
+  Mac apps, and recommends "Free memory when idle" on PCs with 16 GB or less.
+- **Setup.** One click switches on Windows Hypervisor Platform; tips for Apple Account sign-in.
 - **Mac Desktop.** Shows the wallpaper, Dock and desktop icons while it is open.
 - **Fixes.** Settings > Storage names the drive; the Add app tile no longer blinks.
 - **Earlier work in this fork.** Mac desktop window, chosen shared folders, signed updates,

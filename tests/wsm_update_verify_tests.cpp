@@ -202,7 +202,7 @@ int main(int, char** argv) {
         CHECK(!verify_installer(setup.wstring(), name, "", {"", "WSM Maintainer"}, err));   // publisher pinned, unsigned
         { std::ofstream(setup, std::ios::app) << "x"; }                                   // changed after signing
         CHECK(!verify_installer(setup.wstring(), name, sig, {k.public_b64, ""}, err));
-        CHECK(update_trust().public_key_b64.empty() && update_trust().publisher.empty());  // upstream build: nothing pinned
+        CHECK(!update_trust().public_key_b64.empty() && update_trust().publisher.empty());  // Orchard pins its release key
     }
 
     // ---- packaging\sign-update.ps1 makes keys and signatures the updater accepts

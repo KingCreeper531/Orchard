@@ -436,6 +436,13 @@ void WindowStreamer::set_guest_clipboard(const std::string& text) {
     }).detach();
 }
 
+void WindowStreamer::note_launch(const std::string& app) {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& [wid, window] : wins_)
+        if (window.bundle == app || window.owner == app) return;   // already on screen
+    pending_launches_.emplace(app, now_ms());
+}
+
 bool WindowStreamer::launch_app(const std::string& app, std::string& err) {
     auto cmd = gui_open_command(app);
     int timeout_ms = 30000;

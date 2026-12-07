@@ -174,6 +174,18 @@ const VIEWS = {
         };
         box.append(document.createElement("br"), reset);
       }
+      if (c.id === "virtualization" && c.level === "fail" && !e.emulated) {
+        // One administrator prompt instead of a trip through Windows Features.
+        const on = document.createElement("button"); on.className = "btn"; on.type = "button";
+        on.textContent = "Turn it on";
+        on.onclick = async () => {
+          on.disabled = true;
+          const r = await api("/api/setup/enable-hypervisor", { method: "POST" }).catch(() => ({}));
+          if (r.ok) box.firstChild.textContent = "Windows is turning on Windows Hypervisor Platform in the window that opened. When it finishes, restart Windows and open Orchard again. If it still isn't available after that, virtualization (Intel VT-x or AMD SVM) is off in your PC's BIOS/UEFI settings.";
+          else { on.disabled = false; box.firstChild.textContent = r.error || "Windows Hypervisor Platform couldn't be turned on."; }
+        };
+        box.append(document.createElement("br"), on);
+      }
       document.getElementById("check-notes").appendChild(box);
     }
     const blocked = checks.some((c) => c.level === "fail");

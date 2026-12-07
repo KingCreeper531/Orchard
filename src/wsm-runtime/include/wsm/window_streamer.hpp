@@ -55,6 +55,9 @@ public:
 
     // Opens an app inside the runtime by bundle identifier (falls back to a path/name).
     bool launch_app(const std::string& bundle_id_or_path, std::string& err);
+    // Marks an app as opening (stream status "launching") before launch_app runs, e.g. while
+    // macOS is still starting. Cleared when its window shows or launch_app fails.
+    void note_launch(const std::string& bundle_id_or_path);
     // Runs a shell command inside the runtime as the runtime user. Returns exit code.
     int guest_exec(const std::string& command, std::string* out = nullptr, uint32_t timeout_ms = 60000,
                    const std::function<void(const std::string&)>& on_line = {}) const;

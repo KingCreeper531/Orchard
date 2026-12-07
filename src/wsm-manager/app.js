@@ -242,7 +242,7 @@ function renderApps() {
     add.className = "tile add-tile";
     add.style.setProperty("--i", state.apps.length);
     add.innerHTML = `<span class="tile-icon"><span class="add-box"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></span></span>
-                     <span class="tile-name">Add app</span><span class="tile-note">or drop a file</span>`;
+                     <span class="tile-name">Add app</span><span class="tile-note">.dmg, .pkg or .zip</span>`;
     add.onclick = addApp;
   }
   tail.push(add);
@@ -335,12 +335,18 @@ async function openApp(app, force = false) {
     }
     if (r.ok === false) toast(r.error || `${app.name} couldn't open.`, "bad");
     else if (r.hint) toast(r.hint);
+    else if (r.runtime_state && !["ready", "running", "paused"].includes(r.runtime_state))
+      toast(`Starting macOS. ${app.name} opens as soon as it's ready.`);
+    appleAccountTip(app);
   } catch { toast("Orchard's background service isn't responding. Close and reopen Orchard.", "bad"); }
-  // Keep bouncing until its window shows up (or give up after a while).
-  const t0 = Date.now();
+  // Keep bouncing until its window shows up (or give up after a while). While macOS is still
+  // starting the clock doesn't run: the app opens once it's up (up to 5 minutes).
+  let t0 = Date.now();
+  const started = Date.now();
   let checked = false;
   const wait = setInterval(async () => {
     if (state.running.has(app.name)) { clearInterval(wait); state.busy.delete(app.id); renderApps(); return; }
+    if (state.runtime !== "ready" && Date.now() - started < 300000) { t0 = Date.now(); return; }
     // No window after a while: ask macOS why instead of bouncing in silence (#155).
     if (!checked && Date.now() - t0 > 20000) {
       checked = true;
@@ -357,6 +363,19 @@ async function openApp(app, force = false) {
     }
     if (Date.now() - t0 > 45000) { clearInterval(wait); state.busy.delete(app.id); renderApps(); }
   }, 400);
+}
+
+// Apple limits new Apple Accounts per Mac, and a virtual Mac hits that limit quickly; iMessage
+// and FaceTime check for real Apple hardware and usually won't activate here. Said once per app.
+const APPLE_ACCOUNT_APPS = new Set(["com.apple.AppStore", "com.apple.MobileSMS", "com.apple.FaceTime", "com.apple.systempreferences"]);
+function appleAccountTip(app) {
+  if (!APPLE_ACCOUNT_APPS.has(app.id)) return;
+  const key = `orchard-apple-tip-${app.id}`;
+  try { if (localStorage.getItem(key)) return; localStorage.setItem(key, "1"); } catch {}
+  const msg = app.id === "com.apple.MobileSMS" || app.id === "com.apple.FaceTime"
+    ? `${app.name} needs a real Mac to activate, so it usually won't work in Orchard. On Windows, Phone Link can send iMessages from an iPhone.`
+    : "Tip: create your Apple Account at account.apple.com or on an iPhone, then sign in here. Apple often refuses to create new accounts on a virtual Mac.";
+  setTimeout(() => toast(msg), 1500);
 }
 
 // ---------- installing ----------
@@ -671,7 +690,7 @@ async function refreshIdleShutdown() {
   try { r = await api("/api/settings/idle-shutdown"); } catch { return; }
   const b = $("idle-shutdown-toggle");
   b.setAttribute("aria-pressed", String(!!r.enabled)); b.textContent = r.enabled ? "On" : "Off";
-  if (r.host_mib && r.host_mib <= 8 * 1024 && !r.enabled)
+  if (r.host_mib && r.host_mib <= 16 * 1024 && !r.enabled)
     $("idle-shutdown-note").textContent = "Recommended on this PC: shut macOS down 10 minutes after the last Mac app closes, instead of pausing it. Gives its memory back to Windows; the next app takes longer to open.";
 }
 $("idle-shutdown-toggle").onclick = async () => {
@@ -853,9 +872,24 @@ async function refreshRuntime() {
         : `Up to ${(vm.ram_mb / 1024).toFixed(0)} GB while Mac apps are open`;
       $("rt-meter").style.width = `${Math.min(100, (used / vm.ram_mb) * 100).toFixed(0)}%`;
     }
+    checkLowMemory(vm);
   } catch { state.runtime = "unknown"; }
   renderStatus();
   renderApps();
+}
+
+// Windows short of free memory makes Mac apps crawl (Windows pages macOS's memory out). Say so
+// once per session when it lasts ~10 s with macOS running, rather than leave it unexplained.
+let lowMemPolls = 0;
+function checkLowMemory(vm) {
+  const free = vm && vm.host_free_mib;
+  const running = vm && (vm.state === "ready" || vm.state === "running");
+  lowMemPolls = running && free && free < 1024 ? lowMemPolls + 1 : 0;
+  if (lowMemPolls < 4) return;
+  let seen = false; try { seen = sessionStorage.getItem("orchard-low-mem") === "1"; } catch {}
+  if (seen) return;
+  try { sessionStorage.setItem("orchard-low-mem", "1"); } catch {}
+  toast(`Windows is low on memory (${(free / 1024).toFixed(1)} GB free), so Mac apps will be slow. Close programs you aren't using, or give macOS less memory in Settings.`, "bad");
 }
 
 // The runtime's disk speed matters more than anything else. Say so once if it's a hard disk.

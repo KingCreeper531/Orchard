@@ -260,9 +260,9 @@ void remove_app_shortcuts(const std::string& app_name, const std::string& bundle
 bool register_windows_shell_associations(const std::string& wsm_exe_path, std::string& err) {
     struct Assoc { const char* ext; const char* prog_id; const char* desc; };
     const Assoc list[] = {
-        {".dmg", "WSM.MacDiskImage", "macOS Disk Image (WSM)"},
-        {".pkg", "WSM.MacPackage",   "macOS Installer Package (WSM)"},
-        {".app", "WSM.MacAppBundle", "macOS Application Bundle (WSM)"},
+        {".dmg", "WSM.MacDiskImage", "macOS Disk Image (Orchard)"},
+        {".pkg", "WSM.MacPackage",   "macOS Installer Package (Orchard)"},
+        {".app", "WSM.MacAppBundle", "macOS Application Bundle (Orchard)"},
     };
 
     for (const auto& a : list) {

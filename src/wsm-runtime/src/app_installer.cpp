@@ -350,7 +350,7 @@ void AppInstaller::run(uint64_t, std::string path, bool open_after, bool builtin
                                     (ascii_only(ext) ? ext : std::wstring());
         if (!CreateHardLinkW(staged.c_str(), source.c_str(), nullptr) &&
             !CopyFileExW(source.c_str(), staged.c_str(), nullptr, nullptr, nullptr, 0)) {
-            fail("The file couldn't be prepared for copying. Check that there is free space on the WSM drive."); return;
+            fail("The file couldn't be prepared for copying. Check that there is free space on the Orchard drive."); return;
         }
         tmp_pack = narrow_utf8(staged);
         local = fs::path(staged).string();
@@ -443,7 +443,7 @@ void AppInstaller::run(uint64_t, std::string path, bool open_after, bool builtin
     std::lock_guard<std::mutex> lk(mu_);
     st_.percent = 100;
     st_.stage = names.size() == 1 ? (names.front() + (builtin ? " is ready" : " is installed")) : (std::to_string(names.size()) + " apps installed");
-    if (names.size() == 1 && !warnings.empty()) st_.stage = names.front() + " was added, but can't run in WSM";
+    if (names.size() == 1 && !warnings.empty()) st_.stage = names.front() + " was added, but can't run in Orchard";
     st_.running = false;
     st_.done = true;
     st_.ok = true;

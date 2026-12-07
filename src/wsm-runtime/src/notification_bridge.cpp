@@ -528,7 +528,7 @@ void NotificationBridge::present(const GuestNotification& n) {
         if (show_app_toast(notification_aumid(n.bundle), n.title, n.subtitle, n.body, on_click)) return;
         if (!logged_toast_failed_) {
             logged_toast_failed_ = true;
-            inbox_->log("Mac notifications: Windows refused a toast for " + n.bundle + "; showing it from WSM's tray icon");
+            inbox_->log("Mac notifications: Windows refused a toast for " + n.bundle + "; showing it from Orchard's tray icon");
         }
     }
     // Anything else: from WSM, saying which Mac app it came from when that's known.

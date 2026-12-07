@@ -183,7 +183,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     int x = (sw - w) / 2, y = (sh - h) / 2;
 
     HWND hwnd = CreateWindowExW(
-        0, L"WsmNativeManagerWindow", L"WSM",
+        0, L"WsmNativeManagerWindow", L"Orchard",
         WS_OVERLAPPEDWINDOW, x, y, w, h,
         nullptr, nullptr, hInstance, nullptr
     );
@@ -195,7 +195,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     // Enable Windows 11 Immersive Dark Titlebar & Mica Backdrop
     BOOL dark = TRUE;
     DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
-    const COLORREF caption = RGB(16, 18, 26), caption_text = RGB(243, 245, 251);
+    // Orchard's window colour (styles.css --window), so the title bar runs into the page.
+    const COLORREF caption = RGB(30, 30, 30), caption_text = RGB(235, 235, 245);
     DwmSetWindowAttribute(hwnd, 35 /* DWMWA_CAPTION_COLOR */, &caption, sizeof(caption));
     DwmSetWindowAttribute(hwnd, 36 /* DWMWA_TEXT_COLOR */, &caption_text, sizeof(caption_text));
     DWORD backdrop = 2; /* DWMSBT_MAINWINDOW (Mica) */

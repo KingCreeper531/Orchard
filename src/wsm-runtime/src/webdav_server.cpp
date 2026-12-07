@@ -711,7 +711,7 @@ void WebDavServer::serve(uintptr_t sock) {
             if (!exists) {
                 out = response(404, "Not Found");
             } else if (is_dir) {
-                out = response(200, "OK", "<html><body>WSM: Windows drives for macOS.</body></html>", "text/html");
+                out = response(200, "OK", "<html><body>Orchard: Windows drives for macOS.</body></html>", "text/html");
             } else {
                 const uint64_t size = fs::file_size(t.path, ec);
                 // A range past the end used to leave `from` beyond `to`, and the length

@@ -51,7 +51,7 @@ private:
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP; data.uCallbackMessage = WM_APP + 1;
         data.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1));
         if (!data.hIcon) data.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-        wcscpy_s(data.szTip, L"WSM — Mac apps on Windows");
+        wcscpy_s(data.szTip, L"Orchard — Mac apps on Windows");
         Shell_NotifyIconW(NIM_ADD, &data);
         if (stopping_) PostMessageW(window, WM_CLOSE, 0, 0);
     }
@@ -68,11 +68,11 @@ private:
             if (lparam == WM_LBUTTONDBLCLK) self->action_(TrayAction::Open);
             if (lparam == WM_RBUTTONUP || lparam == WM_CONTEXTMENU) {
                 HMENU menu = CreatePopupMenu();
-                AppendMenuW(menu, MF_STRING, 1, L"Open WSM");
+                AppendMenuW(menu, MF_STRING, 1, L"Open Orchard");
                 AppendMenuW(menu, MF_STRING, 4, L"Mac desktop");
                 AppendMenuW(menu, MF_STRING, 2, L"Stop macOS");
                 AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-                AppendMenuW(menu, MF_STRING, 3, L"Quit WSM completely");
+                AppendMenuW(menu, MF_STRING, 3, L"Quit Orchard completely");
                 POINT point{}; GetCursorPos(&point); SetForegroundWindow(window);
                 const auto command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, point.x, point.y, 0, window, nullptr);
                 DestroyMenu(menu); PostMessageW(window, WM_NULL, 0, 0);

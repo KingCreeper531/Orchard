@@ -19,7 +19,7 @@
 #include <vector>
 
 static void print_usage() {
-    std::cout << "WSM — Windows Subsystem for macOS (CLI v0.1.0)\n"
+    std::cout << "Orchard — Mac apps on Windows (CLI v0.1.0)\n"
               << "Usage:\n"
               << "  wsm doctor              Probe WHPX, Vulkan/GPU, storage, and host readiness\n"
               << "  wsm vm-cmd              Print the configured QEMU WHPX + reims-vgpu command\n"
@@ -27,7 +27,7 @@ static void print_usage() {
               << "  wsm apps                List registered macOS applications\n"
               << "  wsm import <path>       Import a macOS .app/.dmg/.pkg and create Start Menu shortcut\n"
               << "  wsm open <path>         Handle double-clicked .dmg/.pkg/.app from Windows Explorer\n"
-              << "  wsm launch <bundle_id>  Auto-start WSM runtime and launch a registered macOS app\n"
+              << "  wsm launch <bundle_id>  Auto-start Orchard runtime and launch a registered macOS app\n"
               << "  wsm register-shell      Register .dmg, .pkg, .app double-click handlers in Windows\n"
               << "  wsm bench               Measure real DirectComposition full-frame & dirty-rect latency\n"
               << "  wsm compositor-verify   Verify hardware DirectComposition rootless surface\n"
@@ -45,7 +45,7 @@ int main(int argc, char** argv) {
     if (cmd == "snap-manager" && argc >= 3) {
         // Dev aid: captures the WSM Manager window (including WebView2 content) to a BMP.
         HWND h = FindWindowW(L"WsmNativeManagerWindow", nullptr);
-        if (!h) { std::cerr << "WSM window not found\n"; return 1; }
+        if (!h) { std::cerr << "Orchard window not found\n"; return 1; }
         ShowWindow(h, SW_RESTORE); SetForegroundWindow(h); Sleep(500);
         RECT r{}; GetWindowRect(h, &r);
         int w = r.right - r.left, hh = r.bottom - r.top;
@@ -257,7 +257,7 @@ int main(int argc, char** argv) {
         wchar_t self[32768]{};
         GetModuleFileNameW(nullptr, self, 32768);
         if (!fs::equivalent(fs::path(self).parent_path().parent_path(), root, ec) || ec) {
-            std::cerr << "uninstall-cleanup: the folder isn't this WSM installation\n";
+            std::cerr << "uninstall-cleanup: the folder isn't this Orchard installation\n";
             return 1;
         }
         wsm::runtime::remove_windows_shell_integration();
@@ -300,7 +300,7 @@ int main(int argc, char** argv) {
                     const auto u8 = p.u8string();
                     out << "Kept: " << std::string(reinterpret_cast<const char*>(u8.data()), u8.size()) << "\r\n";
                 }
-                out << "See docs/UNINSTALL.md for every place WSM keeps files.\r\n";
+                out << "See docs/UNINSTALL.md for every place Orchard keeps files.\r\n";
             }
         }
         return ok ? 0 : 2;
@@ -389,7 +389,7 @@ int main(int argc, char** argv) {
         desc.pid = GetCurrentProcessId();
         desc.bounds = {120, 120, 640, 360};
         desc.visible = 1;
-        comp.create_or_update_window(desc, "WSM DirectComposition Hardware Surface Check");
+        comp.create_or_update_window(desc, "Orchard DirectComposition Hardware Surface Check");
         Sleep(150);
 
         std::vector<uint8_t> pixels(640u * 360u * 4u, 0xFF);

@@ -262,9 +262,9 @@ std::string verdict_message(AppVerdict v, const std::string& app_name, const std
     const std::string who = app_name.empty() ? "This app" : app_name;
     switch (v) {
         case AppVerdict::NeedsAppleSilicon:
-            return who + " needs a Mac with Apple silicon and can't run in WSM's Intel macOS.";
+            return who + " needs a Mac with Apple silicon and can't run in Orchard's Intel macOS.";
         case AppVerdict::NeedsNewerMacos:
-            return who + " needs macOS " + min_macos + " or later and can't run in WSM's macOS " + runtime_macos + ".";
+            return who + " needs macOS " + min_macos + " or later and can't run in Orchard's macOS " + runtime_macos + ".";
         default:
             return {};
     }

@@ -277,9 +277,9 @@ int main() {
     WSM_CHECK(std::string(verdict_code(AppVerdict::NeedsNewerMacos)) == "needs-macos");
     WSM_CHECK(std::string(verdict_code(AppVerdict::Ok)).empty());
     WSM_CHECK(verdict_message(AppVerdict::NeedsAppleSilicon, "", "") ==
-              "This app needs a Mac with Apple silicon and can't run in WSM's Intel macOS.");
+              "This app needs a Mac with Apple silicon and can't run in Orchard's Intel macOS.");
     WSM_CHECK(verdict_message(AppVerdict::NeedsNewerMacos, "Foo", "27.0") ==
-              "Foo needs macOS 27.0 or later and can't run in WSM's macOS 26.");
+              "Foo needs macOS 27.0 or later and can't run in Orchard's macOS 26.");
     WSM_CHECK(verdict_message(AppVerdict::Ok, "Foo", "").empty());
     WSM_CHECK(verdict_message(AppVerdict::Ok, "Foo", "").find('"') == std::string::npos);
 
@@ -324,7 +324,7 @@ int main() {
         AppPreflight p = preflight_app(utf8_of(arm_app));
         WSM_CHECK(p.inspected && p.arch == BinaryArch::Arm64 && p.verdict == AppVerdict::NeedsAppleSilicon);
         WSM_CHECK(p.name == "Silicon");
-        WSM_CHECK(p.message == "Silicon needs a Mac with Apple silicon and can't run in WSM's Intel macOS.");
+        WSM_CHECK(p.message == "Silicon needs a Mac with Apple silicon and can't run in Orchard's Intel macOS.");
         WSM_CHECK(preflight_json(p).find("\"verdict\":\"arm64\"") != std::string::npos);
 
         // Pasted with quotes, as Explorer's "Copy as path" gives it.

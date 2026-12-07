@@ -133,7 +133,7 @@ bool select_runtime_storage(const fs::path& root, const fs::path& destination, s
         for (const auto& source : sources) {
             const auto source_name = folded(source), target_name = folded(target);
             if (target_name == source_name || target_name.rfind(source_name + L"\\", 0) == 0) {
-                error = "Choose a folder outside WSM's current runtime and temporary folders."; return false;
+                error = "Choose a folder outside Orchard's current runtime and temporary folders."; return false;
             }
             if (!empty_plain_directory(source)) {
                 error = "Choose the storage location before downloading or creating a runtime. Existing runtime files have been kept."; return false;
@@ -160,7 +160,7 @@ bool select_runtime_storage(const fs::path& root, const fs::path& destination, s
     } catch (...) {
         // Remove only the junction itself; never traverse or remove its destination.
         for (const auto& link : created_links) RemoveDirectoryW(link.c_str());
-        error = "WSM could not use this folder. Choose a writable local folder on another drive. Existing runtime files have been kept.";
+        error = "Orchard could not use this folder. Choose a writable local folder on another drive. Existing runtime files have been kept.";
         return false;
     }
 }
@@ -221,19 +221,19 @@ RuntimeStorageHealth check_runtime_storage(const fs::path& root,
     const auto where = utf8(health.location);
     switch (health.problem) {
         case StorageProblem::DriveMissing:
-            health.message = "WSM's storage location (" + where + ") is on a drive that isn't connected. Reconnect "
+            health.message = "Orchard's storage location (" + where + ") is on a drive that isn't connected. Reconnect "
                 "the drive, then select Check again. Reset storage to the default location only if that drive "
                 "won't come back: macOS then has to be set up again, and nothing on that drive is deleted.";
             break;
         case StorageProblem::DriveUnavailable:
-            health.message = "WSM's storage location (" + where + ") is on a drive that can't be read right now. It "
+            health.message = "Orchard's storage location (" + where + ") is on a drive that can't be read right now. It "
                 "may be locked by BitLocker, still starting up, offline or not accessible to your account. Unlock or "
                 "reconnect it, then select Check again. Your macOS runtime is probably still there: reset storage to "
                 "the default location only if that drive won't come back. Nothing on that drive is deleted.";
             break;
         default:
-            health.message = "WSM's storage location (" + where + ") can't be found: the drive is there, but its "
-                "WSM folders were moved or deleted. Reset storage to the default location to set macOS up again. "
+            health.message = "Orchard's storage location (" + where + ") can't be found: the drive is there, but its "
+                "Orchard folders were moved or deleted. Reset storage to the default location to set macOS up again. "
                 "Nothing else is deleted.";
     }
     return health;
@@ -241,7 +241,7 @@ RuntimeStorageHealth check_runtime_storage(const fs::path& root,
 
 bool reset_runtime_storage(const fs::path& root, std::string& error) {
     if (check_runtime_storage(root).ok) {
-        error = "WSM's storage location is reachable, so it was left as it is."; return false;
+        error = "Orchard's storage location is reachable, so it was left as it is."; return false;
     }
     bool linked_left = false, vms_reset = false;
     for (size_t i = 0; i < std::size(kStorageLinks); ++i) {
@@ -254,7 +254,7 @@ bool reset_runtime_storage(const fs::path& root, std::string& error) {
         const bool removed = RemoveDirectoryW(link.c_str()) != FALSE;
         if (removed) fs::create_directories(link, ec);
         if (!removed || ec) {
-            error = "WSM couldn't replace the link to the missing storage (" + utf8(link) + "). Close WSM and try again.";
+            error = "Orchard couldn't replace the link to the missing storage (" + utf8(link) + "). Close Orchard and try again.";
             return false;
         }
         if (i == 0) vms_reset = true;
@@ -262,11 +262,11 @@ bool reset_runtime_storage(const fs::path& root, std::string& error) {
     const auto config = root / "runtime/config";
     // Keep where the runtime was, so it can be found again if that drive comes back.
     if (!linked_left && !set_aside(config / "storage-path.txt", config / "storage-path-before-reset.txt")) {
-        error = "WSM couldn't update runtime\\config\\storage-path.txt. Close WSM and try again."; return false;
+        error = "Orchard couldn't update runtime\\config\\storage-path.txt. Close Orchard and try again."; return false;
     }
     // The runtime that was set up lives on the missing storage: setup has to run again.
     if (vms_reset && !set_aside(config / "runtime-ready.json", config / "runtime-ready-before-reset.json")) {
-        error = "WSM couldn't update runtime\\config\\runtime-ready.json. Close WSM and try again."; return false;
+        error = "Orchard couldn't update runtime\\config\\runtime-ready.json. Close Orchard and try again."; return false;
     }
     return true;
 }
@@ -337,10 +337,10 @@ bool remove_runtime_data(const fs::path& root, std::vector<fs::path>& kept, std:
             kept.push_back(*chosen);
         for (const char* folder : {"runtime", "cache", "logs", "fs"})
             if (!remove_tree_no_follow(root / folder)) ok = false;
-        if (!ok) error = "Some WSM files couldn't be deleted. Close every WSM window and macOS, then delete what is left.";
+        if (!ok) error = "Some Orchard files couldn't be deleted. Close every Orchard window and macOS, then delete what is left.";
         return ok;
     } catch (...) {
-        error = "WSM's data couldn't be removed."; return false;
+        error = "Orchard's data couldn't be removed."; return false;
     }
 }
 

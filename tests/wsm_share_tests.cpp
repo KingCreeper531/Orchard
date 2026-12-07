@@ -337,7 +337,7 @@ int main() {
             CHECK(load_share_settings(r).folders.size() == 1 && load_share_settings(r).folders[0].read_only);
             // Still "all drives", but read-only -> read-write is wider all the same: asked.
             CHECK(call("POST", "/api/share/folders/access", "rw " + folder) && st == 403 && asked.size() == 1);
-            CHECK(asked[0].find("WSM Manager") != std::string::npos && asked[0].find("macOS") != std::string::npos);
+            CHECK(asked[0].find("Orchard") != std::string::npos && asked[0].find("macOS") != std::string::npos);
             CHECK(load_share_settings(r).folders[0].read_only && api.settings().folders[0].read_only);
             CHECK(call("POST", "/api/share/mode", "folders") && st == 200 && asked.size() == 1);        // narrower: no question
             CHECK(last_policy.mode() == ShareMode::Folders && last_policy.access(B + L"\\rw\\a.txt") == ShareAccess::ReadOnly);

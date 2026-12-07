@@ -227,7 +227,7 @@ bool export_diagnostics(const std::string& root, std::string& out_path) {
         return d.size() > max ? d.substr(d.size() - max) : d;
     };
     std::ostringstream r;
-    r << "WSM diagnostic report\n\n";
+    r << "Orchard diagnostic report\n\n";
     r << "Daemon build: " << wsm::kWsmVersion << " / desktop-recovery / paced-input / system-apps (" << __DATE__ << " " << __TIME__ << ")\n";
     MEMORYSTATUSEX ms{}; ms.dwLength = sizeof(ms); GlobalMemoryStatusEx(&ms);
     r << "Host RAM: " << (ms.ullTotalPhys >> 20) << " MiB total, " << (ms.ullAvailPhys >> 20) << " MiB free\n";
@@ -361,7 +361,7 @@ struct ProvisionState {
             stage = "Booting WHPX macOS environment...";
             if (percent < 92) percent = 92;
         } else if (line.find("Guest agent deployed") != std::string::npos) {
-            stage = "WSM Guest Agent installed and running";
+            stage = "Orchard Guest Agent installed and running";
             percent = 100;
         }
     }
@@ -1031,7 +1031,7 @@ int main() {
         return 1;
     }
 
-    std::cout << "[wsmd] WSM Runtime Daemon listening on http://127.0.0.1:17421\n";
+    std::cout << "[wsmd] Orchard Runtime Daemon listening on http://127.0.0.1:17421\n";
 
     std::atomic<int> tray_request{-1};
     wsm::runtime::TrayIcon tray;
@@ -1503,7 +1503,7 @@ int main() {
             desc.pid = GetCurrentProcessId();
             desc.bounds = {160, 140, 560, 340};
             desc.visible = 1;
-            compositor.create_or_update_window(desc, "WSM Hardware Surface (RTX 3060 Ti)");
+            compositor.create_or_update_window(desc, "Orchard Hardware Surface (RTX 3060 Ti)");
             Sleep(120);
             std::vector<uint8_t> px(560u * 340u * 4u, 255);
             for (uint32_t y = 0; y < 340; ++y) {
@@ -1589,7 +1589,7 @@ int main() {
             std::string user = extract_http_body(req);
             if (user.empty()) user = "user";
             std::string cmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"" + wsm::core::resolve_wsm_root() + "\\scripts\\provision-guest.ps1\" -DeployAgent -GuestUser \"" + user + "\"";
-            bool ok = provision.start_command(cmd, "Deploying WSM Guest Agent over SSH...");
+            bool ok = provision.start_command(cmd, "Deploying Orchard Guest Agent over SSH...");
             resp = http_response(200, "OK", std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
         } else if (method == "POST" && path == "/api/fs/open") {
             // Finder at the Windows drives inside macOS (~/Windows/C, ~/Windows/D ...).
@@ -1694,9 +1694,9 @@ int main() {
                 }
                 std::string msg;
                 if (reason == "running") msg = detail == "menu-bar" ? info.name + " is running in the macOS menu bar (it has no window)." : "";
-                else if (reason == "arm64") msg = info.name + " is built only for Apple silicon Macs and can't run in WSM's macOS.";
-                else if (reason == "needs-macos") msg = info.name + " needs a newer macOS (" + detail.substr(0, detail.find(' ')) + ") than WSM's runtime has.";
-                else if (reason == "crashed") msg = info.name + " quit while starting (" + detail + "). It may need hardware or a macOS feature WSM's runtime doesn't have.";
+                else if (reason == "arm64") msg = info.name + " is built only for Apple silicon Macs and can't run in Orchard's macOS.";
+                else if (reason == "needs-macos") msg = info.name + " needs a newer macOS (" + detail.substr(0, detail.find(' ')) + ") than Orchard's runtime has.";
+                else if (reason == "crashed") msg = info.name + " quit while starting (" + detail + "). It may need hardware or a macOS feature Orchard's runtime doesn't have.";
                 else if (reason == "damaged") msg = info.name + " looks damaged (" + detail + "). Try adding it again from a fresh download.";
                 else if (reason == "missing") msg = info.name + " is no longer installed in macOS. Add it again.";
                 else if (reason == "unknown") msg = info.name + " didn't open a window. It may still be starting; try opening it again.";
@@ -1739,7 +1739,7 @@ int main() {
             uint64_t job = installer.start_builtin(app, true);
             resp = http_response(job ? 200 : 409, job ? "OK" : "Conflict",
                                  job ? "{\"ok\":true,\"job\":" + std::to_string(job) + "}"
-                                     : std::string("{\"ok\":false,\"error\":\"WSM is busy adding another app. Try again when it finishes.\"}"));
+                                     : std::string("{\"ok\":false,\"error\":\"Orchard is busy adding another app. Try again when it finishes.\"}"));
         } else if (method == "POST" && path == "/api/apps/preflight") {
             // Before installing: can this app run in WSM's macOS? (#62) Body: the file's path.
             resp = http_response(200, "OK", wsm::runtime::preflight_json(wsm::runtime::preflight_app(extract_http_body(req))));

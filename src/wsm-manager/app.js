@@ -628,6 +628,17 @@ $("res-apply").onclick = async () => {
   } else toast("Saved.");
 };
 
+// Release notes are Markdown: headings, bullets, bold and links read as plain text.
+function plainNotes(md) {
+  return md.split("\n").map(line => line
+    .replace(/^\s{0,3}#{1,6}\s+/, "")
+    .replace(/^(\s*)[-*+]\s+/, "$1• ")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, "$1 ($2)")
+  ).join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
 // ---------- WSM updates ----------
 let updateState = null, updatePoll = null;
 async function refreshUpdate() {
@@ -651,7 +662,7 @@ async function refreshUpdate() {
   else { note.textContent = "Checks for updates once a day."; b.textContent = "Check now"; }
   // The available version's release notes, as plain text (never as HTML).
   $("update-notes").hidden = !(u.available && u.notes);
-  $("update-notes-text").textContent = u.available && u.notes ? u.notes : "";
+  $("update-notes-text").textContent = u.available && u.notes ? plainNotes(u.notes) : "";
   clearTimeout(updatePoll);
   if (u.checking && $("settings").classList.contains("open")) updatePoll = setTimeout(refreshUpdate, 1500);
 }

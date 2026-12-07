@@ -672,7 +672,7 @@ async function refreshIdleShutdown() {
   const b = $("idle-shutdown-toggle");
   b.setAttribute("aria-pressed", String(!!r.enabled)); b.textContent = r.enabled ? "On" : "Off";
   if (r.host_mib && r.host_mib <= 8 * 1024 && !r.enabled)
-    $("idle-shutdown-note").textContent = "Recommended on this PC: shut macOS down about 20 minutes after the last Mac app closes, instead of pausing it. Gives its memory back to Windows; the next app takes longer to open.";
+    $("idle-shutdown-note").textContent = "Recommended on this PC: shut macOS down 10 minutes after the last Mac app closes, instead of pausing it. Gives its memory back to Windows; the next app takes longer to open.";
 }
 $("idle-shutdown-toggle").onclick = async () => {
   const b = $("idle-shutdown-toggle"); const on = b.getAttribute("aria-pressed") !== "true";

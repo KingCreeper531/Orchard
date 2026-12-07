@@ -2273,7 +2273,7 @@ void WindowStreamer::apply_desktop(bool on) {
 // a flat colour and remembers it), desktop icons and the Dock (wsm-trim.sh hides both). zsh,
 // argument "on" or "off". Off does the settings first and the wallpaper last, so a short
 // timeout (stop()) still gets the Dock and icons out; the reporter flattens the wallpaper on the
-// next connect anyway.
+// next connect anyway. Without a remembered picture: Sonoma.heic (Tahoe's own is a video).
 static const char* kDesktopChromeScript = R"ZSH(
 W="$HOME/Library/Application Support/WSM"; B="$W/backdrop.png"; O="$W/wallpaper-orig.txt"
 setwp() { osascript -l JavaScript -e 'function run(a){ObjC.import("AppKit");var ws=$.NSWorkspace.sharedWorkspace,u=$.NSURL.fileURLWithPath(a[0]),s=$.NSScreen.screens;for(var i=0;i<s.count;i++)ws.setDesktopImageURLForScreenOptionsError(u,s.objectAtIndex(i),$(),null)}' "$1" >/dev/null 2>&1; }
@@ -2284,7 +2284,7 @@ if [[ $1 == on ]]; then
   defaults write com.apple.dock autohide-delay -float 0
   killall Dock Finder 2>/dev/null
   P=$(cat "$O" 2>/dev/null)
-  [[ -f $P ]] || P="/System/Library/Desktop Pictures/Sonoma.heic"   # Tahoe's own is a video
+  [[ -f $P ]] || P="/System/Library/Desktop Pictures/Sonoma.heic"
   [[ -f $P ]] || P=$(ls /System/Library/Desktop\ Pictures/*.heic 2>/dev/null | head -n 1)
   [[ -n $P ]] && setwp "$P"
 else

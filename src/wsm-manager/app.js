@@ -218,6 +218,7 @@ function renderApps() {
   else shelf.querySelector(".tile.installing")?.remove();
 
   // Apps that come with macOS, offered until they're in the library.
+  const tail = [];
   for (const b of BUILTIN_APPS) {
     let s = shelf.querySelector(`.suggest-tile[data-builtin="${b.id}"]`);
     const show = !state.apps.some((a) => a.id === b.id) && !(installing && state.install.file === b.path.split("/").pop());
@@ -231,7 +232,7 @@ function renderApps() {
       s.title = `Add ${b.name} to your apps`;
       s.onclick = () => addBuiltin(b);
     }
-    shelf.appendChild(s);
+    tail.push(s);
   }
 
   // A dashed "Add app" tile always closes the shelf.
@@ -244,7 +245,14 @@ function renderApps() {
                      <span class="tile-name">Add app</span><span class="tile-note">or drop a file</span>`;
     add.onclick = addApp;
   }
-  shelf.appendChild(add);
+  tail.push(add);
+  // Move these to the end only when they aren't there already: moving a tile re-inserts it,
+  // which replays its entrance animation (Add app blinked out and in on every refresh).
+  let ref = null;
+  for (let i = tail.length - 1; i >= 0; i--) {
+    if (tail[i].parentNode !== shelf || tail[i].nextElementSibling !== ref) shelf.insertBefore(tail[i], ref);
+    ref = tail[i];
+  }
   applySearch();
 }
 
@@ -664,7 +672,7 @@ async function refreshIdleShutdown() {
   const b = $("idle-shutdown-toggle");
   b.setAttribute("aria-pressed", String(!!r.enabled)); b.textContent = r.enabled ? "On" : "Off";
   if (r.host_mib && r.host_mib <= 8 * 1024 && !r.enabled)
-    $("idle-shutdown-note").textContent = "Recommended on this PC: shut macOS down 10 minutes after the last Mac app closes, instead of pausing it. Gives its memory back to Windows; the next app takes longer to open.";
+    $("idle-shutdown-note").textContent = "Recommended on this PC: shut macOS down about 20 minutes after the last Mac app closes, instead of pausing it. Gives its memory back to Windows; the next app takes longer to open.";
 }
 $("idle-shutdown-toggle").onclick = async () => {
   const b = $("idle-shutdown-toggle"); const on = b.getAttribute("aria-pressed") !== "true";

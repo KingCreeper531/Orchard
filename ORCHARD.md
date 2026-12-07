@@ -24,8 +24,8 @@ history lists each change and why. In short:
   (`packaging\sign-update.ps1`).
 - **Faster opening.** Opening an app while macOS is starting no longer stalls the Manager: the
   app opens in the background once macOS is up.
-- **Memory.** The Manager warns when Windows runs short of free memory, the main cause of slow
-  Mac apps, and recommends "Free memory when idle" on PCs with 16 GB or less.
+- **Memory.** The Manager warns when Windows runs short of free memory (a likely cause of slow
+  Mac apps), and recommends "Free memory when idle" on PCs with 16 GB or less.
 - **Setup.** One click switches on Windows Hypervisor Platform; tips for Apple Account sign-in.
 - **Mac Desktop.** Shows the wallpaper, Dock and desktop icons while it is open.
 - **Fixes.** Settings > Storage names the drive; the Add app tile no longer blinks.

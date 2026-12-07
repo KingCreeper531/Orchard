@@ -339,14 +339,17 @@ async function openApp(app, force = false) {
       toast(`Starting macOS. ${app.name} opens as soon as it's ready.`);
     appleAccountTip(app);
   } catch { toast("Orchard's background service isn't responding. Close and reopen Orchard.", "bad"); }
-  // Keep bouncing until its window shows up (or give up after a while). While macOS is still
-  // starting the clock doesn't run: the app opens once it's up (up to 5 minutes).
+  // Keep bouncing until its window shows up (or give up after a while). While macOS is visibly
+  // starting the clock doesn't run: the app opens once it's up (up to 5 minutes). A macOS that
+  // doesn't start falls through to the usual check and message after the first 15 s.
   let t0 = Date.now();
   const started = Date.now();
+  const STARTING = ["starting", "booting", "waiting_for_guest", "paused"];
   let checked = false;
   const wait = setInterval(async () => {
     if (state.running.has(app.name)) { clearInterval(wait); state.busy.delete(app.id); renderApps(); return; }
-    if (state.runtime !== "ready" && Date.now() - started < 300000) { t0 = Date.now(); return; }
+    const since = Date.now() - started;
+    if (since < 300000 && (STARTING.includes(state.runtime) || (state.runtime !== "ready" && since < 15000))) { t0 = Date.now(); return; }
     // No window after a while: ask macOS why instead of bouncing in silence (#155).
     if (!checked && Date.now() - t0 > 20000) {
       checked = true;
@@ -878,7 +881,7 @@ async function refreshRuntime() {
   renderApps();
 }
 
-// Windows short of free memory makes Mac apps crawl (Windows pages macOS's memory out). Say so
+// Windows short of free memory can make Mac apps slow (Windows may page macOS's memory out). Say so
 // once per session when it lasts ~10 s with macOS running, rather than leave it unexplained.
 let lowMemPolls = 0;
 function checkLowMemory(vm) {
@@ -889,7 +892,7 @@ function checkLowMemory(vm) {
   let seen = false; try { seen = sessionStorage.getItem("orchard-low-mem") === "1"; } catch {}
   if (seen) return;
   try { sessionStorage.setItem("orchard-low-mem", "1"); } catch {}
-  toast(`Windows is low on memory (${(free / 1024).toFixed(1)} GB free), so Mac apps will be slow. Close programs you aren't using, or give macOS less memory in Settings.`, "bad");
+  toast(`Windows is low on memory (${(free / 1024).toFixed(1)} GB free), so Mac apps may be slow. Close programs you aren't using, or give macOS less memory in Settings.`, "bad");
 }
 
 // The runtime's disk speed matters more than anything else. Say so once if it's a hard disk.

@@ -84,8 +84,8 @@ const char* kWindowScript = R"JXA(
 ObjC.import('CoreGraphics'); ObjC.import('AppKit');
 var so = $.NSFileHandle.fileHandleWithStandardOutput;
 function out(s) { so.writeData($(s + "\n").dataUsingEncoding($.NSUTF8StringEncoding)); }
-// The runtime's desktop is one flat colour. Nothing else is ever shown, and the host turns
-// that colour transparent where it shows through a window's rounded corners.
+// The runtime's desktop is one flat colour behind the app windows (crop edges, blank-capture
+// detection). The picture it replaces is remembered for the Mac desktop (desktop_chrome).
 try {
   var dir = "/Users/wsm/Library/Application Support/WSM", png = dir + "/backdrop.png";
   var fm = $.NSFileManager.defaultManager;
@@ -99,7 +99,9 @@ try {
   }
   var u = $.NSURL.fileURLWithPath(png), ws = $.NSWorkspace.sharedWorkspace, sc = $.NSScreen.mainScreen;
   var cur = ws.desktopImageURLForScreen(sc);
-  if (!cur || cur.isNil() || ObjC.unwrap(cur.path) != png) ws.setDesktopImageURLForScreenOptionsError(u, sc, $(), null);
+  var cp = (cur && !cur.isNil()) ? ObjC.unwrap(cur.path) : "";
+  try { if (cp && cp != png) $(cp).writeToFileAtomicallyEncodingError(dir + "/wallpaper-orig.txt", true, $.NSUTF8StringEncoding, null); } catch (e) {}
+  if (cp != png) ws.setDesktopImageURLForScreenOptionsError(u, sc, $(), null);
 } catch (e) {}
 var f = $.NSScreen.mainScreen.frame;
 out("S " + Math.round(f.size.width) + " " + Math.round(f.size.height));
@@ -722,13 +724,15 @@ void WindowStreamer::start() {
     start_drag_out();   // only with runtime\config\experimental-drag-out
 }
 
+static std::string desktop_chrome_command(bool on);
+
 void WindowStreamer::stop() {
     if (!running_.load()) return;
-    // The Mac desktop showed the Dock: hidden again for the app windows (wsm-trim.sh also does
-    // that on the next connect, should this not get through). Not wanted any more first, or
+    // The Mac desktop showed the Dock and desktop icons: hidden again for the app windows
+    // (wsm-trim.sh also does that on the next connect, should this not get through). Not wanted any more first, or
     // menubar_loop opened it again meanwhile.
     desktop_wanted_.store(false);
-    if (desktop_on_.exchange(false) && watching_.load()) quick("defaults write com.apple.dock autohide-delay -float 86400; killall Dock", nullptr, 3000, false);
+    if (desktop_on_.exchange(false) && watching_.load()) quick(desktop_chrome_command(false), nullptr, 3000, false);
     if (!running_.exchange(false)) return;
     if (watch_proc_) TerminateProcess(static_cast<HANDLE>(watch_proc_), 0);
     in_cv_.notify_all();
@@ -2264,14 +2268,46 @@ void WindowStreamer::apply_desktop(bool on) {
     if (watching_.load()) desktop_dock();   // else wsm-trim.sh hides it on the next connect
 }
 
-// The Dock is the desktop's way to open apps, but WSM keeps it out of reach (wsm-trim.sh: it
-// shows after 86400 s) because it would appear inside app windows. Shown at the screen's bottom
-// edge while the Mac desktop is open, hidden again after; one change at a time, the last wins.
+// What makes the runtime look like a Mac desktop, kept out of the app windows the rest of the
+// time (they are cut out of the runtime's screen): the wallpaper (the reporter replaces it with
+// a flat colour and remembers it), desktop icons and the Dock (wsm-trim.sh hides both). zsh,
+// argument "on" or "off". Off does the settings first and the wallpaper last, so a short
+// timeout (stop()) still gets the Dock and icons out; the reporter flattens the wallpaper on the
+// next connect anyway.
+static const char* kDesktopChromeScript = R"ZSH(
+W="$HOME/Library/Application Support/WSM"; B="$W/backdrop.png"; O="$W/wallpaper-orig.txt"
+setwp() { osascript -l JavaScript -e 'function run(a){ObjC.import("AppKit");var ws=$.NSWorkspace.sharedWorkspace,u=$.NSURL.fileURLWithPath(a[0]),s=$.NSScreen.screens;for(var i=0;i<s.count;i++)ws.setDesktopImageURLForScreenOptionsError(u,s.objectAtIndex(i),$(),null)}' "$1" >/dev/null 2>&1; }
+curwp() { osascript -l JavaScript -e 'ObjC.import("AppKit");var u=$.NSWorkspace.sharedWorkspace.desktopImageURLForScreen($.NSScreen.mainScreen);(u&&!u.isNil())?ObjC.unwrap(u.path):""' 2>/dev/null; }
+if [[ $1 == on ]]; then
+  defaults write com.apple.finder CreateDesktop -bool true
+  defaults write com.apple.dock autohide -bool false
+  defaults write com.apple.dock autohide-delay -float 0
+  killall Dock Finder 2>/dev/null
+  P=$(cat "$O" 2>/dev/null)
+  [[ -f $P ]] || P="/System/Library/Desktop Pictures/Sonoma.heic"   # Tahoe's own is a video
+  [[ -f $P ]] || P=$(ls /System/Library/Desktop\ Pictures/*.heic 2>/dev/null | head -n 1)
+  [[ -n $P ]] && setwp "$P"
+else
+  defaults write com.apple.finder CreateDesktop -bool false
+  defaults write com.apple.dock autohide -bool true
+  defaults write com.apple.dock autohide-delay -float 86400
+  killall Dock Finder 2>/dev/null
+  C=$(curwp); [[ -n $C && $C != $B ]] && mkdir -p "$W" && print -r -- "$C" > "$O"
+  [[ -f $B ]] && setwp "$B"
+fi
+true
+)ZSH";
+
+static std::string desktop_chrome_command(bool on) {
+    // Commands in the script never read stdin, so zsh can read the script from it.
+    return "printf %s '" + b64_encode(kDesktopChromeScript) + "' | base64 -D | zsh -s " + (on ? "on" : "off");
+}
+
+// Shown while the Mac desktop is open, hidden again after; one change at a time, the last wins.
 void WindowStreamer::desktop_dock() {
     std::thread([this] {
         std::lock_guard<std::mutex> lk(dock_mu_);
-        const char* delay = desktop_on_.load() ? "0" : "86400";
-        quick(std::string("defaults write com.apple.dock autohide-delay -float ") + delay + "; killall Dock", nullptr, 15000, false);
+        quick(desktop_chrome_command(desktop_on_.load()), nullptr, 20000, false);
     }).detach();
 }
 

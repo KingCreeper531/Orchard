@@ -1,4 +1,4 @@
-# Builds WSM's Windows programs (wsm.exe, wsmd.exe, WsmManager.exe, wsmlaunch.exe) and tests
+# Builds Orchard's Windows programs (orchard.exe, orchardd.exe, OrchardManager.exe, orchardlaunch.exe) and tests
 # on any Windows PC with Visual Studio 2022 or newer ("Desktop development with C++").
 #
 #   .\build.ps1            configure + build (Release)
@@ -7,9 +7,9 @@
 # It finds CMake (on PATH or bundled with Visual Studio), fetches the pinned WebView2 SDK into
 # third_party\webview2 when it is missing, and builds out of tree. MSBuild fails on paths longer
 # than 260 characters, so when this checkout sits deep in the file system the build folder moves
-# to %LOCALAPPDATA%\WSM-build unless -BuildDir is given.
+# to %LOCALAPPDATA%\Orchard-build unless -BuildDir is given.
 #
-# This builds the WSM programs only. A full installer also needs QEMU with reims-vgpu, reims-ctl
+# This builds the Orchard programs only. A full installer also needs QEMU with reims-vgpu, reims-ctl
 # and the GPU firmware (scripts\build-reims-vgpu.ps1, then packaging\build-release.ps1 -BinDir).
 param(
     [string]$BuildDir = "",
@@ -49,13 +49,13 @@ if (-not (Test-Path -LiteralPath (Join-Path $wv 'build\native\include\WebView2.h
 if (-not $BuildDir) {
     $BuildDir = Join-Path $root 'build\native'
     if ($BuildDir.Length -gt 110) {
-        $BuildDir = Join-Path $env:LOCALAPPDATA 'WSM-build\native'
+        $BuildDir = Join-Path $env:LOCALAPPDATA 'Orchard-build\native'
         Write-Host "==> This checkout's path is long; building in $BuildDir (MSBuild's 260-character limit)."
     }
 }
 
 Write-Host "==> Configuring ($Config) in $BuildDir"
-& $cmake -S $root -B $BuildDir -A x64 "-DWSM_WEBVIEW2_DIR=$wv"
+& $cmake -S $root -B $BuildDir -A x64 "-DORCHARD_WEBVIEW2_DIR=$wv"
 if ($LASTEXITCODE -ne 0) { throw "CMake configure failed ($LASTEXITCODE)" }
 & $cmake --build $BuildDir --config $Config --parallel
 if ($LASTEXITCODE -ne 0) { throw "Build failed ($LASTEXITCODE)" }
@@ -65,7 +65,7 @@ Write-Host "==> Built: $bin"
 Write-Host "    Package with: packaging\build-release.ps1 -BinDir `"$bin`" (needs the runtime parts too)"
 
 if ($Test) {
-    # Headless tests: no macOS runtime, no network. wsm_core_tests also needs WHPX and a Vulkan GPU.
-    & $ctest --test-dir $BuildDir -C $Config --output-on-failure -E '^wsm_core_tests$'
+    # Headless tests: no macOS runtime, no network. orchard_core_tests also needs WHPX and a Vulkan GPU.
+    & $ctest --test-dir $BuildDir -C $Config --output-on-failure -E '^orchard_core_tests$'
     if ($LASTEXITCODE -ne 0) { throw "Tests failed ($LASTEXITCODE)" }
 }

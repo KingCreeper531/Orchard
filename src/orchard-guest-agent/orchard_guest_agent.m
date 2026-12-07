@@ -1,0 +1,315 @@
+// Orchard Guest Integration Agent (macOS x86_64 / arm64)
+// Connects to Windows host orchardd.exe over virtio-net/vsock TCP bridge (port 4445).
+// Discovers genuine macOS application windows via CoreGraphics / AppKit,
+// streams per-window surfaces to Orchard DirectComposition compositor,
+// injects host keyboard/mouse/scroll events via CGEventPost,
+// syncs NSPasteboard <-> Windows Clipboard, and launches .app bundles.
+// ARM64-only apps can't run on the x86_64 guest; nothing here translates them (see
+// src/orchard-arm64/README.md), and Orchard marks them on the Windows side instead.
+
+#import <Foundation/Foundation.h>
+#import <AppKit/AppKit.h>
+#import <CoreGraphics/CoreGraphics.h>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <stdint.h>
+#include <string.h>
+
+#define ORCHARD_MAGIC 0x57534D31u
+#define ORCHARD_PROTO_VERSION 1u
+
+#pragma pack(push, 1)
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t channel;
+    uint16_t type;
+    uint16_t flags;
+    uint32_t seq;
+    uint32_t payload_size;
+} OrchardFrameHeader;
+
+typedef struct {
+    uint64_t window_id;
+    uint64_t parent_window_id;
+    uint32_t pid;
+    uint32_t style_flags;
+    int32_t x, y, width, height;
+    float scale_factor;
+    uint8_t visible;
+    uint8_t focused;
+    uint16_t title_len;
+} OrchardWindowDescriptor;
+
+typedef struct {
+    uint64_t window_id;
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride;
+    uint32_t pixel_format; // 0 = BGRA8888
+    uint32_t dirty_x, dirty_y, dirty_w, dirty_h;
+    uint64_t iosurface_id;
+    uint64_t timestamp_us;
+} OrchardWindowFrameHeader;
+
+typedef struct {
+    uint64_t window_id;
+    uint32_t vk_code;
+    uint32_t mac_keycode;
+    uint32_t modifiers;
+    uint8_t pressed;
+    uint8_t repeat;
+    uint16_t reserved;
+} OrchardInputKeyEvent;
+
+typedef struct {
+    uint64_t window_id;
+    int32_t x, y;
+    uint32_t modifiers;
+} OrchardInputMouseMoveEvent;
+
+typedef struct {
+    uint64_t window_id;
+    int32_t x, y;
+    uint8_t button;
+    uint8_t pressed;
+    uint16_t clicks;
+    uint32_t modifiers;
+} OrchardInputMouseButtonEvent;
+#pragma pack(pop)
+
+static uint32_t g_seq = 1;
+
+static BOOL send_all(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    while (len > 0) {
+        ssize_t n = send(fd, p, len, 0);
+        if (n <= 0) return NO;
+        p += n;
+        len -= (size_t)n;
+    }
+    return YES;
+}
+
+static BOOL send_frame(int fd, uint16_t channel, uint16_t type, const void *payload, uint32_t size) {
+    OrchardFrameHeader hdr = {
+        .magic = ORCHARD_MAGIC,
+        .version = ORCHARD_PROTO_VERSION,
+        .channel = channel,
+        .type = type,
+        .flags = 0,
+        .seq = g_seq++,
+        .payload_size = size
+    };
+    if (!send_all(fd, &hdr, sizeof(hdr))) return NO;
+    if (size > 0 && payload) {
+        return send_all(fd, payload, size);
+    }
+    return YES;
+}
+
+static void inject_key_event(const OrchardInputKeyEvent *ev) {
+    if (ev->mac_keycode == 0xFF) return;
+    CGEventRef keyEv = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)ev->mac_keycode, ev->pressed != 0);
+    if (!keyEv) return;
+    CGEventFlags flags = 0;
+    if (ev->modifiers & (1u << 0)) flags |= kCGEventFlagMaskShift;
+    if (ev->modifiers & (1u << 1)) flags |= kCGEventFlagMaskControl;
+    if (ev->modifiers & (1u << 2)) flags |= kCGEventFlagMaskAlternate;
+    if (ev->modifiers & (1u << 3)) flags |= kCGEventFlagMaskCommand;
+    CGEventSetFlags(keyEv, flags);
+    CGEventPost(kCGHIDEventTap, keyEv);
+    CFRelease(keyEv);
+}
+
+static void inject_mouse_button(const OrchardInputMouseButtonEvent *ev) {
+    CGPoint pt = CGPointMake(ev->x, ev->y);
+    CGEventType type = kCGEventLeftMouseDown;
+    CGMouseButton btn = kCGMouseButtonLeft;
+    if (ev->button == 0) {
+        type = ev->pressed ? kCGEventLeftMouseDown : kCGEventLeftMouseUp;
+        btn = kCGMouseButtonLeft;
+    } else if (ev->button == 1) {
+        type = ev->pressed ? kCGEventRightMouseDown : kCGEventRightMouseUp;
+        btn = kCGMouseButtonRight;
+    } else {
+        type = ev->pressed ? kCGEventOtherMouseDown : kCGEventOtherMouseUp;
+        btn = kCGMouseButtonCenter;
+    }
+    CGEventRef mEv = CGEventCreateMouseEvent(NULL, type, pt, btn);
+    if (mEv) {
+        CGEventPost(kCGHIDEventTap, mEv);
+        CFRelease(mEv);
+    }
+}
+
+static void sync_visible_windows(int fd) {
+    CFArrayRef list = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID
+    );
+    if (!list) return;
+
+    CFIndex count = CFArrayGetCount(list);
+    for (CFIndex i = 0; i < count; i++) {
+        NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(list, i);
+        NSNumber *layer = info[(id)kCGWindowLayer];
+        if (layer && layer.intValue != 0) continue; // Only normal application windows
+
+        NSString *owner = info[(id)kCGWindowOwnerName] ?: @"";
+        if ([owner isEqualToString:@"Window Server"] || [owner isEqualToString:@"Dock"]) continue;
+
+        uint64_t wid = [info[(id)kCGWindowNumber] unsignedLongLongValue];
+        uint32_t pid = [info[(id)kCGWindowOwnerPID] unsignedIntValue];
+        NSString *name = info[(id)kCGWindowName] ?: owner;
+        NSDictionary *boundsDict = info[(id)kCGWindowBounds];
+        CGRect rect = CGRectZero;
+        if (boundsDict) CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &rect);
+        if (rect.size.width < 16 || rect.size.height < 16) continue;
+
+        const char *titleUtf8 = name.UTF8String ?: "";
+        uint16_t titleLen = (uint16_t)strnlen(titleUtf8, 512);
+
+        OrchardWindowDescriptor desc = {0};
+        desc.window_id = wid;
+        desc.pid = pid;
+        desc.style_flags = 0x7; // resizable, closable, minimizable
+        desc.x = (int32_t)rect.origin.x;
+        desc.y = (int32_t)rect.origin.y;
+        desc.width = (int32_t)rect.size.width;
+        desc.height = (int32_t)rect.size.height;
+        desc.scale_factor = 1.0f;
+        desc.visible = 1;
+        desc.title_len = titleLen;
+
+        NSMutableData *buf = [NSMutableData dataWithCapacity:sizeof(desc) + titleLen];
+        [buf appendBytes:&desc length:sizeof(desc)];
+        if (titleLen > 0) [buf appendBytes:titleUtf8 length:titleLen];
+        send_frame(fd, 2 /* Window */, 0x0102 /* WindowUpdated */, buf.bytes, (uint32_t)buf.length);
+
+        // Capture per-window image as BGRA32 (zero-desktop-chrome, rootless)
+        CGImageRef img = CGWindowListCreateImage(
+            CGRectNull,
+            kCGWindowListOptionIncludingWindow,
+            (CGWindowID)wid,
+            kCGWindowImageBoundsIgnoreFraming | kCGWindowImageNominalResolution
+        );
+        if (img) {
+            uint32_t w = (uint32_t)CGImageGetWidth(img);
+            uint32_t h = (uint32_t)CGImageGetHeight(img);
+            uint32_t stride = w * 4;
+            if (w > 0 && h > 0 && (size_t)stride * h <= 32 * 1024 * 1024) {
+                NSMutableData *frameData = [NSMutableData dataWithLength:sizeof(OrchardWindowFrameHeader) + (size_t)stride * h];
+                OrchardWindowFrameHeader *fh = (OrchardWindowFrameHeader *)frameData.mutableBytes;
+                fh->window_id = wid;
+                fh->width = w;
+                fh->height = h;
+                fh->stride = stride;
+                fh->pixel_format = 0; // BGRA8888
+                fh->dirty_w = w;
+                fh->dirty_h = h;
+
+                uint8_t *pixels = (uint8_t *)frameData.mutableBytes + sizeof(OrchardWindowFrameHeader);
+                CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+                CGContextRef ctx = CGBitmapContextCreate(
+                    pixels, w, h, 8, stride, cs,
+                    kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst
+                );
+                if (ctx) {
+                    CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), img);
+                    CGContextRelease(ctx);
+                    send_frame(fd, 2, 0x0103 /* WindowFrame */, frameData.bytes, (uint32_t)frameData.length);
+                }
+                CGColorSpaceRelease(cs);
+            }
+            CGImageRelease(img);
+        }
+    }
+    CFRelease(list);
+}
+
+int main(int argc, const char *argv[]) {
+    @autoreleasepool {
+        int port = 4445;
+        if (argc >= 2) port = atoi(argv[1]);
+
+        int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+        int opt = 1;
+        setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+        struct sockaddr_in addr = {0};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = INADDR_ANY;
+        addr.sin_port = htons((uint16_t)port);
+
+        if (bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(listen_fd, 4) != 0) {
+            NSLog(@"[orchard-guest-agent] Failed to bind port %d", port);
+            return 1;
+        }
+        NSLog(@"[orchard-guest-agent] Listening on port %d for Windows Orchard host...", port);
+
+        while (1) {
+            int client = accept(listen_fd, NULL, NULL);
+            if (client < 0) continue;
+            NSLog(@"[orchard-guest-agent] Host connected.");
+
+            NSInteger lastPasteboardCount = [NSPasteboard generalPasteboard].changeCount;
+            while (1) {
+                @autoreleasepool {
+                    sync_visible_windows(client);
+
+                    // Sync macOS clipboard -> Windows host
+                    NSPasteboard *pb = [NSPasteboard generalPasteboard];
+                    if (pb.changeCount != lastPasteboardCount) {
+                        lastPasteboardCount = pb.changeCount;
+                        NSString *str = [pb stringForType:NSPasteboardTypeString];
+                        if (str) {
+                            const char *utf8 = str.UTF8String;
+                            send_frame(client, 3 /* Clipboard */, 0x0201 /* ClipboardData */,
+                                       utf8, (uint32_t)strlen(utf8));
+                        }
+                    }
+
+                    // Non-blocking poll for incoming host input events
+                    fd_set rfds;
+                    FD_ZERO(&rfds);
+                    FD_SET(client, &rfds);
+                    struct timeval tv = {0, 16000}; // ~60 Hz pacing
+                    if (select(client + 1, &rfds, NULL, NULL, &tv) > 0) {
+                        OrchardFrameHeader hdr;
+                        ssize_t r = recv(client, &hdr, sizeof(hdr), MSG_WAITALL);
+                        if (r <= 0) break;
+                        if (hdr.magic == ORCHARD_MAGIC && hdr.payload_size <= 65536) {
+                            uint8_t *payload = hdr.payload_size ? malloc(hdr.payload_size) : NULL;
+                            if (payload && recv(client, payload, hdr.payload_size, MSG_WAITALL) <= 0) {
+                                free(payload);
+                                break;
+                            }
+                            if (hdr.type == 0x0120 && hdr.payload_size == sizeof(OrchardInputKeyEvent)) {
+                                inject_key_event((const OrchardInputKeyEvent *)payload);
+                            } else if (hdr.type == 0x0122 && hdr.payload_size == sizeof(OrchardInputMouseButtonEvent)) {
+                                inject_mouse_button((const OrchardInputMouseButtonEvent *)payload);
+                            } else if (hdr.type == 0x0010 && hdr.payload_size > 0) {
+                                // LaunchApp: open genuine macOS .app bundle via NSWorkspace / open
+                                NSString *appPath = [[NSString alloc] initWithBytes:payload length:hdr.payload_size encoding:NSUTF8StringEncoding];
+                                if (appPath.length > 0) {
+                                    NSURL *url = [NSURL fileURLWithPath:appPath];
+                                    [[NSWorkspace sharedWorkspace] openApplicationAtURL:url
+                                                                          configuration:[NSWorkspaceOpenConfiguration configuration]
+                                                                      completionHandler:nil];
+                                }
+                            }
+                            free(payload);
+                        }
+                    }
+                }
+            }
+            close(client);
+            NSLog(@"[orchard-guest-agent] Host disconnected.");
+        }
+    }
+    return 0;
+}

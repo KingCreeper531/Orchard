@@ -1,22 +1,22 @@
-# WSM release packager.
+# Orchard release packager.
 #
-# Builds dist\WSM-<ver>-win64\ (and a .zip of it): everything a clean Windows PC needs to set up
+# Builds dist\Orchard-<ver>-win64\ (and a .zip of it): everything a clean Windows PC needs to set up
 # the macOS runtime and run Mac apps, and nothing from this machine (no runtime disk, no apps
 # list, no browser cache, no keys). macOS itself is never shipped: setup downloads it from Apple
 # on the user's PC.
 #
 # Layout (paths the code resolves relative to the install root):
-#   bin\                      wsm.exe, wsmd.exe, WsmManager.exe, wsmlaunch.exe
-#   ui\                       the WSM library and setup wizard
-#   src\wsm-guest\...         scripts WSM copies into macOS (install, trim, shrink, first boot)
+#   bin\                      orchard.exe, orchardd.exe, OrchardManager.exe, orchardlaunch.exe
+#   ui\                       the Orchard library and setup wizard
+#   src\orchard-guest\...         scripts Orchard copies into macOS (install, trim, shrink, first boot)
 #   cache\cargo\bin\          reims-ctl.exe + reims-util.exe (runtime owner, OpenCore builder)
 #   runtime\reims-ctl\qemu\current\   QEMU with reims-vgpu, x86-64 only, debug info stripped
 #   runtime\reims-ctl\prebuilt\       the GPU option ROM and macOS GPU kexts
 #   runtime\metal-compat\             software Metal for cards below Vulkan 1.3 (Mesa lavapipe + Orchard's layer)
 #   licenses\
 #
-# -FromInstall <WSM folder> takes the runtime parts (reims-ctl, QEMU, GPU files, QEMU patch notes)
-# from an installed WSM instead of a full build tree, so WSM programs built with build.ps1 can be
+# -FromInstall <Orchard folder> takes the runtime parts (reims-ctl, QEMU, GPU files, QEMU patch notes)
+# from an installed Orchard instead of a full build tree, so Orchard programs built with build.ps1 can be
 # packaged without building QEMU. Only those folders are read; never macOS, apps or settings.
 param([string]$Version = "", [switch]$NoZip, [string]$BinDir = "", [string]$QemuDir = "", [string]$FromInstall = "", [string]$MesaDir = "")
 
@@ -24,28 +24,28 @@ $ErrorActionPreference = 'Stop'
 $root  = Split-Path -Parent $PSScriptRoot
 if (-not $Version) {
     # The version the programs report.
-    $hpp = Get-Content -Raw (Join-Path $root 'src\wsm-runtime\include\wsm\version.hpp')
-    if ($hpp -notmatch 'kWsmVersion\s*=\s*"([^"]+)"') { throw 'kWsmVersion not found in version.hpp' }
+    $hpp = Get-Content -Raw (Join-Path $root 'src\orchard-runtime\include\orchard\version.hpp')
+    if ($hpp -notmatch 'kOrchardVersion\s*=\s*"([^"]+)"') { throw 'kOrchardVersion not found in version.hpp' }
     $Version = $Matches[1]
 }
 $runtimeRoot = $root
 if ($FromInstall) {
     $runtimeRoot = (Get-Item -LiteralPath $FromInstall).FullName
     if (-not (Test-Path -LiteralPath (Join-Path $runtimeRoot 'cache\cargo\bin\reims-ctl.exe'))) {
-        throw "$runtimeRoot is not a WSM installation (cache\cargo\bin\reims-ctl.exe is missing)"
+        throw "$runtimeRoot is not a Orchard installation (cache\cargo\bin\reims-ctl.exe is missing)"
     }
 }
 if ($Version -notmatch '^[0-9A-Za-z][0-9A-Za-z._-]*$') { throw 'Invalid package version' }
-$stage = Join-Path $root "dist\WSM-$Version-win64"
-$zip   = Join-Path $root "dist\WSM-$Version-win64.zip"
+$stage = Join-Path $root "dist\Orchard-$Version-win64"
+$zip   = Join-Path $root "dist\Orchard-$Version-win64.zip"
 $strip = Join-Path $root "toolchains\msys64\clang64\bin\llvm-strip.exe"
 if (-not $BinDir) {
     # Where build.ps1 puts this checkout's build (the same rule: a deep checkout builds under
     # %LOCALAPPDATA%), and only if that build really is of this checkout.
     $buildDir = Join-Path $root 'build\native'
-    if ($buildDir.Length -gt 110) { $buildDir = Join-Path $env:LOCALAPPDATA 'WSM-build\native' }
+    if ($buildDir.Length -gt 110) { $buildDir = Join-Path $env:LOCALAPPDATA 'Orchard-build\native' }
     $BinDir = Join-Path $buildDir 'bin\Release'
-    if (-not (Test-Path -LiteralPath (Join-Path $BinDir 'wsmd.exe'))) { throw "No build in ${BinDir}: run .\build.ps1 first, or pass -BinDir" }
+    if (-not (Test-Path -LiteralPath (Join-Path $BinDir 'orchardd.exe'))) { throw "No build in ${BinDir}: run .\build.ps1 first, or pass -BinDir" }
     $cache = Join-Path $buildDir 'CMakeCache.txt'
     $source = if (Test-Path -LiteralPath $cache) { (Select-String -LiteralPath $cache -Pattern '^CMAKE_HOME_DIRECTORY:INTERNAL=(.*)$').Matches.Groups[1].Value } else { '' }
     if (-not $source -or [IO.Path]::GetFullPath($source.Replace('/', '\')).TrimEnd('\') -ne [IO.Path]::GetFullPath($root).TrimEnd('\')) {
@@ -68,15 +68,15 @@ if (-not [IO.Path]::GetFullPath($stage).StartsWith($distRoot, [StringComparison]
 if (Test-Path $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path "$stage\bin", "$stage\ui", "$stage\licenses" | Out-Null
 
-# 1. WSM itself.
-foreach ($exe in 'wsm.exe', 'wsmd.exe', 'WsmManager.exe', 'wsmlaunch.exe') {
+# 1. Orchard itself.
+foreach ($exe in 'orchard.exe', 'orchardd.exe', 'OrchardManager.exe', 'orchardlaunch.exe') {
     $p = Join-Path $BinDir $exe
     if (-not (Test-Path $p)) { throw "missing $exe - build first (cmake --build build\native)" }
     Copy-Item $p "$stage\bin\" -Force
 }
-Copy-Dir (Join-Path $root 'src\wsm-manager') "$stage\ui"
+Copy-Dir (Join-Path $root 'src\orchard-manager') "$stage\ui"
 foreach ($d in 'agent', 'provision') {
-    Copy-Dir (Join-Path $root "src\wsm-guest\$d") "$stage\src\wsm-guest\$d"
+    Copy-Dir (Join-Path $root "src\orchard-guest\$d") "$stage\src\orchard-guest\$d"
 }
 
 # 2. The runtime owner.
@@ -102,7 +102,7 @@ foreach ($asset in 'share\kvmvapic.bin', 'share\efi-virtio.rom') {
     $p = Join-Path "$stage\runtime\reims-ctl\qemu\current" $asset
     if (-not (Test-Path $p -PathType Leaf)) { throw "missing required QEMU runtime asset in package: $asset" }
 }
-# The QEMU build must carry WSM's WHPX fixes (nested-virtualization fallback, startup IPIs for
+# The QEMU build must carry Orchard's WHPX fixes (nested-virtualization fallback, startup IPIs for
 # the extra vCPUs). 0.2.5 was packaged from an older build without them and failed with
 # "WHPX: Failed to create a virtual processor" on some PCs (issue #138).
 $qexe = [System.IO.File]::ReadAllBytes("$stage\runtime\reims-ctl\qemu\current\bin\qemu-system-x86_64.exe")

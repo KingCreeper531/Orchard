@@ -19,7 +19,7 @@ body:
   - type: input
     id: version
     attributes:
-      label: WSM version and download source
+      label: Orchard version and download source
       placeholder: "Example: 0.2.5, GitHub release installer"
     validations:
       required: true
@@ -37,7 +37,7 @@ body:
       options:
         - Fresh macOS setup
         - Retry or resume after a failed setup
-        - Upgrade of an existing WSM installation
+        - Upgrade of an existing Orchard installation
         - Other or unsure
     validations:
       required: true
@@ -59,7 +59,7 @@ body:
     id: provision
     attributes:
       label: provision.log
-      description: Attach <WSM root>/logs/provision.log, paste relevant text, or explain why the log is unavailable. Do not just paste a screenshot of the progress percentage.
+      description: Attach <Orchard root>/logs/provision.log, paste relevant text, or explain why the log is unavailable. Do not just paste a screenshot of the progress percentage.
     validations:
       required: true
   - type: textarea
@@ -72,5 +72,5 @@ body:
   - type: textarea
     id: diagnostics
     attributes:
-      label: Additional WSM diagnostic report or screenshots
-      description: Attach WSM-diagnostics-*.txt and related images if available. Review private information first.
+      label: Additional Orchard diagnostic report or screenshots
+      description: Attach Orchard-diagnostics-*.txt and related images if available. Review private information first.

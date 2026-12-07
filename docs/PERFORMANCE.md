@@ -1,4 +1,4 @@
-# WSM performance
+# Orchard performance
 
 ## 0.2.6 responsiveness
 
@@ -34,7 +34,7 @@ A complete initial setup on an SSD-equipped, hardware-accelerated x64 PC is
 estimated at 40–60 minutes including the download, with substantial variation.
 The earlier 0.2.5 comparison on a slower test PC was 82 minutes versus 139.
 
-Windows on ARM64 uses Windows x64 emulation for WSM and QEMU TCG software CPU
+Windows on ARM64 uses Windows x64 emulation for Orchard and QEMU TCG software CPU
 emulation for the x86-64 macOS guest. Setup and CPU-heavy workloads can be several
 times slower. The x64 measurements above should not be treated as ARM64 timings.
 Physical AMD/ARM64 validation coverage remains limited; diagnostic reports help

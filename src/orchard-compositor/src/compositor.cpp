@@ -1,0 +1,1369 @@
+#include "orchard/compositor.hpp"
+#include "orchard/file_drag.hpp"
+#include "orchard/window_viewport.hpp"
+
+#include <windows.h>
+#include <windowsx.h>
+#include <shellapi.h>
+#include <d3d11.h>
+#include <dxgi1_3.h>
+#include <dcomp.h>
+#include <dwmapi.h>
+#include <shobjidl.h>
+#include <shlobj.h>
+#include <propkey.h>
+#include <propvarutil.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <thread>
+
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "dcomp.lib")
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "propsys.lib")
+#pragma comment(lib, "ole32.lib")
+
+namespace orchard::compositor {
+
+using Microsoft::WRL::ComPtr;
+
+namespace {
+
+constexpr UINT WM_ORCHARD_CREATE_OR_UPDATE = WM_APP + 1;
+constexpr UINT WM_ORCHARD_DESTROY          = WM_APP + 2;
+constexpr UINT WM_ORCHARD_QUIT             = WM_APP + 3;
+constexpr UINT WM_ORCHARD_RESCALE          = WM_APP + 4;   // UI scale changed: re-place every window
+constexpr UINT WM_ORCHARD_FULLSCREEN       = WM_APP + 5;   // wParam window id, lParam 1 = on (set_fullscreen)
+constexpr UINT WM_ORCHARD_DRAG_OUT         = WM_APP + 6;   // lParam DragOutPayload* (begin_file_drag)
+
+struct DragOutPayload {
+    uint64_t window_id = 0;
+    std::vector<std::wstring> paths;
+    std::function<bool()> start;
+    std::function<void(bool, bool)> done;
+};
+
+std::wstring utf8_to_wide(const std::string& s) {
+    if (s.empty()) return {};
+    int len = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    if (len <= 0) return {};
+    std::wstring out(static_cast<size_t>(len), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), len);
+    return out;
+}
+
+uint32_t current_modifiers() {
+    uint32_t m = 0;
+    if (GetKeyState(VK_SHIFT) & 0x8000)   m |= 1u << 0;
+    if (GetKeyState(VK_CONTROL) & 0x8000) m |= 1u << 1;
+    if (GetKeyState(VK_MENU) & 0x8000)    m |= 1u << 2;
+    if ((GetKeyState(VK_LWIN) & 0x8000) || (GetKeyState(VK_RWIN) & 0x8000)) m |= 1u << 3;
+    return m;
+}
+
+struct WindowEntry {
+    uint64_t window_id = 0;
+    uint32_t pid = 0;
+    std::string title;
+    proto::WindowRect bounds{};
+    bool visible = true;
+    bool focused = false;
+    bool in_move = false;        // the user is dragging/sizing it (Windows modal move loop)
+    int sizing_edge = 0;         // WMSZ_* while the user drags an edge, else 0
+    bool anchor_right = false;   // left-edge drag: content stays aligned to the right edge
+    bool fullscreen = false;
+    bool applying = false;       // SetWindowPos from the runtime's own geometry (not a Windows resize)
+    bool suppress_escape_release = false;
+    bool menu = false;
+    bool fit = false;            // kStyleScaleToFit: the Mac desktop window
+    RECT restored_rect{};
+    LONG_PTR restored_style = 0;
+    uint64_t frames_presented = 0;
+
+    HWND hwnd = nullptr;
+    ComPtr<IDXGISwapChain1> swap_chain;
+    ComPtr<IDCompositionTarget> dcomp_target;
+    ComPtr<IDCompositionVisual> dcomp_visual;
+    ComPtr<IDCompositionVisual> root_visual;
+    ComPtr<IDCompositionVisual> background_visual;
+    ComPtr<IDCompositionSurface> background_surface;
+    uint32_t surface_w = 0;
+    uint32_t surface_h = 0;
+};
+
+struct CreateUpdatePayload {
+    proto::WindowDescriptor desc;
+    std::string title;
+};
+
+} // namespace
+
+uint32_t vk_to_mac_keycode(uint32_t vk) noexcept {
+    switch (vk) {
+        case 'A': return 0x00; case 'S': return 0x01; case 'D': return 0x02; case 'F': return 0x03;
+        case 'H': return 0x04; case 'G': return 0x05; case 'Z': return 0x06; case 'X': return 0x07;
+        case 'C': return 0x08; case 'V': return 0x09; case 'B': return 0x0B; case 'Q': return 0x0C;
+        case 'W': return 0x0D; case 'E': return 0x0E; case 'R': return 0x0F; case 'Y': return 0x10;
+        case 'T': return 0x11; case '1': return 0x12; case '2': return 0x13; case '3': return 0x14;
+        case '4': return 0x15; case '6': return 0x16; case '5': return 0x17; case '9': return 0x19;
+        case '7': return 0x1A; case '8': return 0x1C; case '0': return 0x1D; case 'O': return 0x1F;
+        case 'U': return 0x20; case 'I': return 0x22; case 'P': return 0x23; case 'L': return 0x25;
+        case 'J': return 0x26; case 'K': return 0x28; case 'N': return 0x2D; case 'M': return 0x2E;
+        case VK_RETURN: return 0x24;
+        case VK_TAB:    return 0x30;
+        case VK_SPACE:  return 0x31;
+        case VK_BACK:   return 0x33;
+        case VK_ESCAPE: return 0x35;
+        case VK_LWIN:   return 0x37; // Command
+        case VK_SHIFT:
+        case VK_LSHIFT: return 0x38;
+        case VK_MENU:
+        case VK_LMENU:  return 0x3A; // Option
+        case VK_CONTROL:
+        case VK_LCONTROL: return 0x3B;
+        case VK_LEFT:   return 0x7B;
+        case VK_RIGHT:  return 0x7C;
+        case VK_DOWN:   return 0x7D;
+        case VK_UP:     return 0x7E;
+        case VK_DELETE: return 0x75;
+        default:        return 0xFF;
+    }
+}
+
+struct RootlessCompositor::Impl {
+    InputCallbacks callbacks;
+    std::atomic<bool> running{false};
+    std::thread pump_thread;
+    DWORD pump_thread_id = 0;
+    HWND control_hwnd = nullptr;
+
+    ComPtr<ID3D11Device> d3d_device;
+    ComPtr<ID3D11DeviceContext> d3d_context;
+    ComPtr<IDXGIFactory2> dxgi_factory;
+    ComPtr<IDCompositionDevice> dcomp_device;
+    std::string adapter_name;
+
+    mutable std::recursive_mutex mutex;
+    std::atomic<float> ui_scale{1.0f};     // runtime points -> Windows pixels (requested)
+    std::atomic<float> drawn_scale{1.0f};  // the scale the open windows are laid out with
+    std::atomic<float> frame_density{1.0f}; // frame pixels per runtime point
+    std::atomic<int> fs_area_w{0}, fs_area_h{0}; // runtime screen below its menu bar, points (0 = not known)
+    std::unordered_map<uint64_t, std::unique_ptr<WindowEntry>> windows;
+    std::unordered_map<HWND, uint64_t> hwnd_to_id;
+    // Drag out (window thread only): the window on_drag_exit was sent for during this press, and
+    // whether our own OLE drag runs (its drops on our windows are ignored).
+    uint64_t drag_exit_sent = 0;
+    bool own_drag = false;
+    bool ole_ready = false;
+    // What the last drag out offered and when it ended: OLE hands a drop on a DragAcceptFiles
+    // window over as a posted WM_DROPFILES, which can arrive after SHDoDragDrop has returned.
+    std::vector<std::wstring> last_drag_paths;
+    ULONGLONG last_drag_end = 0;
+
+    bool from_own_drag(const std::vector<std::wstring>& dropped) const {
+        return own_drag || (last_drag_end && drop_is_own_drag(dropped, last_drag_paths, GetTickCount64() - last_drag_end));
+    }
+
+    bool over_orchard_window(POINT screen) {
+        HWND h = WindowFromPoint(screen);
+        HWND root = h ? GetAncestor(h, GA_ROOT) : nullptr;
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        return root && hwnd_to_id.count(root) != 0;
+    }
+
+    void run_drag_out(DragOutPayload& p) {
+        bool started = false, dropped = false;
+        HWND source = nullptr;
+        {
+            std::lock_guard<std::recursive_mutex> lock(mutex);
+            if (auto it = windows.find(p.window_id); it != windows.end()) source = it->second->hwnd;
+        }
+        POINT cursor{};
+        GetCursorPos(&cursor);
+        const int vk = GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;
+        if (!ole_ready) ole_ready = SUCCEEDED(OleInitialize(nullptr));   // once, on this thread; never undone
+        ComPtr<IDataObject> data;
+        if (source && ole_ready && !own_drag && (GetAsyncKeyState(vk) & 0x8000) && !over_orchard_window(cursor) &&
+            SUCCEEDED(create_file_data_object(p.paths, &data)) && (!p.start || p.start())) {
+            started = true;
+            own_drag = true;
+            DWORD effect = DROPEFFECT_NONE;
+            // The shell's default drop source (Escape cancels, release drops) and drag image.
+            const HRESULT hr = SHDoDragDrop(source, data.Get(), nullptr, DROPEFFECT_COPY, &effect);
+            own_drag = false;
+            last_drag_paths = p.paths;
+            last_drag_end = GetTickCount64();
+            dropped = hr == DRAGDROP_S_DROP && effect != DROPEFFECT_NONE;
+        }
+        if (p.done) p.done(started, dropped);
+    }
+
+    bool init_d3d_and_dcomp(std::string& err) {
+        UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
+        D3D_FEATURE_LEVEL achieved{};
+
+        HRESULT hr = D3D11CreateDevice(
+            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
+            levels, 2, D3D11_SDK_VERSION,
+            &d3d_device, &achieved, &d3d_context
+        );
+        if (FAILED(hr)) {
+            err = "D3D11CreateDevice failed";
+            return false;
+        }
+
+        ComPtr<ID3D10Multithread> mt;
+        if (SUCCEEDED(d3d_device.As(&mt))) {
+            mt->SetMultithreadProtected(TRUE);
+        }
+
+        ComPtr<IDXGIDevice> dxgi_device;
+        hr = d3d_device.As(&dxgi_device);
+        if (FAILED(hr)) {
+            err = "QueryInterface(IDXGIDevice) failed";
+            return false;
+        }
+
+        ComPtr<IDXGIAdapter> adapter;
+        if (SUCCEEDED(dxgi_device->GetAdapter(&adapter))) {
+            DXGI_ADAPTER_DESC desc{};
+            if (SUCCEEDED(adapter->GetDesc(&desc))) {
+                int len = WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, nullptr, 0, nullptr, nullptr);
+                if (len > 1) {
+                    adapter_name.resize(static_cast<size_t>(len - 1));
+                    WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, adapter_name.data(), len, nullptr, nullptr);
+                }
+            }
+            adapter->GetParent(IID_PPV_ARGS(&dxgi_factory));
+        }
+
+        if (!dxgi_factory) {
+            hr = CreateDXGIFactory2(0, IID_PPV_ARGS(&dxgi_factory));
+            if (FAILED(hr)) {
+                err = "CreateDXGIFactory2 failed";
+                return false;
+            }
+        }
+
+        hr = DCompositionCreateDevice(dxgi_device.Get(), IID_PPV_ARGS(&dcomp_device));
+        if (FAILED(hr)) {
+            err = "DCompositionCreateDevice failed";
+            return false;
+        }
+        return true;
+    }
+
+    // A fullscreen window's frame in its monitor and the runtime points it covers (pw x ph).
+    // Drawing, input and the placement of the app's other windows all come from here (#134):
+    // they used the frame's pixels, the window's bounds and the parent's bounds, and disagreed
+    // whenever the frame was stale (just toggled, still being resized in the runtime) or cut off.
+    WindowViewport fullscreen_view(const WindowEntry& entry, int client_w, int client_h, float& pw, float& ph) {
+        const float d = std::max(0.25f, frame_density.load());
+        pw = drawn_points(entry.bounds.width, entry.surface_w, d);
+        ph = drawn_points(entry.bounds.height, entry.surface_h, d);
+        const auto limit = fullscreen_target(client_w, client_h, drawn_scale.load(), fs_area_w.load(), fs_area_h.load());
+        return fullscreen_viewport(client_w, client_h, pw, ph, static_cast<float>(limit.width), static_cast<float>(limit.height));
+    }
+
+    // The fullscreen window of the app `entry` belongs to (not `entry` itself), if any. Its menus,
+    // sheets and panels are shown through that window's transform: placed by the UI scale they
+    // were offset from it and drawn at another size whenever the fullscreen scale differed.
+    const WindowEntry* fullscreen_parent(const WindowEntry& entry) const {
+        if (entry.fullscreen) return nullptr;
+        for (const auto& [id, parent] : windows)
+            if (parent.get() != &entry && parent->fullscreen && !parent->fit && parent->pid == entry.pid && parent->hwnd) return parent.get();
+        return nullptr;
+    }
+
+    // Pixels per runtime point a (not fullscreen) window is drawn with.
+    float entry_scale(const WindowEntry& entry) {
+        if (const WindowEntry* parent = fullscreen_parent(entry)) {
+            RECT client{}; GetClientRect(parent->hwnd, &client);
+            float pw = 0, ph = 0;
+            const float s = viewport_scale(fullscreen_view(*parent, client.right, client.bottom, pw, ph), pw);
+            if (s > 0) return s;
+        }
+        return drawn_scale.load();
+    }
+
+    // Where the frame is drawn in the client area. Fullscreen: see fullscreen_view. Otherwise at
+    // its runtime size x UI scale, never stretched: while an edge is dragged the Windows window
+    // runs ahead of the runtime's, and stretching showed squashed content (or, cut from a
+    // stale rectangle, a strip of the macOS desktop). Left-edge drags align it to the right.
+    WindowViewport frame_view(const WindowEntry& entry, int client_w, int client_h) {
+        const int sw = entry.surface_w ? static_cast<int>(entry.surface_w) : entry.bounds.width;
+        const int sh = entry.surface_h ? static_cast<int>(entry.surface_h) : entry.bounds.height;
+        if (entry.fit) return window_viewport(client_w, client_h, sw, sh, true);   // the Mac desktop, any size
+        if (entry.fullscreen) { float pw = 0, ph = 0; return fullscreen_view(entry, client_w, client_h, pw, ph); }
+        if (entry.bounds.width <= 0 || entry.bounds.height <= 0)
+            return window_viewport(client_w, client_h, sw, sh, false);
+        const float k = entry_scale(entry);
+        const float d = std::max(0.25f, frame_density.load());
+        // The frame at its true size (pixels / density x UI scale), top-left aligned; parts of
+        // the window outside the runtime's screen stay empty instead of stretching the rest.
+        WindowViewport v{0, 0, entry.bounds.width * k, entry.bounds.height * k};
+        if (entry.surface_w && entry.surface_h) {
+            v.width = std::min(v.width, entry.surface_w / d * k);
+            v.height = std::min(v.height, entry.surface_h / d * k);
+        }
+        if (entry.anchor_right) v.x = client_w - v.width;
+        return v;
+    }
+
+    void layout(WindowEntry& entry) {
+        if (!entry.dcomp_visual || !entry.surface_w || !entry.surface_h) return;
+        RECT client{}; GetClientRect(entry.hwnd, &client);
+        const auto view = frame_view(entry, client.right, client.bottom);
+        D2D_MATRIX_3X2_F transform{view.width / entry.surface_w, 0, 0, view.height / entry.surface_h, view.x, view.y};
+        entry.dcomp_visual->SetTransform(transform);
+        // Black behind a fitted frame (WS_EX_NOREDIRECTIONBITMAP: nothing would be see-through).
+        const bool letterbox = entry.fullscreen || entry.fit;
+        if (letterbox && !entry.background_visual) {
+            if (SUCCEEDED(dcomp_device->CreateSurface(1, 1, DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_ALPHA_MODE_PREMULTIPLIED, &entry.background_surface))) {
+                ComPtr<ID3D11Texture2D> texture; POINT offset{};
+                if (SUCCEEDED(entry.background_surface->BeginDraw(nullptr, IID_PPV_ARGS(&texture), &offset))) {
+                    const uint32_t black = 0xff000000;
+                    D3D11_BOX box{static_cast<UINT>(offset.x), static_cast<UINT>(offset.y), 0,
+                        static_cast<UINT>(offset.x + 1), static_cast<UINT>(offset.y + 1), 1};
+                    d3d_context->UpdateSubresource(texture.Get(), 0, &box, &black, 4, 0);
+                    entry.background_surface->EndDraw();
+                    if (SUCCEEDED(dcomp_device->CreateVisual(&entry.background_visual))) {
+                        entry.background_visual->SetContent(entry.background_surface.Get());
+                        entry.root_visual->AddVisual(entry.background_visual.Get(), FALSE, entry.dcomp_visual.Get());
+                    }
+                }
+            }
+        }
+        if (entry.background_visual) {
+            D2D_MATRIX_3X2_F background{static_cast<float>(client.right), 0, 0, static_cast<float>(client.bottom), 0, 0};
+            entry.background_visual->SetTransform(background);
+            entry.background_visual->SetContent(letterbox ? entry.background_surface.Get() : nullptr);
+        }
+        dcomp_device->Commit();
+    }
+
+    template<typename T> bool map_point(uint64_t wid, T& x, T& y) {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        auto it = windows.find(wid); if (it == windows.end()) return false;
+        auto& entry = *it->second;
+        RECT client{}; GetClientRect(entry.hwnd, &client);
+        int mx = static_cast<int>(x), my = static_cast<int>(y);
+        // Window-local runtime points: the view covers the drawn part of the window.
+        WindowViewport view;
+        int src_w = 1, src_h = 1;
+        if (entry.fit) {   // the Mac desktop: runtime screen points
+            view = frame_view(entry, client.right, client.bottom);
+            src_w = std::max(1, static_cast<int>(entry.bounds.width));
+            src_h = std::max(1, static_cast<int>(entry.bounds.height));
+        } else if (entry.fullscreen) {
+            float pw = 0, ph = 0;
+            view = fullscreen_view(entry, client.right, client.bottom, pw, ph);
+            src_w = std::max(1, static_cast<int>(std::lround(pw)));
+            src_h = std::max(1, static_cast<int>(std::lround(ph)));
+        } else {
+            view = frame_view(entry, client.right, client.bottom);
+            const float k = entry_scale(entry);
+            src_w = std::max(1, static_cast<int>(std::lround(view.width / k)));
+            src_h = std::max(1, static_cast<int>(std::lround(view.height / k)));
+        }
+        const bool inside = viewport_point(view, src_w, src_h, mx, my);
+        x = static_cast<T>(mx); y = static_cast<T>(my);
+        return inside;
+    }
+
+    RECT display_rect(const WindowEntry& entry) {
+        const float k = drawn_scale.load();
+        RECT result{std::lround(entry.bounds.x * k), std::lround(entry.bounds.y * k), 0, 0};
+        result.right = result.left + std::lround(entry.bounds.width * k);
+        result.bottom = result.top + std::lround(entry.bounds.height * k);
+        const WindowEntry* parent = fullscreen_parent(entry);
+        if (!parent) return result;
+        RECT client{}, screen{}; GetClientRect(parent->hwnd, &client); GetWindowRect(parent->hwnd, &screen);
+        float pw = 0, ph = 0;
+        const auto view = fullscreen_view(*parent, client.right, client.bottom, pw, ph);
+        const float scale = viewport_scale(view, pw);
+        if (scale <= 0) return result;
+        result.left = screen.left + static_cast<LONG>(view.x + (entry.bounds.x - parent->bounds.x) * scale);
+        result.top = screen.top + static_cast<LONG>(view.y + (entry.bounds.y - parent->bounds.y) * scale);
+        result.right = result.left + static_cast<LONG>(entry.bounds.width * scale);
+        result.bottom = result.top + static_cast<LONG>(entry.bounds.height * scale);
+        return result;
+    }
+
+    // The runtime makes the Mac window fill its screen while the Windows window is fullscreen
+    // and puts it back afterwards (#150): only then is the picture sharp and the right shape.
+    // Told outside the lock: the runtime answers by moving windows, which takes it again.
+    void toggle_fullscreen(uint64_t wid) {
+        bool now = false;
+        if (!toggle_fullscreen_locked(wid, now)) return;
+        if (callbacks.on_window_action) {
+            proto::WindowActionEvent ev{};
+            ev.window_id = wid;
+            ev.action = static_cast<uint32_t>(now ? proto::WindowActionKind::Maximize : proto::WindowActionKind::Restore);
+            callbacks.on_window_action(ev);
+        }
+    }
+
+    bool toggle_fullscreen_locked(uint64_t wid, bool& now) {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        auto it = windows.find(wid); if (it == windows.end() || it->second->menu) return false;
+        auto& entry = *it->second;
+        if (!entry.fullscreen) {
+            GetWindowRect(entry.hwnd, &entry.restored_rect);
+            entry.restored_style = GetWindowLongPtrW(entry.hwnd, GWL_STYLE);
+            MONITORINFO monitor{sizeof(monitor)};
+            if (!GetMonitorInfoW(MonitorFromWindow(entry.hwnd, MONITOR_DEFAULTTONEAREST), &monitor)) return false;
+            entry.fullscreen = true;
+            SetWindowLongPtrW(entry.hwnd, GWL_STYLE, (entry.restored_style & ~(WS_CAPTION | WS_THICKFRAME | WS_BORDER)) | WS_POPUP);
+            SetWindowPos(entry.hwnd, HWND_TOP, monitor.rcMonitor.left, monitor.rcMonitor.top,
+                monitor.rcMonitor.right - monitor.rcMonitor.left, monitor.rcMonitor.bottom - monitor.rcMonitor.top,
+                SWP_FRAMECHANGED | SWP_NOOWNERZORDER);
+        } else {
+            entry.fullscreen = false;
+            SetWindowLongPtrW(entry.hwnd, GWL_STYLE, entry.restored_style);
+            // The size it had before, not bounds x UI scale: the runtime still has the Mac window
+            // at its fullscreen size until it has been dragged back, and that made the window as
+            // big as the runtime's screen x UI scale (past the monitor's edges) meanwhile.
+            const RECT& r = entry.restored_rect;
+            SetWindowPos(entry.hwnd, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOOWNERZORDER);
+        }
+        layout(entry);
+        SetForegroundWindow(entry.hwnd);
+        place_followers(entry);
+        now = entry.fullscreen;
+        return true;
+    }
+
+    // The app's other windows follow its fullscreen window in or out (display_rect).
+    void place_followers(const WindowEntry& entry) {
+        for (auto& [id, child] : windows) {
+            if (child.get() == &entry || child->fullscreen || child->pid != entry.pid || !child->hwnd) continue;
+            const auto rect = display_rect(*child);
+            child->applying = true;   // not a size Windows chose (WM_SIZE)
+            SetWindowPos(child->hwnd, nullptr, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            child->applying = false;
+            layout(*child);
+        }
+    }
+
+    // A fullscreen window covers its monitor again after the monitor's resolution or scaling
+    // changed, or it went to another monitor (#134: it kept the old monitor's rectangle, too small
+    // or cut off). True if it changed: the runtime then sizes the Mac window for it again.
+    bool refit_fullscreen(WindowEntry& entry) {
+        if (!entry.fullscreen || !entry.hwnd || IsIconic(entry.hwnd) || !IsWindowVisible(entry.hwnd)) return false;
+        MONITORINFO monitor{sizeof(monitor)};
+        if (!GetMonitorInfoW(MonitorFromWindow(entry.hwnd, MONITOR_DEFAULTTONEAREST), &monitor)) return false;
+        RECT cur{}; GetWindowRect(entry.hwnd, &cur);
+        const RECT& m = monitor.rcMonitor;
+        if (EqualRect(&cur, &m)) { layout(entry); return false; }
+        SetWindowPos(entry.hwnd, nullptr, m.left, m.top, m.right - m.left, m.bottom - m.top,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        layout(entry);
+        place_followers(entry);
+        return true;
+    }
+
+    bool ensure_swapchain(WindowEntry& entry, uint32_t w, uint32_t h) {
+        if (w == 0) w = 1;
+        if (h == 0) h = 1;
+        if (entry.swap_chain && entry.surface_w == w && entry.surface_h == h) {
+            return true;
+        }
+        if (entry.swap_chain) {
+            HRESULT hr = entry.swap_chain->ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, 0);
+            if (SUCCEEDED(hr)) {
+                entry.surface_w = w;
+                entry.surface_h = h;
+                layout(entry);
+                return true;
+            }
+            entry.swap_chain.Reset();
+        }
+
+        DXGI_SWAP_CHAIN_DESC1 scd{};
+        scd.Width = w;
+        scd.Height = h;
+        scd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        scd.SampleDesc.Count = 1;
+        scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        scd.BufferCount = 2;
+        scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+        scd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+
+        HRESULT hr = dxgi_factory->CreateSwapChainForComposition(
+            d3d_device.Get(), &scd, nullptr, &entry.swap_chain
+        );
+        if (FAILED(hr)) return false;
+
+        if (!entry.dcomp_target) {
+            hr = dcomp_device->CreateTargetForHwnd(entry.hwnd, TRUE, &entry.dcomp_target);
+            if (FAILED(hr)) return false;
+        }
+        if (!entry.dcomp_visual) {
+            hr = dcomp_device->CreateVisual(&entry.dcomp_visual);
+            if (FAILED(hr)) return false;
+        }
+        entry.dcomp_visual->SetContent(entry.swap_chain.Get());
+        // Scaled windows (Settings > Mac app size, fullscreen): bilinear, not blocky pixels.
+        entry.dcomp_visual->SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR);
+        if (!entry.root_visual) {
+            if (FAILED(dcomp_device->CreateVisual(&entry.root_visual))) return false;
+            entry.root_visual->AddVisual(entry.dcomp_visual.Get(), TRUE, nullptr);
+        }
+        entry.dcomp_target->SetRoot(entry.root_visual.Get());
+        dcomp_device->Commit();
+
+        entry.surface_w = w;
+        entry.surface_h = h;
+        layout(entry);
+        return true;
+    }
+
+    static LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+        auto* self = reinterpret_cast<Impl*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (!self) return DefWindowProcW(hwnd, msg, wParam, lParam);
+
+        if (hwnd == self->control_hwnd) {
+            if (msg == WM_ORCHARD_CREATE_OR_UPDATE) {
+                std::unique_ptr<CreateUpdatePayload> p(reinterpret_cast<CreateUpdatePayload*>(lParam));
+                self->handle_create_or_update(p->desc, p->title);
+                return 0;
+            } else if (msg == WM_ORCHARD_DESTROY) {
+                uint64_t wid = static_cast<uint64_t>(wParam);
+                self->handle_destroy(wid);
+                return 0;
+            } else if (msg == WM_ORCHARD_QUIT) {
+                PostQuitMessage(0);
+                return 0;
+            } else if (msg == WM_ORCHARD_FULLSCREEN) {
+                bool differs = false;
+                { std::lock_guard<std::recursive_mutex> lock(self->mutex);
+                  auto it = self->windows.find(static_cast<uint64_t>(wParam));
+                  differs = it != self->windows.end() && !it->second->menu && it->second->hwnd &&
+                            it->second->fullscreen != (lParam != 0); }
+                if (differs) self->toggle_fullscreen(static_cast<uint64_t>(wParam));
+                return 0;
+            } else if (msg == WM_ORCHARD_DRAG_OUT) {
+                std::unique_ptr<DragOutPayload> p(reinterpret_cast<DragOutPayload*>(lParam));
+                self->run_drag_out(*p);
+                return 0;
+            } else if (msg == WM_ORCHARD_RESCALE) {
+                // Geometry only arrives when a window changes in the runtime: apply the new
+                // scale to the open windows now (size, drawing and input mapping together).
+                std::lock_guard<std::recursive_mutex> lock(self->mutex);
+                self->drawn_scale.store(self->ui_scale.load());
+                for (auto& [id, entry] : self->windows) {
+                    if (!entry->hwnd) continue;
+                    if (!entry->in_move && !entry->fullscreen) {
+                        const auto display = self->display_rect(*entry);
+                        SetWindowPos(entry->hwnd, nullptr, display.left, display.top, display.right - display.left,
+                                     display.bottom - display.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+                    }
+                    self->layout(*entry);
+                }
+                return 0;
+            }
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+
+        uint64_t wid = 0;
+        bool native_frame = false;   // the Mac desktop window with its Windows title bar
+        {
+            std::lock_guard<std::recursive_mutex> lock(self->mutex);
+            auto it = self->hwnd_to_id.find(hwnd);
+            if (it != self->hwnd_to_id.end()) {
+                wid = it->second;
+                if (auto w = self->windows.find(wid); w != self->windows.end()) native_frame = w->second->fit && !w->second->fullscreen;
+            }
+        }
+        if (wid == 0) return DefWindowProcW(hwnd, msg, wParam, lParam);
+        // Its title bar and frame are Windows' own (move, close, maximize, the window menu), not
+        // a Mac title bar drawn in the frame.
+        if (native_frame && msg >= WM_NCLBUTTONDOWN && msg <= WM_NCMBUTTONDBLCLK) return DefWindowProcW(hwnd, msg, wParam, lParam);
+
+        switch (msg) {
+            case WM_DROPFILES: {
+                HDROP drop = reinterpret_cast<HDROP>(wParam);
+                std::vector<std::wstring> paths;
+                const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+                for (UINT i = 0; i < count && i < 64; ++i) {
+                    const UINT len = DragQueryFileW(drop, i, nullptr, 0);
+                    std::wstring path(len, L'\0');
+                    if (len && DragQueryFileW(drop, i, path.data(), len + 1)) paths.push_back(path);
+                }
+                DragFinish(drop);
+                // Our own drag out, dropped back on a Mac window: nothing to do.
+                if (self->from_own_drag(paths)) return 0;
+                if (!paths.empty() && self->callbacks.on_files_dropped) self->callbacks.on_files_dropped(wid, paths);
+                return 0;
+            }
+            case WM_CLOSE:
+                if (self->callbacks.on_window_action) {
+                    proto::WindowActionEvent ev{};
+                    ev.window_id = wid;
+                    ev.action = static_cast<uint32_t>(proto::WindowActionKind::Close);
+                    self->callbacks.on_window_action(ev);
+                }
+                return 0;
+            case WM_SETFOCUS:
+            case WM_KILLFOCUS: {
+                bool focused = (msg == WM_SETFOCUS);
+                {
+                    std::lock_guard<std::recursive_mutex> lock(self->mutex);
+                    if (auto it = self->windows.find(wid); it != self->windows.end()) {
+                        it->second->focused = focused;
+                    }
+                }
+                if (focused && self->callbacks.on_window_action) {
+                    proto::WindowActionEvent ev{};
+                    ev.window_id = wid;
+                    ev.action = static_cast<uint32_t>(proto::WindowActionKind::Focus);
+                    self->callbacks.on_window_action(ev);
+                }
+                if (!focused && self->callbacks.on_focus_lost) {
+                    bool to_own = false;   // focus moving to another app window keeps keys held
+                    { std::lock_guard<std::recursive_mutex> lock(self->mutex);
+                      to_own = wParam && self->hwnd_to_id.count(reinterpret_cast<HWND>(wParam)) != 0; }
+                    if (!to_own) self->callbacks.on_focus_lost(wid);
+                }
+                break;
+            }
+            case WM_NCHITTEST:
+                if (self->callbacks.hit_caption && (GetWindowLongW(hwnd, GWL_STYLE) & WS_POPUP) &&
+                    !(GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE)) {
+                    POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                    ScreenToClient(hwnd, &pt);
+                    if (self->callbacks.on_resize) {
+                        // Resize band along the left, right and bottom edges (the top is the
+                        // title bar: a press there in macOS moves the window).
+                        std::lock_guard<std::recursive_mutex> lock(self->mutex);
+                        auto it = self->windows.find(wid);
+                        if (it != self->windows.end() && !it->second->menu && !it->second->fullscreen &&
+                            !self->fullscreen_parent(*it->second)) {
+                            RECT client{}; GetClientRect(hwnd, &client);
+                            const int band = std::max(5, static_cast<int>(std::lround(4 * self->drawn_scale.load())));
+                            const bool l = pt.x < band, r = pt.x >= client.right - band;
+                            const bool b = pt.y >= client.bottom - band && pt.y > 52;
+                            if (b && l) return HTBOTTOMLEFT;
+                            if (b && r) return HTBOTTOMRIGHT;
+                            if (b) return HTBOTTOM;
+                            if (pt.y > 52 && l) return HTLEFT;
+                            if (pt.y > 52 && r) return HTRIGHT;
+                        }
+                    }
+                    if (!self->map_point(wid, pt.x, pt.y)) return HTCLIENT;
+                    int ht = self->callbacks.hit_caption(wid, pt.x, pt.y);
+                    // Fullscreen, and its app's other windows on top of it: macOS moves them.
+                    { std::lock_guard<std::recursive_mutex> lock(self->mutex);
+                      const auto& e = *self->windows.at(wid);
+                      if ((e.fullscreen || self->fullscreen_parent(e)) && ht == HTCAPTION) return HTCLIENT; }
+                    return ht ? ht : HTCLIENT;
+                }
+                break;
+            case WM_NCLBUTTONDOWN:
+                if (wParam == HTMINBUTTON) { ShowWindow(hwnd, SW_MINIMIZE); return 0; }
+                if (wParam == HTMAXBUTTON) { self->toggle_fullscreen(wid); return 0; }
+                if (wParam == HTCLOSE) return 0;
+                if (wParam == HTLEFT || wParam == HTRIGHT || wParam == HTBOTTOM ||
+                    wParam == HTBOTTOMLEFT || wParam == HTBOTTOMRIGHT) {
+                    // A borderless popup has no sizing frame: start Windows' size loop for that
+                    // edge (SC_SIZE + WMSZ_*, which is the hit-test code minus 9).
+                    SendMessageW(hwnd, WM_SYSCOMMAND, SC_SIZE + (wParam - 9), lParam);
+                    return 0;
+                }
+                if (wParam == HTCAPTION && self->callbacks.on_mouse_button) {
+                    // The press goes to the app at once (a toolbar button reacts on press, not
+                    // after the release). Windows' drag detection then decides: the mouse moved
+                    // past the drag threshold -> release in the app, native Windows move
+                    // (instant); released in place -> the release goes to the app (a click).
+                    POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                    POINT cpt = pt;
+                    ScreenToClient(hwnd, &cpt);
+                    self->map_point(wid, cpt.x, cpt.y);
+                    proto::InputMouseButtonEvent ev{};
+                    ev.window_id = wid;
+                    ev.x = cpt.x;
+                    ev.y = cpt.y;
+                    ev.button = 0;
+                    ev.modifiers = current_modifiers();
+                    ev.pressed = 1;
+                    self->callbacks.on_mouse_button(ev);
+                    bool drag = DragDetect(hwnd, pt) != FALSE;
+                    ev.pressed = 0;
+                    self->callbacks.on_mouse_button(ev);
+                    if (drag && (GetAsyncKeyState(VK_LBUTTON) & 0x8000))
+                        return DefWindowProcW(hwnd, msg, wParam, lParam);   // still held: move the window
+                    return 0;
+                }
+                break;
+            case WM_NCRBUTTONDOWN: case WM_NCRBUTTONUP: case WM_NCRBUTTONDBLCLK:
+            case WM_NCMBUTTONDOWN: case WM_NCMBUTTONUP: case WM_NCMBUTTONDBLCLK:
+                if (self->callbacks.on_mouse_button) {
+                    POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                    ScreenToClient(hwnd, &pt);
+                    if (!self->map_point(wid, pt.x, pt.y)) return 0;
+                    proto::InputMouseButtonEvent ev{};
+                    ev.window_id = wid; ev.x = pt.x; ev.y = pt.y;
+                    ev.button = (msg == WM_NCRBUTTONDOWN || msg == WM_NCRBUTTONUP || msg == WM_NCRBUTTONDBLCLK) ? 1 : 2;
+                    ev.pressed = msg != WM_NCRBUTTONUP && msg != WM_NCMBUTTONUP;
+                    ev.clicks = (msg == WM_NCRBUTTONDBLCLK || msg == WM_NCMBUTTONDBLCLK) ? 2 : 1;
+                    ev.modifiers = current_modifiers();
+                    self->callbacks.on_mouse_button(ev);
+                }
+                return 0;
+            case WM_NCLBUTTONUP:
+                if (wParam == HTMINBUTTON || wParam == HTMAXBUTTON || wParam == HTCLOSE) return 0;
+                break;
+            case WM_NCLBUTTONDBLCLK:
+                // No Windows maximize (the guest owns the window's size). The second click of a
+                // double-click on the bar goes to the app, which then sees a double-click.
+                if (wParam == HTCAPTION && self->callbacks.on_mouse_button) {
+                    POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                    ScreenToClient(hwnd, &pt);
+                    self->map_point(wid, pt.x, pt.y);
+                    proto::InputMouseButtonEvent ev{};
+                    ev.window_id = wid;
+                    ev.x = pt.x;
+                    ev.y = pt.y;
+                    ev.modifiers = current_modifiers();
+                    ev.pressed = 1;
+                    self->callbacks.on_mouse_button(ev);
+                    ev.pressed = 0;
+                    self->callbacks.on_mouse_button(ev);
+                }
+                return 0;
+            case WM_ENTERSIZEMOVE:
+            case WM_EXITSIZEMOVE: {
+                // While the user drags, Windows owns the position: runtime updates must not
+                // move the window back under the mouse (that made drags stutter).
+                int ended_edge = 0; RECT last{};
+                {
+                    std::lock_guard<std::recursive_mutex> lock(self->mutex);
+                    if (auto it = self->windows.find(wid); it != self->windows.end()) {
+                        auto& e = *it->second;
+                        e.in_move = (msg == WM_ENTERSIZEMOVE);
+                        if (msg == WM_EXITSIZEMOVE && e.sizing_edge) {
+                            ended_edge = e.sizing_edge;
+                            e.sizing_edge = 0;
+                            GetWindowRect(hwnd, &last);
+                            // The next geometry update from the runtime (~100 ms) sets the final
+                            // size and place: the runtime may have refused the size (fixed-size
+                            // windows, minimum sizes). Snapping now would flash the old size.
+                        }
+                    }
+                }
+                if (ended_edge && self->callbacks.on_resize) {
+                    const float k = self->drawn_scale.load();
+                    self->callbacks.on_resize(wid, 2, ended_edge, std::lround(last.left / k), std::lround(last.top / k),
+                                              std::lround((last.right - last.left) / k), std::lround((last.bottom - last.top) / k));
+                }
+                break;
+            }
+            case WM_SIZING: {
+                if (!self->callbacks.on_resize) break;
+                const RECT* r = reinterpret_cast<const RECT*>(lParam);
+                const int edge = static_cast<int>(wParam);
+                int phase = 1;
+                {
+                    std::lock_guard<std::recursive_mutex> lock(self->mutex);
+                    auto it = self->windows.find(wid);
+                    if (it == self->windows.end() || it->second->menu || it->second->fullscreen || it->second->fit ||
+                        self->fullscreen_parent(*it->second)) break;
+                    auto& e = *it->second;
+                    if (!e.sizing_edge) { e.sizing_edge = edge; phase = 0; }
+                    e.anchor_right = edge == WMSZ_LEFT || edge == WMSZ_BOTTOMLEFT;
+                }
+                const float k = self->drawn_scale.load();
+                self->callbacks.on_resize(wid, phase, edge, std::lround(r->left / k), std::lround(r->top / k),
+                                          std::lround((r->right - r->left) / k), std::lround((r->bottom - r->top) / k));
+                break;
+            }
+            case WM_MOVE:
+                { std::lock_guard<std::recursive_mutex> lock(self->mutex);
+                  auto it = self->windows.find(wid);
+                  if (it != self->windows.end() && it->second->fullscreen) return 0; }
+                if (self->callbacks.on_window_action) {
+                    proto::WindowActionEvent ev{};
+                    ev.window_id = wid;
+                    ev.action = static_cast<uint32_t>(proto::WindowActionKind::Move);
+                    const float k = self->drawn_scale.load();
+                    ev.arg1 = std::lround(static_cast<short>(LOWORD(lParam)) / k);
+                    ev.arg2 = std::lround(static_cast<short>(HIWORD(lParam)) / k);
+                    self->callbacks.on_window_action(ev);
+                }
+                break;
+            case WM_SIZE: {
+                // Sizes Windows chose itself (Snap, Maximize, the window menu, Win+arrows) go
+                // to the runtime, which resizes the Mac window to match (#154). Not the
+                // runtime's own geometry, an edge drag (its own path) or fullscreen.
+                bool windows_size = false;
+                { std::lock_guard<std::recursive_mutex> lock(self->mutex);
+                  auto it = self->windows.find(wid);
+                  if (it != self->windows.end()) {
+                      self->layout(*it->second);
+                      const auto& e = *it->second;
+                      windows_size = !e.applying && !e.in_move && !e.fullscreen && !e.menu && !e.fit &&
+                                     wParam != SIZE_MINIMIZED && !self->fullscreen_parent(e);
+                  } }
+                if (windows_size && self->callbacks.on_window_action) {
+                    proto::WindowActionEvent ev{};
+                    ev.window_id = wid;
+                    ev.action = static_cast<uint32_t>(proto::WindowActionKind::Resize);
+                    const float k = self->drawn_scale.load();
+                    ev.arg1 = std::lround(LOWORD(lParam) / k);
+                    ev.arg2 = std::lround(HIWORD(lParam) / k);
+                    self->callbacks.on_window_action(ev);
+                }
+                break;
+            }
+            case WM_DPICHANGED:
+            case WM_DISPLAYCHANGE: {
+                bool refit = false;
+                { std::lock_guard<std::recursive_mutex> lock(self->mutex);
+                  auto it = self->windows.find(wid);
+                  if (it != self->windows.end()) refit = self->refit_fullscreen(*it->second); }
+                if (refit && self->callbacks.on_window_action) {
+                    proto::WindowActionEvent ev{};
+                    ev.window_id = wid;
+                    ev.action = static_cast<uint32_t>(proto::WindowActionKind::Maximize);
+                    self->callbacks.on_window_action(ev);
+                }
+                // WM_DPICHANGED's suggested rectangle is for DPI-scaled windows; these follow the
+                // UI scale (Settings > Mac app size) instead.
+                if (msg == WM_DPICHANGED) return 0;
+                break;
+            }
+            case WM_MOUSEMOVE:
+                // Drag out: the button went down here and the pointer is now on a Windows window
+                // that isn't Orchard's (once per press).
+                if (self->callbacks.on_drag_exit && (wParam & MK_LBUTTON) && self->drag_exit_sent != wid && GetCapture() == hwnd) {
+                    POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                    RECT client{};
+                    GetClientRect(hwnd, &client);
+                    if (!PtInRect(&client, pt)) {
+                        ClientToScreen(hwnd, &pt);
+                        if (!self->over_orchard_window(pt)) {
+                            self->drag_exit_sent = wid;
+                            self->callbacks.on_drag_exit(wid);
+                        }
+                    }
+                }
+                if (self->callbacks.on_mouse_move) {
+                    proto::InputMouseMoveEvent ev{};
+                    ev.window_id = wid;
+                    ev.x = GET_X_LPARAM(lParam);
+                    ev.y = GET_Y_LPARAM(lParam);
+                    self->map_point(wid, ev.x, ev.y);
+                    ev.modifiers = current_modifiers();
+                    self->callbacks.on_mouse_move(ev);
+                }
+                return 0;
+            case WM_LBUTTONDOWN: case WM_LBUTTONUP:
+            case WM_RBUTTONDOWN: case WM_RBUTTONUP:
+            case WM_MBUTTONDOWN: case WM_MBUTTONUP:
+            case WM_LBUTTONDBLCLK: case WM_RBUTTONDBLCLK: case WM_MBUTTONDBLCLK: {
+                const bool pressed = msg != WM_LBUTTONUP && msg != WM_RBUTTONUP && msg != WM_MBUTTONUP;
+                if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK) self->drag_exit_sent = 0;   // drag out: a new press
+                // Keep receiving moves while a button is held (drags that leave the window).
+                if (pressed) SetCapture(hwnd);
+                else if (!(wParam & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON))) ReleaseCapture();
+                if (self->callbacks.on_mouse_button) {
+                    proto::InputMouseButtonEvent ev{};
+                    ev.window_id = wid;
+                    ev.x = GET_X_LPARAM(lParam);
+                    ev.y = GET_Y_LPARAM(lParam);
+                    if (!self->map_point(wid, ev.x, ev.y) && pressed) return 0;
+                    ev.button = (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP || msg == WM_LBUTTONDBLCLK) ? 0
+                              : (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP || msg == WM_RBUTTONDBLCLK) ? 1 : 2;
+                    ev.pressed = pressed ? 1 : 0;
+                    ev.clicks = (msg == WM_LBUTTONDBLCLK || msg == WM_RBUTTONDBLCLK || msg == WM_MBUTTONDBLCLK) ? 2 : 1;
+                    ev.modifiers = current_modifiers();
+                    self->callbacks.on_mouse_button(ev);
+                }
+                return 0;
+            }
+            case WM_MOUSEWHEEL:
+                if (self->callbacks.on_scroll) {
+                    proto::InputScrollEvent ev{};
+                    ev.window_id = wid;
+                    POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                    ScreenToClient(hwnd, &point);
+                    ev.x = point.x; ev.y = point.y;
+                    if (!self->map_point(wid, ev.x, ev.y)) return 0;
+                    ev.delta_y = static_cast<float>(GET_WHEEL_DELTA_WPARAM(wParam)) / static_cast<float>(WHEEL_DELTA);
+                    ev.modifiers = current_modifiers();
+                    self->callbacks.on_scroll(ev);
+                }
+                return 0;
+            case WM_KEYDOWN:
+            case WM_KEYUP:
+            case WM_SYSKEYDOWN:
+            case WM_SYSKEYUP:
+                // AltGr (Croatian, German ... layouts: @ [ ] { } \ | €) arrives as a fake Left
+                // Ctrl immediately followed by Right Alt with the same timestamp. Ctrl is Command
+                // in the runtime, so AltGr+V reached macOS as Command+Option+V, a shortcut, and
+                // nothing was typed. Drop the fake Ctrl: macOS gets Option, its own AltGr.
+                if (wParam == VK_CONTROL && !(lParam & (1 << 24))) {
+                    MSG next{};
+                    if (PeekMessageW(&next, hwnd, WM_KEYFIRST, WM_KEYLAST, PM_NOREMOVE) &&
+                        (next.message == msg || next.message == (msg == WM_KEYDOWN ? WM_SYSKEYDOWN : msg == WM_KEYUP ? WM_SYSKEYUP : msg)) &&
+                        next.wParam == VK_MENU && (next.lParam & (1 << 24)) &&
+                        next.time == static_cast<DWORD>(GetMessageTime()))
+                        return 0;
+                }
+                if (wParam == VK_F11 || (wParam == VK_RETURN && (lParam & (1u << 29)))) {
+                    if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && !(lParam & (1u << 30))) self->toggle_fullscreen(wid);
+                    return 0;
+                }
+                if (wParam == VK_ESCAPE) {
+                    bool consume = false, exit = false;
+                    { std::lock_guard<std::recursive_mutex> lock(self->mutex);
+                      auto it = self->windows.find(wid);
+                      if (it != self->windows.end()) {
+                          auto& entry = *it->second;
+                          consume = entry.fullscreen || entry.suppress_escape_release;
+                          exit = entry.fullscreen && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
+                          if (exit) entry.suppress_escape_release = true;
+                          if (msg == WM_KEYUP || msg == WM_SYSKEYUP) entry.suppress_escape_release = false;
+                      } }
+                    if (exit) self->toggle_fullscreen(wid);
+                    if (consume) return 0;
+                }
+                if (self->callbacks.on_key) {
+                    proto::InputKeyEvent ev{};
+                    ev.window_id = wid;
+                    ev.vk_code = static_cast<uint32_t>(wParam);
+                    ev.mac_keycode = vk_to_mac_keycode(ev.vk_code);
+                    ev.modifiers = current_modifiers();
+                    ev.pressed = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) ? 1 : 0;
+                    ev.repeat = (ev.pressed && ((lParam & (1 << 30)) != 0)) ? 1 : 0;
+                    self->callbacks.on_key(ev);
+                }
+                return 0;
+            default:
+                break;
+        }
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    void handle_create_or_update(const proto::WindowDescriptor& desc, const std::string& title) {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        auto it = windows.find(desc.window_id);
+        if (it == windows.end()) {
+            auto entry = std::make_unique<WindowEntry>();
+            entry->window_id = desc.window_id;
+            entry->pid = desc.pid;
+            entry->title = title;
+            entry->bounds = desc.bounds;
+            entry->visible = desc.visible != 0;
+
+            // Popup = the guest draws its own window chrome (macOS title bar, traffic lights);
+            // Windows adds rounded corners and a shadow. Menu = transient, never takes focus.
+            const bool popup = (desc.style_flags & (1u << 3)) != 0;
+            const bool menu = (desc.style_flags & (1u << 6)) != 0;
+            entry->menu = menu;
+            entry->fit = !popup && !menu && (desc.style_flags & kStyleScaleToFit) != 0;
+            DWORD style = popup ? (WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX) : WS_OVERLAPPEDWINDOW;
+            DWORD ex_style = WS_EX_NOREDIRECTIONBITMAP;
+            if (menu) ex_style |= WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
+            else if (popup) ex_style |= WS_EX_APPWINDOW;
+
+            auto display = display_rect(*entry);
+            if (entry->fit) {
+                // Its client area: the runtime's screen at the UI scale, or smaller to fit the work
+                // area of the monitor the pointer is on, centred there; the frame goes around it.
+                POINT cursor{}; GetCursorPos(&cursor);
+                MONITORINFO monitor{sizeof(monitor)};
+                GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY), &monitor);
+                const auto c = desktop_client_rect({monitor.rcWork.left, monitor.rcWork.top, monitor.rcWork.right, monitor.rcWork.bottom},
+                                                   desc.bounds.width, desc.bounds.height, drawn_scale.load());
+                display = {c.left, c.top, c.right, c.bottom};
+            }
+            int w = display.right > display.left ? display.right - display.left : 800;
+            int h = display.bottom > display.top ? display.bottom - display.top : 600;
+            std::wstring wtitle = utf8_to_wide(title.empty() ? "macOS Application (Orchard)" : title);
+
+            HWND hwnd = CreateWindowExW(
+                ex_style, L"OrchardRootlessWindowClass", wtitle.c_str(), style,
+                display.left, display.top, w, h,
+                nullptr, nullptr, GetModuleHandleW(nullptr), nullptr
+            );
+            if (!hwnd) return;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+            if (entry->fit) {
+                // Grow the window by its frame so the client area is the rectangle chosen above
+                // (the frame's size depends on the monitor's DPI: measured, not assumed).
+                RECT wr{}, cr{}; GetWindowRect(hwnd, &wr); GetClientRect(hwnd, &cr);
+                POINT origin{0, 0}; ClientToScreen(hwnd, &origin);
+                const LONG l = origin.x - wr.left, t = origin.y - wr.top;
+                const LONG r = wr.right - (origin.x + cr.right), b = wr.bottom - (origin.y + cr.bottom);
+                SetWindowPos(hwnd, nullptr, display.left - l, display.top - t, w + l + r, h + t + b, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            if (popup) {
+                // The window's shape comes from its own pixels (transparent corners cut by the
+                // streamer to macOS's radius), so Windows must not round or frame it.
+                DWORD corner = 1 /*DWMWCP_DONOTROUND*/;
+                DwmSetWindowAttribute(hwnd, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE*/, &corner, sizeof(corner));
+                DWORD border = 0xFFFFFFFE /*DWMWA_COLOR_NONE*/;
+                DwmSetWindowAttribute(hwnd, 34 /*DWMWA_BORDER_COLOR*/, &border, sizeof(border));
+            }
+            DragAcceptFiles(hwnd, TRUE);
+            entry->hwnd = hwnd;
+            ensure_swapchain(*entry, static_cast<uint32_t>(w), static_cast<uint32_t>(h));
+
+            hwnd_to_id[hwnd] = desc.window_id;
+            if (entry->visible) {
+                ShowWindow(hwnd, menu ? SW_SHOWNOACTIVATE : SW_SHOW);
+                if (!menu) SetForegroundWindow(hwnd);
+            }
+            windows[desc.window_id] = std::move(entry);
+        } else {
+            auto& entry = *it->second;
+            // The window list arrives ~10x a second, mostly unchanged: touch the HWND only for
+            // real changes, and never reposition it while the user is dragging it.
+            if (entry.title != title) {
+                entry.title = title;
+                SetWindowTextW(entry.hwnd, utf8_to_wide(title).c_str());
+            }
+            entry.visible = desc.visible != 0;
+            RECT cur{};
+            GetWindowRect(entry.hwnd, &cur);
+            entry.bounds = desc.bounds;
+            const auto display = display_rect(entry);
+            bool same = cur.left == display.left && cur.top == display.top &&
+                        cur.right == display.right && cur.bottom == display.bottom;
+            if (!same && !entry.in_move && !entry.fullscreen && !entry.fit) {   // the desktop: the user sizes it
+                entry.applying = true;
+                SetWindowPos(entry.hwnd, nullptr, display.left, display.top,
+                             display.right - display.left, display.bottom - display.top,
+                             SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING);
+                entry.applying = false;
+            }
+            if (!entry.in_move) entry.anchor_right = false;   // an edge drag has settled
+            layout(entry);
+            if (entry.fullscreen) place_followers(entry);     // the Mac window grew or shrank under them
+            if (!entry.visible) ShowWindow(entry.hwnd, SW_HIDE);
+            else if (!IsWindowVisible(entry.hwnd)) ShowWindow(entry.hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+
+    void handle_destroy(uint64_t wid) {
+        std::lock_guard<std::recursive_mutex> lock(mutex);
+        auto it = windows.find(wid);
+        if (it == windows.end()) return;
+        HWND hwnd = it->second->hwnd;
+        hwnd_to_id.erase(hwnd);
+        if (hwnd) DestroyWindow(hwnd);
+        windows.erase(it);
+    }
+};
+
+RootlessCompositor::RootlessCompositor() : impl_(std::make_unique<Impl>()) {}
+
+void RootlessCompositor::set_ui_scale(float scale) {
+    const float k = std::clamp(scale, 1.0f, 3.0f);
+    if (impl_->ui_scale.exchange(k) == k) return;
+    if (impl_->control_hwnd) PostMessageW(impl_->control_hwnd, WM_ORCHARD_RESCALE, 0, 0);
+    else impl_->drawn_scale.store(k);   // before start(): no windows yet
+}
+float RootlessCompositor::ui_scale() const { return impl_->drawn_scale.load(); }
+
+void RootlessCompositor::set_frame_density(float pixels_per_point) {
+    if (pixels_per_point > 0.1f && pixels_per_point < 8.0f) impl_->frame_density.store(pixels_per_point);
+}
+
+void RootlessCompositor::set_fullscreen_area(int width, int height) {
+    impl_->fs_area_w.store(std::max(width, 0));
+    impl_->fs_area_h.store(std::max(height, 0));
+}
+
+void RootlessCompositor::set_fullscreen(uint64_t window_id, bool on) {
+    // On the window thread: its SetWindowPos calls come back into WM_SIZE, which takes the lock.
+    if (impl_->control_hwnd) PostMessageW(impl_->control_hwnd, WM_ORCHARD_FULLSCREEN, static_cast<WPARAM>(window_id), on ? 1 : 0);
+}
+
+bool RootlessCompositor::begin_file_drag(uint64_t window_id, std::vector<std::wstring> paths, std::function<bool()> start,
+                                         std::function<void(bool, bool)> done) {
+    if (!impl_->control_hwnd || paths.empty()) return false;
+    auto* p = new DragOutPayload{window_id, std::move(paths), std::move(start), std::move(done)};
+    if (PostMessageW(impl_->control_hwnd, WM_ORCHARD_DRAG_OUT, 0, reinterpret_cast<LPARAM>(p))) return true;
+    delete p;
+    return false;
+}
+
+bool RootlessCompositor::window_screen_rect(uint64_t window_id, int& left, int& top, int& right, int& bottom) const {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    auto it = impl_->windows.find(window_id);
+    if (it == impl_->windows.end() || !it->second->hwnd || !IsWindowVisible(it->second->hwnd) || IsIconic(it->second->hwnd))
+        return false;
+    RECT r{};
+    if (!GetWindowRect(it->second->hwnd, &r)) return false;
+    left = r.left; top = r.top; right = r.right; bottom = r.bottom;
+    return true;
+}
+RootlessCompositor::~RootlessCompositor() { stop(); }
+
+bool RootlessCompositor::start(InputCallbacks callbacks, std::string& err) {
+    if (impl_->running.load()) return true;
+    impl_->callbacks = std::move(callbacks);
+
+    if (!impl_->init_d3d_and_dcomp(err)) {
+        return false;
+    }
+
+    std::atomic<bool> ready{false};
+    impl_->pump_thread = std::thread([this, &ready]() {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = Impl::WindowProc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = L"OrchardRootlessWindowClass";
+        RegisterClassExW(&wc);
+
+        impl_->control_hwnd = CreateWindowExW(
+            0, L"OrchardRootlessWindowClass", L"OrchardControl", 0,
+            0, 0, 0, 0, HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr
+        );
+        SetWindowLongPtrW(impl_->control_hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(impl_.get()));
+        impl_->pump_thread_id = GetCurrentThreadId();
+        impl_->running.store(true);
+        ready.store(true);
+
+        MSG msg{};
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        // Cleanup remaining windows
+        std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+        for (auto& [id, entry] : impl_->windows) {
+            if (entry->hwnd) DestroyWindow(entry->hwnd);
+        }
+        impl_->windows.clear();
+        impl_->hwnd_to_id.clear();
+        if (impl_->control_hwnd) {
+            DestroyWindow(impl_->control_hwnd);
+            impl_->control_hwnd = nullptr;
+        }
+        impl_->running.store(false);
+    });
+
+    while (!ready.load()) {
+        Sleep(1);
+    }
+    return true;
+}
+
+void RootlessCompositor::stop() {
+    if (impl_->control_hwnd) {
+        PostMessageW(impl_->control_hwnd, WM_ORCHARD_QUIT, 0, 0);
+    }
+    if (impl_->pump_thread.joinable()) {
+        impl_->pump_thread.join();
+    }
+}
+
+bool RootlessCompositor::is_running() const noexcept {
+    return impl_->running.load();
+}
+
+std::string RootlessCompositor::gpu_adapter_name() const {
+    return impl_->adapter_name;
+}
+
+bool RootlessCompositor::create_or_update_window(const proto::WindowDescriptor& desc, const std::string& title) {
+    if (!impl_->running.load() || !impl_->control_hwnd) return false;
+    auto* payload = new CreateUpdatePayload{desc, title};
+    return PostMessageW(impl_->control_hwnd, WM_ORCHARD_CREATE_OR_UPDATE, 0, reinterpret_cast<LPARAM>(payload)) != 0;
+}
+
+bool RootlessCompositor::destroy_window(uint64_t window_id) {
+    if (!impl_->running.load() || !impl_->control_hwnd) return false;
+    return PostMessageW(impl_->control_hwnd, WM_ORCHARD_DESTROY, static_cast<WPARAM>(window_id), 0) != 0;
+}
+
+bool RootlessCompositor::present_bgra_frame(uint64_t window_id, uint32_t width, uint32_t height,
+                                            uint32_t stride, const uint8_t* bgra_pixels,
+                                            uint32_t dirty_x, uint32_t dirty_y,
+                                            uint32_t dirty_w, uint32_t dirty_h) {
+    if (!bgra_pixels || width == 0 || height == 0) return false;
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    auto it = impl_->windows.find(window_id);
+    if (it == impl_->windows.end()) return false;
+    auto& entry = *it->second;
+
+    if (!impl_->ensure_swapchain(entry, width, height)) return false;
+
+    ComPtr<ID3D11Texture2D> backbuffer;
+    if (FAILED(entry.swap_chain->GetBuffer(0, IID_PPV_ARGS(&backbuffer)))) return false;
+
+    bool partial = (dirty_w > 0 && dirty_h > 0 &&
+                    dirty_x + dirty_w <= width && dirty_y + dirty_h <= height &&
+                    entry.frames_presented > 0);
+
+    if (partial) {
+        D3D11_BOX box{dirty_x, dirty_y, 0, dirty_x + dirty_w, dirty_y + dirty_h, 1};
+        const uint8_t* src = bgra_pixels + static_cast<size_t>(dirty_y) * stride + static_cast<size_t>(dirty_x) * 4u;
+        impl_->d3d_context->UpdateSubresource(backbuffer.Get(), 0, &box, src, stride, 0);
+
+        RECT dirty_rect{
+            static_cast<LONG>(dirty_x), static_cast<LONG>(dirty_y),
+            static_cast<LONG>(dirty_x + dirty_w), static_cast<LONG>(dirty_y + dirty_h)
+        };
+        DXGI_PRESENT_PARAMETERS params{};
+        params.DirtyRectsCount = 1;
+        params.pDirtyRects = &dirty_rect;
+        HRESULT hr = entry.swap_chain->Present1(0, 0, &params);
+        if (SUCCEEDED(hr)) {
+            entry.frames_presented++;
+            return true;
+        }
+        return false;
+    }
+
+    D3D11_BOX box{0, 0, 0, width, height, 1};
+    impl_->d3d_context->UpdateSubresource(backbuffer.Get(), 0, &box, bgra_pixels, stride, 0);
+    HRESULT hr = entry.swap_chain->Present(0, 0);
+    if (SUCCEEDED(hr)) {
+        entry.frames_presented++;
+        return true;
+    }
+    return false;
+}
+
+RootlessCompositor::PerfMetrics RootlessCompositor::benchmark_present(uint32_t width, uint32_t height,
+                                                                      uint32_t frame_count,
+                                                                      bool dirty_rect_only) {
+    PerfMetrics m{};
+    if (!impl_->running.load() || frame_count == 0) return m;
+
+    const uint64_t bench_wid = 88888;
+    proto::WindowDescriptor desc{};
+    desc.window_id = bench_wid;
+    desc.pid = GetCurrentProcessId();
+    desc.bounds = {40, 40, static_cast<int32_t>(width), static_cast<int32_t>(height)};
+    desc.visible = 1;
+    create_or_update_window(desc, "Orchard DirectComposition Benchmark");
+    Sleep(150);
+
+    std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 4u, 0xCC);
+    std::vector<double> samples_us;
+    samples_us.reserve(frame_count);
+
+    // Warmup frame
+    present_bgra_frame(bench_wid, width, height, width * 4u, pixels.data());
+
+    auto t_start = std::chrono::steady_clock::now();
+    for (uint32_t i = 0; i < frame_count; ++i) {
+        auto t0 = std::chrono::steady_clock::now();
+        if (dirty_rect_only) {
+            present_bgra_frame(bench_wid, width, height, width * 4u, pixels.data(), 64, 64, 128, 64);
+        } else {
+            present_bgra_frame(bench_wid, width, height, width * 4u, pixels.data());
+        }
+        auto t1 = std::chrono::steady_clock::now();
+        samples_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+    }
+    auto t_end = std::chrono::steady_clock::now();
+
+    destroy_window(bench_wid);
+    Sleep(50);
+
+    std::sort(samples_us.begin(), samples_us.end());
+    double sum = 0.0;
+    for (double v : samples_us) sum += v;
+    double total_sec = std::chrono::duration<double>(t_end - t_start).count();
+
+    m.frames = samples_us.size();
+    m.avg_us = sum / static_cast<double>(samples_us.size());
+    m.p50_us = samples_us[samples_us.size() / 2];
+    m.p99_us = samples_us[(samples_us.size() * 99) / 100];
+    m.fps = total_sec > 0.0 ? static_cast<double>(m.frames) / total_sec : 0.0;
+    return m;
+}
+
+bool RootlessCompositor::set_window_identity(uint64_t window_id, const std::string& app_user_model_id,
+                                             const std::string& icon_path, const std::string& relaunch_command,
+                                             const std::string& display_name) {
+    HWND hwnd = nullptr;
+    {
+        std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+        auto it = impl_->windows.find(window_id);
+        if (it == impl_->windows.end()) return false;
+        hwnd = it->second->hwnd;
+    }
+    if (!hwnd) return false;
+    if (!app_user_model_id.empty()) {
+        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        IPropertyStore* props = nullptr;
+        if (SUCCEEDED(SHGetPropertyStoreForWindow(hwnd, IID_PPV_ARGS(&props)))) {
+            PROPVARIANT pv;
+            // The relaunch properties go first, all three together, then the ID they belong to.
+            if (!relaunch_command.empty() && !display_name.empty() && !icon_path.empty()) {
+                auto set = [&](const PROPERTYKEY& key, const std::string& value) {
+                    PROPVARIANT v;
+                    std::wstring w = utf8_to_wide(value);
+                    if (SUCCEEDED(InitPropVariantFromString(w.c_str(), &v))) {
+                        props->SetValue(key, v);
+                        PropVariantClear(&v);
+                    }
+                };
+                set(PKEY_AppUserModel_RelaunchCommand, relaunch_command);
+                set(PKEY_AppUserModel_RelaunchDisplayNameResource, display_name);
+                set(PKEY_AppUserModel_RelaunchIconResource, icon_path + ",0");
+            }
+            std::wstring id = utf8_to_wide(app_user_model_id);
+            if (SUCCEEDED(InitPropVariantFromString(id.c_str(), &pv))) {
+                props->SetValue(PKEY_AppUserModel_ID, pv);
+                PropVariantClear(&pv);
+            }
+            props->Release();
+        }
+    }
+    if (!icon_path.empty()) {
+        std::wstring ip = utf8_to_wide(icon_path);
+        auto big = static_cast<HICON>(LoadImageW(nullptr, ip.c_str(), IMAGE_ICON, 32, 32, LR_LOADFROMFILE));
+        auto little = static_cast<HICON>(LoadImageW(nullptr, ip.c_str(), IMAGE_ICON, 16, 16, LR_LOADFROMFILE));
+        if (big) SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(big));
+        if (little) SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(little));
+    }
+    return true;
+}
+
+std::vector<WindowSummary> RootlessCompositor::list_windows() const {
+    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+    std::vector<WindowSummary> out;
+    out.reserve(impl_->windows.size());
+    for (const auto& [id, e] : impl_->windows) {
+        WindowSummary s{};
+        s.window_id = e->window_id;
+        s.pid = e->pid;
+        s.title = e->title;
+        s.x = e->bounds.x;
+        s.y = e->bounds.y;
+        s.width = e->bounds.width;
+        s.height = e->bounds.height;
+        s.visible = e->visible;
+        s.focused = e->focused;
+        s.frames_presented = e->frames_presented;
+        out.push_back(std::move(s));
+    }
+    return out;
+}
+
+} // namespace orchard::compositor

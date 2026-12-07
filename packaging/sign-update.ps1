@@ -1,16 +1,16 @@
-# Signs WSM releases for the updater (see SECURITY.md, "Signed updates").
+# Signs Orchard releases for the updater (see SECURITY.md, "Signed updates").
 #
 # GitHub's SHA-256 digest of a release asset only catches a damaged download: whoever can
-# publish a release can publish a matching digest. A WSM build that carries an update key
+# publish a release can publish a matching digest. A Orchard build that carries an update key
 # installs only installers with a valid "<installer>.sig" made with the private half of it.
 #
 #   1. Once, make a key pair (keep the key file offline, e.g. in a password manager or a CI secret):
-#        .\packaging\sign-update.ps1 -NewKey -KeyFile D:\keys\wsm-update-key.json
-#      and put the printed public key into kUpdatePublicKey in src\wsm-runtime\src\updater.cpp
-#      (or build with /DWSM_UPDATE_PUBLIC_KEY="..."), then release a build with it.
+#        .\packaging\sign-update.ps1 -NewKey -KeyFile D:\keys\orchard-update-key.json
+#      and put the printed public key into kUpdatePublicKey in src\orchard-runtime\src\updater.cpp
+#      (or build with /DORCHARD_UPDATE_PUBLIC_KEY="..."), then release a build with it.
 #   2. For every release, sign the installer and upload the .sig next to it:
-#        .\packaging\sign-update.ps1 -Installer .\dist\WSM-Setup-0.2.7.exe -KeyFile D:\keys\wsm-update-key.json
-#        gh release upload v0.2.7 .\dist\WSM-Setup-0.2.7.exe.sig
+#        .\packaging\sign-update.ps1 -Installer .\dist\Orchard-Setup-0.2.7.exe -KeyFile D:\keys\orchard-update-key.json
+#        gh release upload v0.2.7 .\dist\Orchard-Setup-0.2.7.exe.sig
 #
 # The signature is ECDSA P-256 / SHA-256 (raw r||s, base64) over
 #   "wsm-update-v1\n<installer file name>\n<lowercase SHA-256 hex>\n"
@@ -44,13 +44,13 @@ if ($NewKey) {
     Write-Host "Private key written to $KeyFile. Keep it secret and backed up: losing it means users of"
     Write-Host "builds with this key can only update by reinstalling."
     Write-Host ''
-    Write-Host 'Public key (kUpdatePublicKey in src\wsm-runtime\src\updater.cpp):'
+    Write-Host 'Public key (kUpdatePublicKey in src\orchard-runtime\src\updater.cpp):'
     Write-Output $public
     return
 }
 
 $key = Get-Content -LiteralPath $KeyFile -Raw | ConvertFrom-Json
-if ($key.curve -ne 'P-256') { throw "$KeyFile isn't a WSM update key." }
+if ($key.curve -ne 'P-256') { throw "$KeyFile isn't a Orchard update key." }
 $params = New-Object System.Security.Cryptography.ECParameters
 $params.Curve = $curve
 $params.D = [Convert]::FromBase64String($key.d)

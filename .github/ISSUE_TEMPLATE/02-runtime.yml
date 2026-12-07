@@ -1,4 +1,4 @@
-name: WSM runtime or Mac app problem
+name: Orchard runtime or Mac app problem
 description: App launching, windows, input, performance, sharing, updates or devices.
 title: "[Runtime]: "
 labels: [bug]
@@ -19,7 +19,7 @@ body:
   - type: input
     id: versions
     attributes:
-      label: WSM and Windows versions
+      label: Orchard and Windows versions
     validations:
       required: true
   - type: input
@@ -52,8 +52,8 @@ body:
   - type: textarea
     id: diagnostics
     attributes:
-      label: WSM diagnostic report
-      description: In WSM Settings save a diagnostic report and attach WSM-diagnostics-*.txt plus relevant companion images. If export fails, explain and provide available logs. Remove private data first.
+      label: Orchard diagnostic report
+      description: In Orchard Settings save a diagnostic report and attach Orchard-diagnostics-*.txt plus relevant companion images. If export fails, explain and provide available logs. Remove private data first.
     validations:
       required: true
   - type: textarea

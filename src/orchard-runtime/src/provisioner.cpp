@@ -1,0 +1,1792 @@
+#include "orchard/child_processes.hpp"
+#include "orchard/provisioner.hpp"
+#include "orchard/version.hpp"
+#include "orchard/host_probe.hpp"
+#include "orchard/qmp_unix.hpp"
+#include "orchard/setup_assistant.hpp"
+#include "orchard/ssh_private_key.hpp"
+#include "orchard/setup_memory.hpp"
+#include "orchard/qemu_extra_args.hpp"
+#include "orchard/guest_app_path.hpp"
+#include "orchard/runtime_storage.hpp"
+#include "orchard/recovery_script.hpp"
+#include "orchard/setup_resume.hpp"
+#include "orchard/ssh_tools.hpp"
+#include "orchard/vm_health.hpp"
+#include "orchard/ssh_port.hpp"
+#include "orchard/drive_kind.hpp"
+#include "orchard/vm_guest_detect.hpp"
+#include "orchard/setup_checks.hpp"
+#include "orchard/software_metal.hpp"
+
+#include <windows.h>
+#include <intrin.h>
+
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <initializer_list>
+#include <iterator>
+#include <random>
+#include <sstream>
+
+namespace fs = std::filesystem;
+
+namespace orchard::runtime {
+namespace {
+
+std::string esc(const std::string& s) {
+    std::string o;
+    for (char c : s) {
+        if (c == '"' || c == '\\') { o.push_back('\\'); o.push_back(c); }
+        else if (c == '\n') o += "\\n";
+        else if (static_cast<unsigned char>(c) >= 0x20) o.push_back(c);
+    }
+    return o;
+}
+
+// Colour-coded result channel. Recovery has no network and no shared disk, so a command's
+// outcome is reported by painting Terminal's window green (success) or red (failure), which
+// the host reads from a QMP screendump. Robust across fonts, languages and resolutions.
+// Typed before every Recovery command (Terminal may have been reopened), so kept short: each
+// character is a keystroke through the virtual USB keyboard.
+constexpr const char* kColourFns =
+    "F(){ printf \"\\033[$1m\\033[2J\\033[3J\\033[H\";i=0;while [ $i -lt 40 ];do printf '%130s\\n' '';i=$((i+1));done;printf '\\033[0m';};"
+    "G(){ F 42;};R(){ F 41;};";
+
+enum class Verdict { None, Green, Red };
+std::string read_all(const std::string& path);
+
+} // namespace
+
+const char* prov_state_name(ProvState s) {
+    switch (s) {
+        case ProvState::Idle: return "idle";
+        case ProvState::Preparing: return "preparing";
+        case ProvState::Downloading: return "downloading";
+        case ProvState::CreatingRuntime: return "creating";
+        case ProvState::BootingRecovery: return "booting";
+        case ProvState::PreparingDisk: return "disk";
+        case ProvState::CopyingInstaller: return "copying";
+        case ProvState::Installing: return "installing";
+        case ProvState::FirstBoot: return "first_boot";
+        case ProvState::Finishing: return "finishing";
+        case ProvState::Ready: return "ready";
+        case ProvState::Failed: return "failed";
+    }
+    return "unknown";
+}
+
+Provisioner::Provisioner(std::string root) : root_(std::move(root)) {
+    vm_dir_ = root_ + "\\runtime\\reims-ctl\\vms\\wsm-default";
+    reims_ctl_ = root_ + "\\cache\\cargo\\bin\\reims-ctl.exe";
+    qemu_img_ = root_ + "\\runtime\\reims-ctl\\qemu\\current\\bin\\qemu-img.exe";
+    share_dir_ = root_ + "\\fs";
+    if (fs::exists(root_ + "\\runtime\\config\\runtime-ready.json")) {
+        snap_.state = ProvState::Ready; snap_.percent = 100; snap_.title = "macOS is ready";
+    }
+}
+
+Provisioner::~Provisioner() { if (worker_.joinable()) worker_.detach(); }
+
+void Provisioner::log(const std::string& line) const {
+    fs::create_directories(root_ + "\\logs");
+    std::ofstream f(root_ + "\\logs\\provision.log", std::ios::app);
+    SYSTEMTIME st; GetLocalTime(&st);
+    char ts[32]; snprintf(ts, sizeof(ts), "%02d:%02d:%02d ", st.wHour, st.wMinute, st.wSecond);
+    f << ts << line << "\n";
+}
+
+void Provisioner::set(ProvState s, double pct, const std::string& title, const std::string& detail) {
+    std::lock_guard<std::mutex> l(mu_);
+    snap_.state = s; snap_.percent = pct; snap_.title = title; snap_.detail = detail;
+    log(std::string("[") + prov_state_name(s) + "] " + title + (detail.empty() ? "" : " — " + detail));
+}
+
+void Provisioner::fail(const std::string& why) {
+    {
+        std::lock_guard<std::mutex> l(mu_);
+        snap_.state = ProvState::Failed; snap_.error = why;
+    }
+    log("[failed] " + why);
+}
+
+ProvSnapshot Provisioner::snapshot() const { std::lock_guard<std::mutex> l(mu_); return snap_; }
+
+std::string Provisioner::to_json() const {
+    auto s = snapshot();
+    std::ostringstream o;
+    o << "{\"state\":\"" << prov_state_name(s.state) << "\",\"percent\":" << s.percent
+      << ",\"title\":\"" << esc(s.title) << "\",\"detail\":\"" << esc(s.detail)
+      << "\",\"error\":\"" << esc(s.error) << "\",\"busy\":" << (running_ ? "true" : "false") << "}";
+    return o.str();
+}
+
+// ---------------------------------------------------------------- discovery
+
+ProvPlan Provisioner::plan() const {
+    ProvPlan p;
+    const auto whpx = orchard::core::probe_whpx(true);
+    // An arm64 PC's hypervisor runs no x86-64 guest: macOS runs emulated there, without WHPX.
+    p.emulated = orchard::core::runtime_emulated();
+    p.whpx_ready = p.emulated || (whpx.hypervisor_present && whpx.partition_create_verified);
+    p.whpx_problem = p.whpx_ready ? "" : orchard::core::whpx_unavailable_message(whpx);
+    std::error_code ec;
+    fs::path inst = fs::path(root_) / "runtime" / "reims-ctl" / "installers";
+    for (auto& e : fs::directory_iterator(inst, ec)) {
+        auto n = e.path().filename().string();
+        // A complete offline installer image is 13-20 GB; a partial download ends in .part.
+        if (n.find("-offline-installer.img") != std::string::npos && n.find(".part") == std::string::npos &&
+            e.file_size(ec) > 10ull * 1000 * 1000 * 1000) {
+            p.reuse_installer = true; p.installer_path = e.path().string();
+            if (n.rfind("macOS-", 0) == 0) {
+                auto rest = n.substr(6);
+                auto dash = rest.find('-');
+                p.macos_name = "macOS " + rest.substr(0, dash) + " " + rest.substr(dash + 1, rest.find('-', dash + 1) - dash - 1);
+            }
+        }
+    }
+    if (!p.reuse_installer) {
+        std::ifstream cfg(root_ + "\\runtime\\config\\installer-path.txt", std::ios::binary);
+        std::string line;
+        std::getline(cfg, line);
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        if (!line.empty()) {
+            const fs::path external = fs::u8path(line);
+            const auto name = external.filename().string();
+            if (name.find("-offline-installer.img") != std::string::npos && fs::is_regular_file(external, ec) &&
+                fs::file_size(external, ec) > 10ull * 1000 * 1000 * 1000) {
+                p.reuse_installer = true;
+                p.installer_path = external.string();
+                if (name.rfind("macOS-", 0) == 0) {
+                    auto rest = name.substr(6);
+                    auto dash = rest.find('-');
+                    p.macos_name = "macOS " + rest.substr(0, dash) + " " + rest.substr(dash + 1, rest.find('-', dash + 1) - dash - 1);
+                }
+            }
+        }
+    }
+    p.download_bytes = p.reuse_installer ? 0 : 19700000000ull;
+    p.disk_needed_bytes = (p.reuse_installer ? 0 : 19700000000ull) + 40000000000ull;
+    const auto storage = runtime_storage_path(root_);
+    p.drive = storage.root_name().string();
+    ULARGE_INTEGER freeb{};
+    if (GetDiskFreeSpaceExW(storage.c_str(), &freeb, nullptr, nullptr)) p.free_bytes = freeb.QuadPart;
+    p.minutes = p.reuse_installer ? 45 : 75;
+    p.drive_kind = drive_kind(p.drive);
+    if (p.drive_kind == "hdd" || p.drive_kind == "usb") {
+        p.minutes = p.reuse_installer ? 100 : 130;   // measured: 80 min for the 92 % step alone on USB
+        p.fast_drive = faster_drive_with_space(p.drive, p.disk_needed_bytes + 5000000000ull, &p.fast_drive_kind, &p.fast_drive_free);
+    }
+    if (p.emulated) p.minutes *= 4;
+    return p;
+}
+
+// ---------------------------------------------------------------- process helpers
+
+// What QEMU said when it exited at start, as something the user can act on. Without this every
+// start failure read "didn't start" and people waited or retried forever (no Vulkan driver:
+// the 42 % report; WHPX refusing the virtual CPU: issue #138).
+static std::string start_failure_text(const std::string& out, const std::string& fallback);
+static std::string start_failure(const std::string& out, const std::string& fallback) {
+    return start_failure_text(out, fallback) + orchard::runtime::nested_vm_note();
+}
+// Orchard's Mac graphics (reims-vgpu's Metal-on-Vulkan runtime) need Vulkan 1.3: on an older
+// driver or card QEMU exits at once ("below the runtime's floor") and setup stops at 42 %.
+static bool vulkan_below_floor(const orchard::core::GpuAdapterInfo& g) {
+    return g.vulkan_supported && (g.vulkan_api_major < 1 || (g.vulkan_api_major == 1 && g.vulkan_api_minor < 3));
+}
+static std::string vulkan_floor_message(const std::string& gpu_name, const std::string& version) {
+    return (gpu_name.empty() ? std::string("This PC's graphics card") : gpu_name) +
+           (version.empty() ? std::string("") : " supports Vulkan " + version + ", but") +
+           (version.empty() ? std::string(" is too old:") : "") +
+           " Orchard's Mac graphics need Vulkan 1.3. Update the graphics driver first (from NVIDIA, AMD or Intel). "
+           "If it still isn't enough, the card is too old for Orchard: it works with NVIDIA GeForce GTX 900 series "
+           "or newer, AMD Radeon RX 400 series or newer, or recent Intel graphics.";
+}
+static std::string start_failure_text(const std::string& out, const std::string& fallback) {
+    if (out.find("below the runtime's floor") != std::string::npos || out.find("rt-refused-no-device") != std::string::npos) {
+        // "...refused it (NVIDIA GeForce GTX 660 Ti: the device is below the runtime's floor..."
+        std::string name;
+        const size_t a = out.find("refused it (");
+        if (a != std::string::npos) {
+            const size_t b = out.find(':', a + 12);
+            if (b != std::string::npos && b - (a + 12) < 120) name = out.substr(a + 12, b - (a + 12));
+        }
+        return vulkan_floor_message(name, "");
+    }
+    if (out.find("Unable to find a Vulkan driver") != std::string::npos || out.find("rt-refused-vulkan") != std::string::npos ||
+        out.find("vkCreateInstance failed") != std::string::npos) {
+        // Orchard's runtime is an x64 program there, which loads x64 Vulkan drivers only: Microsoft's
+        // compatibility pack brings one over Direct3D 12.
+        if (orchard::core::host_is_arm64())
+            return "Orchard's macOS graphics need Vulkan, which this ARM PC doesn't offer to x64 programs yet. Install "
+                   "\"OpenCL, OpenGL, and Vulkan Compatibility Pack\" from the Microsoft Store and the latest graphics "
+                   "driver for this PC, restart Windows and try again.";
+        return "This PC's graphics driver has no Vulkan support, which Orchard's macOS graphics need. Install the latest "
+               "driver for your graphics card from Intel, AMD or NVIDIA (not \"Microsoft Basic Display Adapter\"), "
+               "restart Windows and try again.";
+    }
+    if (out.find("Failed to create a virtual processor") != std::string::npos ||
+        out.find("Failed to enable nested virtualization") != std::string::npos)
+        return "Windows refused to create the virtual CPU. Turn on virtualization (Intel VT-x / AMD SVM) in the BIOS, "
+               "make sure Windows Hypervisor Platform is on and Windows is up to date, then restart and try again.";
+    if (out.find("not enough memory") != std::string::npos || out.find("Cannot allocate memory") != std::string::npos ||
+        out.find("failed to allocate") != std::string::npos)
+        return "Windows didn't have enough free memory to start macOS. Close other programs or lower the memory in "
+               "Settings > Resources, then try again.";
+    return fallback;
+}
+
+int Provisioner::reims(const std::string& args, std::string* out) const {
+    // Before any start: another program on the SSH port would make QEMU's forward fail (setup
+    // then waited 20 minutes at 96% for a sign-in that could never connect).
+    if (args.rfind("start ", 0) == 0 && !vm_running()) {
+        const int current = runtime_ssh_port(root_, vm_);
+        if (!tcp_port_free(current)) {
+            const int next = pick_free_ssh_port(current);
+            if (next > 0 && next != current && reims("set " + vm_ + " --ssh-port " + std::to_string(next)) == 0)
+                log("SSH port " + std::to_string(current) + " is used by another program; using " + std::to_string(next));
+        }
+    }
+    std::string cmd = "\"" + reims_ctl_ + "\" " + args;
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE rd = nullptr, wr = nullptr;
+    CreatePipe(&rd, &wr, &sa, 0);
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOA si{}; si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+    // An empty input: with orchardd's own (a background service has none worth reading) the macOS
+    // download in `reims-ctl create` waited on it forever and setup stuck at 2 %.
+    HANDLE nul = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+    si.hStdOutput = wr; si.hStdError = wr; si.hStdInput = nul;
+    PROCESS_INFORMATION pi{};
+    // reims-ctl keeps its VMs and downloads under XDG_DATA_HOME; QEMU must never open a visible window.
+    std::string env_data = root_ + "\\runtime", env_cache = root_ + "\\cache";
+    SetEnvironmentVariableA("XDG_DATA_HOME", env_data.c_str());
+    SetEnvironmentVariableA("XDG_CACHE_HOME", env_cache.c_str());
+    std::vector<char> buf(cmd.begin(), cmd.end()); buf.push_back(0);
+    BOOL started = orchard::runtime::create_owned_process_a(nullptr, buf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, root_.c_str(), &si, &pi);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    if (!started) {
+        CloseHandle(rd); CloseHandle(wr);
+        log("could not start reims-ctl: " + std::to_string(GetLastError()));
+        return -1;
+    }
+    CloseHandle(wr);
+    std::string acc; char chunk[4096]; DWORD n = 0;
+    while (ReadFile(rd, chunk, sizeof(chunk), &n, nullptr) && n) {
+        acc.append(chunk, n);
+        // Surface download progress lines ("... 41% ...") to the wizard.
+        auto pct = acc.rfind('%');
+        if (pct != std::string::npos && pct >= 2) {
+            size_t b = pct; while (b > 0 && (isdigit(static_cast<unsigned char>(acc[b - 1])) || acc[b - 1] == '.')) --b;
+            if (b < pct) {
+                double v = atof(acc.substr(b, pct - b).c_str());
+                std::lock_guard<std::mutex> l(mu_);
+                // reims-ctl reports percentages for individual download/verification steps,
+                // not the total installer. They can legitimately return to zero.
+                if (snap_.state == ProvState::Downloading && v >= 0 && v <= 100) {
+                    snap_.detail = "Current download step: " + acc.substr(b, pct - b) +
+                        "% (the download has several steps)";
+                }
+            }
+        }
+    }
+    CloseHandle(rd);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    log("reims-ctl " + args + " -> " + std::to_string(code) + "\n" + acc.substr(acc.size() > 4000 ? acc.size() - 4000 : 0));
+    if (out) *out = acc;
+    return static_cast<int>(code);
+}
+
+bool Provisioner::vm_running() const {
+    std::string resp;
+    return orchard::core::QmpUnixClient(vm_dir_ + "\\qmp.sock").execute("{\"execute\":\"query-status\"}", resp, 1500);
+}
+
+bool Provisioner::recover_paused_setup_vm() {
+    std::string response;
+    if (!orchard::core::QmpUnixClient(vm_dir_ + "\\qmp.sock").execute("{\"execute\":\"query-status\"}", response, 1500)) return false;
+    const auto state = qmp_status_name(response);
+    if (!unexpected_setup_stop(state)) return false;
+    if (state == "io-error") {
+        // Nearly always a full drive on Windows: say so, with numbers.
+        if (out_of_space(4ull * 1000 * 1000 * 1000)) return true;
+        fail("The macOS disk reported an I/O error. Check free space and save a diagnostic report before retrying.");
+        return true;
+    }
+    if (++setup_crash_restarts_ > 6) {
+        fail("The macOS runtime repeatedly stopped during setup. Your installer and disk are preserved; save a diagnostic report.");
+        return true;
+    }
+    log("setup runtime stopped (" + state + "); restarting the existing disk, attempt " + std::to_string(setup_crash_restarts_));
+    if (reims("stop " + vm_ + " --force") != 0 || reims("start " + vm_) != 0)
+        fail("Orchard couldn't restart the stopped macOS runtime. Your installer and disk are preserved.");
+    return true;
+}
+
+// Free bytes where the runtime's disk lives (a junction may point at another drive).
+uint64_t Provisioner::runtime_free_bytes() const {
+    ULARGE_INTEGER freeb{};
+    std::wstring dir = fs::path(vm_dir_).wstring();
+    std::error_code ec;
+    if (!fs::exists(vm_dir_, ec)) dir = runtime_storage_path(root_).wstring();
+    if (GetDiskFreeSpaceExW(dir.c_str(), &freeb, nullptr, nullptr)) return freeb.QuadPart;
+    return UINT64_MAX;
+}
+
+// Issue #117: setup carried on with a nearly full drive; QEMU then paused the disk (ENOSPC) and
+// the wizard sat at the same percentage with no explanation. Stop with a clear message instead.
+bool Provisioner::out_of_space(uint64_t reserve_bytes) {
+    const uint64_t free_now = runtime_free_bytes();
+    if (free_now == UINT64_MAX || free_now >= reserve_bytes) return false;
+    const auto drive = runtime_storage_path(root_).root_name().string();
+    char gb[32]; snprintf(gb, sizeof(gb), "%.1f", static_cast<double>(free_now) / 1e9);
+    char need[32]; snprintf(need, sizeof(need), "%.0f", static_cast<double>(reserve_bytes) / 1e9);
+    fail("The drive " + drive + " is almost full (" + gb + " GB free). Free at least " + need +
+         " GB, then open Orchard to continue setup. Everything downloaded so far is kept.");
+    return true;
+}
+
+uint64_t Provisioner::disk_bytes() const {
+    std::error_code ec; auto s = fs::file_size(vm_dir_ + "\\disk.qcow2", ec); return ec ? 0 : s;
+}
+
+bool Provisioner::screen_dump(std::vector<uint8_t>& rgb, int& w, int& h) const {
+    std::string ppm = root_ + "\\cache\\tmp\\prov_screen.ppm", err;
+    std::error_code ec;
+    fs::create_directories(root_ + "\\cache\\tmp", ec);   // may be a junction to a missing drive (#148)
+    if (!orchard::core::QmpUnixClient(vm_dir_ + "\\qmp.sock").capture_screendump_ppm(ppm, err)) return false;
+    std::ifstream f(ppm, std::ios::binary);
+    std::string magic; int maxv = 0;
+    f >> magic >> w >> h >> maxv; f.get();
+    if (magic != "P6" || w <= 0 || h <= 0) return false;
+    rgb.resize(static_cast<size_t>(w) * h * 3);
+    f.read(reinterpret_cast<char*>(rgb.data()), rgb.size());
+    return static_cast<size_t>(f.gcount()) == rgb.size();
+}
+
+double Provisioner::screen_fraction_nonblack() const {
+    std::vector<uint8_t> px; int w = 0, h = 0;
+    if (!screen_dump(px, w, h)) return -1;
+    size_t lit = 0, total = static_cast<size_t>(w) * h;
+    for (size_t i = 0; i < total; i += 7) if (px[i * 3] + px[i * 3 + 1] + px[i * 3 + 2] > 60) ++lit;
+    return static_cast<double>(lit) / (total / 7.0);
+}
+
+static Verdict read_verdict(const std::vector<uint8_t>& px, int w, int h) {
+    size_t green = 0, red = 0, total = static_cast<size_t>(w) * h;
+    for (size_t i = 0; i < total; i += 3) {
+        int r = px[i * 3], g = px[i * 3 + 1], b = px[i * 3 + 2];
+        // Relative, so any Terminal theme works (Tahoe's Recovery paints a muted 108,170,113).
+        if (g > 120 && g > r + 40 && g > b + 40) ++green;
+        else if (r > 140 && r > g + 50 && r > b + 50) ++red;
+    }
+    double gf = green / (total / 3.0), rf = red / (total / 3.0);
+    if (gf > 0.04 && gf > rf) return Verdict::Green;
+    if (rf > 0.04) return Verdict::Red;
+    return Verdict::None;
+}
+
+bool Provisioner::guest_shell(const std::string& cmd, const std::string& failure_log) {
+    orchard::core::QmpUnixClient q(vm_dir_ + "\\qmp.sock");
+    // Paint neutral first so a stale green from a previous command can't be misread.
+    const std::string failure = failure_log.empty() ? "R" :
+        "{ R; printf '\\033[H'; tail -n 20 '" + failure_log + "'; }";
+    std::string line = std::string(kColourFns) + " printf '\\033[0m'; printf '\\033[2J\\033[3J\\033[H';\n( " + cmd + "\n) && G || " + failure;
+    log("guest$ " + cmd);
+    // Keystrokes reach the guest after type_ascii_text returns, so the previous command's green
+    // could still be on screen when the next verdict is read, and pass a command that hadn't
+    // even run yet. Clear to neutral first and wait until the screen really shows no verdict.
+    // (The leading empty line also absorbs a keystroke lost while Terminal's window comes up.)
+    if (!q.type_ascii_text("\nprintf '\\033[0m\\033[2J\\033[3J\\033[H'\n")) {
+        log("failed to send Recovery Terminal reset command");
+        return false;
+    }
+    for (int i = 0; i < 60; ++i) {
+        std::vector<uint8_t> px; int w = 0, h = 0;
+        if (screen_dump(px, w, h) && read_verdict(px, w, h) == Verdict::None) break;
+        Sleep(1000);
+    }
+    if (!q.type_ascii_text(line + "\n")) {
+        log("failed to send Recovery Terminal command");
+        return false;
+    }
+    return true;
+}
+
+// Waits for the colour verdict of the last guest_shell command.
+static Verdict wait_verdict(Provisioner* self, const std::function<bool(std::vector<uint8_t>&, int&, int&)>& dump,
+                            int timeout_s, const std::function<void(int)>& tick) {
+    int last_wake = -60;
+    for (int t = 0; t < timeout_s; t += 3) {
+        std::vector<uint8_t> px; int w = 0, h = 0;
+        if (dump(px, w, h)) {
+            auto v = read_verdict(px, w, h);
+            if (v != Verdict::None) return v;
+            // Recovery turns the display off after ~10 idle minutes, which hides the verdict of a
+            // long command (the installer copy from a hard disk or USB drive takes longer). Wake
+            // it the way step_wait_first_boot does: move the pointer, then Shift (types nothing).
+            size_t lit = 0, n = 0;
+            for (int y = 0; y < h; y += 8)
+                for (int x = 0; x < w; x += 8, ++n) {
+                    const uint8_t* p = &px[(static_cast<size_t>(y) * w + x) * 3];
+                    if (p[0] > 16 || p[1] > 16 || p[2] > 16) ++lit;
+                }
+            if (n && lit * 20 <= n && t - last_wake >= 30) {
+                last_wake = t;
+                orchard::core::QmpUnixClient q(self->vm_dir() + "\\qmp.sock");
+                std::string response;
+                q.execute("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":["
+                          "{\"type\":\"abs\",\"data\":{\"axis\":\"x\",\"value\":1000}},"
+                          "{\"type\":\"abs\",\"data\":{\"axis\":\"y\",\"value\":1000}}]}}", response);
+                q.send_key_qcode("shift");
+                Sleep(1500);
+                continue;   // re-read the woken screen at once
+            }
+        }
+        if (tick) tick(t);
+        Sleep(3000);
+    }
+    return Verdict::None;
+}
+
+bool Provisioner::wait_for_marker(const std::string&, int, const std::function<void(int)>&) { return false; }
+
+// Recovery's menu bar is at the top; Utilities > Terminal is the third item of the Utilities menu.
+// Positions are fractions of the guest display, so they hold at any resolution. Each attempt is
+// verified through the colour channel before anything destructive runs.
+// Terminal's window: its slate background (about 38,44,56) over a real part of the screen.
+// Recovery itself is neutral grey and Apple's setup screens don't use this colour, so nothing is
+// ever typed into the installer's or Recovery's own windows.
+bool Provisioner::terminal_visible() const {
+    std::vector<uint8_t> px; int w = 0, h = 0;
+    if (!screen_dump(px, w, h)) return false;
+    size_t hit = 0, n = 0;
+    for (int y = 0; y < h; y += 6)
+        for (int x = 0; x < w; x += 6, ++n) {
+            const uint8_t* p = &px[(static_cast<size_t>(y) * w + x) * 3];
+            if (std::abs(p[0] - 38) <= 9 && std::abs(p[1] - 44) <= 9 && std::abs(p[2] - 56) <= 9 && p[2] >= p[0] + 10) ++hit;
+        }
+    return n && hit * 20 > n;   // > 5 % of the screen
+}
+
+// Recovery (the installer's, or the installed disk's): Utilities > Terminal by its shortcut
+// (Shift+Cmd+T, any resolution), else through the menu. Verified twice: Terminal's window on
+// screen before anything is typed, then a command's green verdict.
+bool Provisioner::open_recovery_terminal() {
+    orchard::core::QmpUnixClient q(vm_dir_ + "\\qmp.sock");
+    auto dump = [this](std::vector<uint8_t>& p, int& w, int& h) { return screen_dump(p, w, h); };
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        q.send_key_qcode("esc");
+        Sleep(800);
+        if (!q.send_key_combo({"shift", "meta_l", "t"}, 100)) log("couldn't send Recovery Terminal shortcut");
+        Sleep(6000);
+        if (!terminal_visible()) {
+            q.send_mouse_click(static_cast<int>(122.0 / 872 * 32767), static_cast<int>(7.0 / 492 * 32767));
+            Sleep(1200);
+            q.send_mouse_click(static_cast<int>(125.0 / 872 * 32767), static_cast<int>(48.0 / 492 * 32767));
+            Sleep(5000);
+        }
+        if (terminal_visible()) {
+            // A previous interrupted command may have left Bash at a continuation prompt.
+            q.send_key_combo({"ctrl", "c"}, 100);
+            Sleep(3000);
+            if (guest_shell("true") && wait_verdict(this, dump, 30, nullptr) == Verdict::Green) return true;
+        }
+        log("Terminal not confirmed, retrying");
+        q.send_key_qcode("esc");
+        Sleep(5000);
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------- steps
+
+bool Provisioner::step_create_runtime() {
+    if (fs::exists(vm_dir_ + "\\vm.toml")) { log("reusing existing runtime definition"); return true; }
+    auto p = plan();
+    set(p.reuse_installer ? ProvState::CreatingRuntime : ProvState::Downloading, 2,
+        p.reuse_installer ? "Preparing macOS" : "Downloading macOS from Apple",
+        p.reuse_installer ? "Using the installer already on this PC" : "About 19.7 GB");
+    // reims-util reuses a complete installer image in the downloads folder and resumes a partial one.
+    std::string create_output;
+    // The first macOS boot can speak Setup Assistant prompts before the account exists.
+    // Keep only this VM silent during installation; enable its audio after offline setup.
+    MEMORYSTATUSEX memory{}; memory.dwLength = sizeof(memory);
+    const uint64_t host_mib = GlobalMemoryStatusEx(&memory) ? memory.ullTotalPhys / (1024 * 1024) : 16384;
+    const uint64_t install_mib = host_mib >= 24 * 1024 ? 8192 : setup_memory_mib(host_mib);
+    const std::string memory_arg = std::to_string(install_mib) + "M";
+    // Use the discovered image explicitly: a newer Apple catalog must not turn a
+    // reusable local installer into another full macOS download.
+    const std::string source = p.reuse_installer
+        ? " --installer \"" + p.installer_path + "\""
+        : " --macos tahoe --offline";
+    SYSTEM_INFO si{}; GetSystemInfo(&si);
+    const int setup_cpus = si.dwNumberOfProcessors >= 16 ? 8 : si.dwNumberOfProcessors >= 12 ? 6 : 4;
+    const int ssh_port = pick_free_ssh_port(kDefaultSshPort);
+    int rc = reims("create wsm-default" + source + " --memory " + memory_arg + " --cpus " + std::to_string(setup_cpus) +
+                   " --ssh-port " + std::to_string(ssh_port > 0 ? ssh_port : kDefaultSshPort) + " --network false --audio false" +
+                   (compat_graphics_ && !software_metal_ ? " --graphics vmware-svga" : ""), &create_output);
+    if (rc != 0) {
+        if (create_output.find("a VM named wsm-default already exists") != std::string::npos)
+            fail("An Orchard runtime with this name is already registered elsewhere. Save a diagnostic report so the existing runtime can be located safely.");
+        else
+            fail("macOS couldn't be prepared. Save a diagnostic report to check what went wrong, then try again.");
+        return false;
+    }
+    reims("set wsm-default --env REIMS_VGPU_WINDOW=1");
+    if (software_metal_) {
+        const int sm = reims("set wsm-default" + software_metal_set_args(root_));
+        log("reims-ctl set wsm-default (software Metal) -> " + std::to_string(sm));
+        if (sm != 0 && !fall_back_from_software_metal("reims-ctl didn't take the software Metal settings")) return false;
+    }
+    // Keep the entire 128 GiB qcow2 L2 metadata table (16 MiB) in RAM during installation so
+    // macOS's ~200 GB of install I/O never thrashes NTFS with metadata seeks.
+    apply_install_io_profile();
+    return true;
+}
+
+// While macOS installs: keep the qcow2 L2 table in memory and let Windows cache the writes
+// without a flush for every fsync of the installer (each flush is a full disk cache flush on
+// Windows: minutes of the 92 % step on SSDs, far more on hard disks). Install data is
+// disposable: a host crash meanwhile means setup runs again, exactly as before. First boot
+// (96 %) replaces these options with the runtime's own, which flush normally.
+void Provisioner::apply_install_io_profile() {
+    if (fs::exists(root_ + "\\runtime\\config\\runtime-ready.json") || vm_running()) return;
+    const std::string toml = read_all(vm_dir_ + "\\vm.toml");
+    if (toml.find("orchardpayload") != std::string::npos || toml.find("orchard-cap.sock") != std::string::npos) return;
+    if (toml.find("cache.no-flush=on") != std::string::npos && (display_args().empty() || toml.find("\"-display\"") != std::string::npos)) return;
+    reims("set " + vm_ + " --extra-args \"-set drive.disk.l2-cache-size=32M -set drive.disk.cache.no-flush=on" + display_args() + "\"");
+}
+
+// VMware SVGA shows macOS in QEMU's own window (-display gtk); Orchard never shows macOS's whole
+// screen, so a later -display none (QEMU keeps the last) hides it, as REIMS_VGPU_WINDOW=0 does
+// for reims-vgpu. VNC and screendumps still see the screen.
+std::string Provisioner::display_args() const {
+    return read_all(vm_dir_ + "\\vm.toml").find("graphics = \"vmware-svga\"") != std::string::npos ? " -display none" : "";
+}
+
+// Software Metal didn't work on this PC (the translator refused lavapipe, or its settings didn't
+// take): macOS goes on with VMware SVGA, without Metal, rather than stopping setup.
+bool Provisioner::fall_back_from_software_metal(const std::string& why) {
+    log("software Metal: " + why + "; using VMware SVGA (no Metal) instead");
+    software_metal_ = false;
+    // Remembered, so the runtime doesn't move macOS back onto lavapipe after setup (runtime_host.cpp).
+    std::ofstream(root_ + "\\runtime\\config\\software-metal-refused") << why << "\n";
+    std::string out;
+    const int rc = reims("set " + vm_ + " --graphics vmware-svga" + software_metal_clear_args(), &out);
+    log("reims-ctl set " + vm_ + " --graphics vmware-svga -> " + std::to_string(rc));
+    if (rc != 0) { fail("Orchard couldn't switch macOS to compatibility graphics for this PC's graphics card."); return false; }
+    apply_install_io_profile();   // VMware SVGA's -display none
+    return true;
+}
+
+bool Provisioner::step_boot_recovery(bool* setup_detected) {
+    if (setup_detected) *setup_detected = false;
+    set(ProvState::BootingRecovery, 42, "Starting the macOS installer");
+    apply_install_io_profile();
+    if (!vm_running()) {
+        std::string out;
+        int rc = reims("start wsm-default", &out);
+        if (rc != 0 && compat_graphics_ && metal_device_refused(out) &&
+            toml_uses_software_metal(read_all(vm_dir_ + "\\vm.toml"))) {
+            log("the Metal translator refused lavapipe: " + out.substr(0, 400));
+            if (!fall_back_from_software_metal("the Metal translator refused the software driver")) return false;
+            out.clear();
+            rc = reims("start wsm-default", &out);
+        }
+        if (rc != 0) { fail(start_failure(out, "The macOS installer didn't start.")); return false; }
+    }
+    // Recovery's desktop is a mostly-dark full-screen picture; wait until it has drawn and settled.
+    // On a retry of an already-installed macOS, sshd can answer while the screen is still on the
+    // Apple boot logo (< 2% lit); detect that here so retries never time out at 42%.
+    for (int t = 0; t < 600 * slow_; t += 5) {
+        if (recover_paused_setup_vm()) {
+            if (snapshot().state == ProvState::Failed) return false;
+            Sleep(5000); continue;
+        }
+        if (t > 0 && t % 15 == 0 && ssh_ok(5000, false)) break;
+        double lit = screen_fraction_nonblack();
+        if (lit > 0.02) { Sleep(15000); break; }
+        Sleep(5000);
+        if (t >= 600 * slow_ - 5) { fail("The macOS installer didn't finish starting within " + std::to_string(10 * slow_) + " minutes."); return false; }
+    }
+    // If macOS is already installed on the disk, booting without Cmd+R lands on Setup Assistant
+    // (e.g. Country) or the already-configured desktop/MiniBuddy (SSH reachable). Detect both
+    // before open_recovery_terminal(), because sending Esc on Setup Assistant opens VoiceOver
+    // Tutorial and makes Recovery Terminal retries fail.
+    auto detect_installed_macos = [&](const char* phase) {
+        if (ssh_ok(8000, false)) {
+            log(std::string("booting recovery (") + phase + "): installed macOS account is already reachable; preserving disk and continuing sign-in");
+            std::error_code ec;
+            fs::remove(vm_dir_ + "\\orchard-installing", ec);
+            if (setup_detected) *setup_detected = true;
+            return true;
+        }
+        std::vector<uint8_t> frame; int fw = 0, fh = 0;
+        if (screen_dump(frame, fw, fh)) {
+            const auto first = recognize_setup_assistant(frame.data(), fw, fh);
+            if (first.step != SetupAssistantStep::Unknown) {
+                Sleep(2000);
+                std::vector<uint8_t> confirm; int cw = 0, ch = 0;
+                if (screen_dump(confirm, cw, ch) &&
+                    recognize_setup_assistant(confirm.data(), cw, ch).step == first.step) {
+                    log(std::string("booting recovery (") + phase + "): installed macOS Setup Assistant detected; preserving disk and continuing account setup");
+                    std::error_code ec;
+                    fs::remove(vm_dir_ + "\\orchard-installing", ec);
+                    if (setup_detected) *setup_detected = true;
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    if (detect_installed_macos("pre-terminal")) return true;
+    if (!open_recovery_terminal()) {
+        // An already-installed macOS can finish booting while Recovery Terminal retries run.
+        if (detect_installed_macos("post-terminal")) return true;
+        fail("Orchard couldn't take control of the macOS installer.");
+        return false;
+    }
+    return true;
+}
+
+bool Provisioner::step_install() {
+    auto dump = [this](std::vector<uint8_t>& p, int& w, int& h) { return screen_dump(p, w, h); };
+    auto verdict = [this, &dump](int timeout, const char* step, const std::function<void(int)>& tick) {
+        const auto result = wait_verdict(this, dump, timeout, tick);
+        log(std::string(step) + " verdict: " + (result == Verdict::Green ? "success" : result == Verdict::Red ? "command failed" : "no verdict before timeout"));
+        if (result != Verdict::Green) {
+            std::error_code ec;
+            fs::copy_file(root_ + "\\cache\\tmp\\prov_screen.ppm", root_ + "\\logs\\installer-error-screen.ppm",
+                          fs::copy_options::overwrite_existing, ec);
+        }
+        return result;
+    };
+    // Inspect structured diskutil data, not human-readable labels which vary across macOS
+    // versions. The exact mount point and writable flag both have to match.
+    const std::string pick_target =
+        "V=; for c in '/Volumes/Macintosh HD' /Volumes/MacintoshHD; do "
+        "I=$(diskutil info -plist \"$c\" 2>/dev/null) || continue; "
+        "M=$(printf '%s' \"$I\" | plutil -extract MountPoint raw -o - - 2>/dev/null); "
+        "W=$(printf '%s' \"$I\" | plutil -extract WritableVolume raw -o - - 2>/dev/null); "
+        "[ \"$M\" = \"$c\" ] && [ \"$W\" = true ] && V=$c; done; [ -n \"$V\" ]";
+    set(ProvState::PreparingDisk, 46, "Preparing the disk");
+    // The system disk is the internal physical disk that holds neither OpenCore nor the installer.
+    // If it already carries "Macintosh HD" with the Install app (an interrupted earlier run), keep it.
+    if (!guest_shell(
+        "if ( " + pick_target + " ); then true; "
+        "elif [ -e '/Volumes/Macintosh HD' ] || [ -e /Volumes/MacintoshHD ]; then false; else "
+        "T=; for d in $(diskutil list internal physical | grep '^/dev/disk' | cut -d' ' -f1); do "
+        "diskutil list $d | grep -qE 'OPENCORE|Installer|RECOVERY' || T=$d; done; "
+        "[ -n \"$T\" ] && diskutil eraseDisk APFS 'Macintosh HD' GPT $T; fi")) {
+        fail("Orchard couldn't send the disk preparation command. Save a diagnostic report."); return false;
+    }
+    if (verdict(180 * slow_, "disk preparation", nullptr) != Verdict::Green) { fail("The disk for macOS couldn't be prepared."); return false; }
+
+    // Resolve the verified target: a mounted, writable volume (never a bare directory on the
+    // read-only Recovery root, which is what made the old script fail with //Install.XXXX).
+    if (!guest_shell(pick_target)) { fail("Orchard couldn't check the prepared disk. Save a diagnostic report."); return false; }
+    if (verdict(60 * slow_, "disk selection", nullptr) != Verdict::Green) { fail("The prepared disk wasn't available to the installer."); return false; }
+
+    set(ProvState::CopyingInstaller, 50, "Copying the installer", "This takes a few minutes");
+    auto stage_script = read_all(root_ + "\\src\\orchard-guest\\provision\\orchard-stage-installer.sh");
+    stage_script.erase(std::remove(stage_script.begin(), stage_script.end(), '\r'), stage_script.end());
+    if (stage_script.empty()) { fail("The installer preparation script is missing. Repair the Orchard installation."); return false; }
+    if (!guest_shell("(\n" + pick_target + " &&\n" + recovery_script_transfer(stage_script, "/tmp/orchard-stage-installer.sh") +
+                " &&\nsh /tmp/orchard-stage-installer.sh \"$V\"\n) > /tmp/orchard-copy.log 2>&1",
+                "/tmp/orchard-copy.log")) {
+        fail("Orchard couldn't send the installer copy command. Save a diagnostic report."); return false;
+    }
+    if (verdict(7200 * slow_, "installer copy", [this](int t) {
+            std::lock_guard<std::mutex> l(mu_); snap_.percent = 50 + std::min(7.0, t / 60.0);
+            snap_.detail = "Preparing the local installer; " + std::to_string(t / 60) + " min elapsed. Your downloaded installer is kept.";
+        }) != Verdict::Green) {
+        fail("The macOS installer couldn't be copied to the disk."); return false;
+    }
+
+    // License acceptance was given explicitly by the user in the setup wizard (recorded in
+    // runtime\config\license-acceptance.json) before begin() could be called.
+    set(ProvState::Installing, 58, "Installing macOS", "Your PC can be used normally meanwhile");
+    // The stage script names the app it verified (on the target, or on the installer disk
+    // when nothing had to be copied); an older script leaves only the target's app.
+    if (!guest_shell(pick_target + " && A=$(cat /tmp/orchard-installer-app 2>/dev/null); "
+                "[ -x \"$A/Contents/Resources/startosinstall\" ] || A=$(ls -d \"$V\"/Applications/Install\\ macOS*.app | head -1); "
+                // startosinstall restarts the VM when it succeeds. If it refuses the no-copy app on
+                // the installer disk, stage the normal copy onto the target and run that one.
+                "[ -n \"$A\" ] && { \"$A/Contents/Resources/startosinstall\" --agreetolicense --volume \"$V\" || "
+                "{ case \"$A\" in \"$V\"/*) false;; esac && echo 'No-copy installer refused; copying it' && "
+                "ORCHARD_STAGE_COPY=1 sh /tmp/orchard-stage-installer.sh \"$V\" && A=$(cat /tmp/orchard-installer-app) && "
+                "\"$A/Contents/Resources/startosinstall\" --agreetolicense --volume \"$V\"; }; } > /tmp/orchard-install.log 2>&1",
+                "/tmp/orchard-install.log")) {
+        fail("Orchard couldn't start the macOS installation command. Save a diagnostic report."); return false;
+    }
+    std::ofstream(vm_dir_ + "\\orchard-installing", std::ios::binary) << "startosinstall launched\n";
+    return true;
+}
+
+bool Provisioner::step_wait_first_boot() {
+    // startosinstall prepares, then restarts into the installer, which restarts several more
+    // times. Progress is tracked by the disk's growth; completion is the first macOS boot that
+    // stays up with the disk quiet.
+    // On a resumed install the disk may already hold most or all of macOS (> 20 GiB). Anchor
+    // growth to at most the ~20 GiB post-copy baseline so progress does not stay pinned at 58%.
+    constexpr uint64_t kPostCopyBaseline = 20ull * 1024 * 1024 * 1024;
+    const uint64_t start = std::min(disk_bytes(), kPostCopyBaseline);
+    const auto began = std::chrono::steady_clock::now();
+    int last_detail_minute = -1;
+    int last_wake = -60;
+    bool first_poll = true;
+    bool saw_dark = false;          // a restart (dark boot screen) happened since the install began
+    int card_since = -1;            // a Setup Assistant card has been on screen since
+    int quiet_since = -1;           // the disk image has not grown since
+    uint64_t last_size = disk_bytes();
+    int last_trace_slot = -1;
+    int dark_since = -1;            // the screen has stayed dark (< 5 % lit) since
+    // A retry that finds macOS already fully written needs no long wait to tell a black first
+    // boot from a running install: 10 minutes instead of 45.
+    const int dark_limit = (disk_bytes() >= 36000000000ull ? 10 * 60 : 45 * 60) * slow_;
+    uint64_t dark_size = 0;         // disk size when it went dark
+    for (int t = 0; t < 4 * 3600 * slow_;) {
+        if (!first_poll) {
+            const int interval = t < 180 ? 5 : 10;
+            Sleep(interval * 1000);
+        }
+        first_poll = false;
+        t = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - began).count());
+        if (t / 60 != last_detail_minute) {
+            last_detail_minute = t / 60;
+            std::lock_guard<std::mutex> l(mu_);
+            snap_.detail = "macOS is installing and may restart several times. Waiting for initial setup; " +
+                           std::to_string(t / 60) + " min elapsed.";
+        }
+        if (!vm_running()) {  // the guest powered off rather than restarting: start it again
+            log("runtime stopped during install; starting it again");
+            reims("start wsm-default");
+            continue;
+        }
+        if (recover_paused_setup_vm()) {
+            if (snapshot().state == ProvState::Failed) return false;
+            continue;
+        }
+        if (out_of_space(2ull * 1000 * 1000 * 1000)) return false;
+        // Recognize a stable first-boot Setup Assistant screen before the Recovery error-color
+        // heuristic. Country/Welcome screens can contain enough red pixels to look like the
+        // synthetic failure verdict; a confirmed known setup screen is stronger evidence.
+        std::vector<uint8_t> frame; int frame_w = 0, frame_h = 0;
+        const bool captured = screen_dump(frame, frame_w, frame_h);
+        const auto setup_screen = captured ? recognize_setup_assistant(frame.data(), frame_w, frame_h) : SetupAssistantAction{};
+        if (captured) {
+            const uint64_t size_now = disk_bytes();
+            if (size_now != last_size) { last_size = size_now; quiet_since = -1; }
+            else if (quiet_since < 0) quiet_since = t;
+            size_t lit = 0, total = 0;
+            for (size_t i = 0; i + 2 < frame.size(); i += 3 * 97) { ++total; if (frame[i] + frame[i + 1] + frame[i + 2] > 60) ++lit; }
+            if (total && lit * 20 < total) saw_dark = true;          // < 5 % lit: boot or install screen
+            // A first boot that never shows a picture: on some AMD PCs the installed macOS ran
+            // (the disk kept changing) with a black screen for hours, so Setup Assistant was never
+            // recognised and setup sat at 74-92 %. Recovery's screen works there. Once macOS is
+            // fully written (>= 36 GB) and the screen has stayed dark for 45 minutes with the disk
+            // barely growing, continue with the account setup from Recovery; SSH proves the result.
+            const bool dark_now = total && lit * 20 < total;
+            if (!dark_now) dark_since = -1;
+            else if (dark_since < 0) { dark_since = t; dark_size = size_now; }
+            if (dark_now && t - dark_since >= dark_limit && size_now >= 36000000000ull &&
+                size_now < dark_size + 100000000ull) {
+                log("first boot shows no picture for " + std::to_string(dark_limit / 60) + " min with macOS written (" + std::to_string(size_now / 1000000000ull) +
+                    " GB); continuing with account setup from Recovery");
+                std::error_code ec;
+                fs::remove(vm_dir_ + "\\orchard-installing", ec);
+                return true;
+            }
+            // Every 5 minutes, what the install is doing: the 92 % reports only ever had "took
+            // longer than 4 hours", with no way to tell a slow install from a guest that stopped.
+            if (t / 300 != last_trace_slot) {
+                last_trace_slot = t / 300;
+                char line[200];
+                snprintf(line, sizeof(line), "install trace: %d min, disk %.1f GB, unchanged %d min, screen %d%% lit, %s",
+                         t / 60, static_cast<double>(size_now) / 1e9, quiet_since >= 0 ? (t - quiet_since) / 60 : 0,
+                         total ? static_cast<int>(lit * 100 / total) : 0,
+                         setup_screen.step != SetupAssistantStep::Unknown ? "setup screen" : (saw_dark ? "restarted" : "no restart yet"));
+                log(line);
+            }
+            const bool card = setup_screen.step == SetupAssistantStep::Unknown &&
+                              setup_assistant_card_visible(frame.data(), frame_w, frame_h);
+            if (!card) card_since = -1;
+            else if (card_since < 0) card_since = t;
+            if (card && saw_dark && t >= 8 * 60 * slow_ && t - card_since >= 90 * slow_ && quiet_since >= 0 && t - quiet_since >= 120 * slow_) {
+                log("macOS initial setup detected (unrecognised Setup Assistant screen, disk quiet); starting Orchard account setup");
+                std::error_code ec;
+                fs::remove(vm_dir_ + "\\orchard-installing", ec);
+                return true;
+            }
+        }
+        if (captured && setup_screen.step != SetupAssistantStep::Unknown) {
+            Sleep(2000);
+            std::vector<uint8_t> confirmation; int cw = 0, ch = 0;
+            if (screen_dump(confirmation, cw, ch) &&
+                recognize_setup_assistant(confirmation.data(), cw, ch).step == setup_screen.step) {
+                log("macOS initial setup detected; starting Orchard account setup");
+                std::error_code ec;
+                fs::remove(vm_dir_ + "\\orchard-installing", ec);
+                return true;
+            }
+        }
+        // Recovery paints a red verdict when startosinstall fails. A lit red screen is not a
+        // successful first boot; keep the screen for diagnostics and stop instead of claiming 95%.
+        const auto screen_verdict = captured ? read_verdict(frame, frame_w, frame_h) : Verdict::None;
+        if (captured && screen_verdict == Verdict::None) {
+            std::error_code ec;
+            fs::create_directories(root_ + "\\logs", ec);
+            fs::copy_file(root_ + "\\cache\\tmp\\prov_screen.ppm", root_ + "\\logs\\last-installer-screen.ppm",
+                          fs::copy_options::overwrite_existing, ec);
+        }
+        if (captured && screen_verdict == Verdict::Red) {
+            std::error_code ec;
+            fs::remove(vm_dir_ + "\\orchard-installing", ec);
+            fs::create_directories(root_ + "\\logs", ec);
+            fs::copy_file(root_ + "\\cache\\tmp\\prov_screen.ppm", root_ + "\\logs\\installer-error-screen.ppm",
+                          fs::copy_options::overwrite_existing, ec);
+            fail("The macOS installer reported an error before first boot. Save a diagnostic report.");
+            return false;
+        }
+        uint64_t now = disk_bytes();
+        const uint64_t grown_bytes = now > start ? now - start : 0;
+        // From startosinstall to first boot the disk grows ~38 GB on Tahoe (~19 GB preparing, ~19 GB
+        // installing; measured on the D: test runs, with and without the staged copy). The old
+        // 14 GB divisor reached 92 % after a third of the install and then sat there for an hour.
+        double grown = static_cast<double>(grown_bytes) / (36.0 * 1024 * 1024 * 1024);
+        {
+            std::lock_guard<std::mutex> l(mu_);
+            snap_.percent = std::max(snap_.percent, std::min(92.0, 58 + grown * 34));
+        }
+        // A quiet qcow2 may still be actively written within already allocated blocks. Recovery
+        // Terminal remaining on screen means startosinstall has not reached first boot yet.
+        // File size and a lit screen do not prove installation has completed. Wake a sleeping
+        // display and wait for a positively recognised initial setup screen instead.
+        if (captured && t - last_wake >= 60 && screen_fraction_nonblack() <= 0.05) {
+            last_wake = t;
+            // Some Tahoe screens ignore Shift alone while asleep. Move the pointer without
+            // clicking anything, then wake the keyboard, as confirmed in issue #42.
+            orchard::core::QmpUnixClient q(vm_dir_ + "\\qmp.sock");
+            std::string response;
+            q.execute("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":["
+                      "{\"type\":\"abs\",\"data\":{\"axis\":\"x\",\"value\":1000}},"
+                      "{\"type\":\"abs\",\"data\":{\"axis\":\"y\",\"value\":1000}}]}}", response);
+            q.send_key_qcode("shift");
+        }
+    }
+    fail("Installing macOS took longer than " + std::to_string(4 * slow_) + " hours and was stopped." + orchard::runtime::nested_vm_note());
+    return false;
+}
+
+// ---------------------------------------------------------------- first-boot setup
+//
+// After the install, macOS would stop at Setup Assistant with no account Orchard can use. The
+// fix runs offline, from the installed disk's own Recovery (no installer image needed, so it
+// also works after the installer was cleaned up):
+//   payload folder on Windows -> QEMU virtual FAT USB stick "ORCHARDPAYLOAD"
+//   reboot holding Cmd+R (tapped: OpenCore's KeySupport forgets keys that don't repeat)
+//   Terminal via Shift+Cmd+T -> sh orchard-offline-setup.sh -> green/red verdict
+//   normal boot -> auto-login -> SSH with the new key proves it.
+
+namespace {
+
+int run_quiet(const std::string& cmdline, DWORD timeout_ms) {
+    STARTUPINFOA si{}; si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    std::string cl = cmdline;
+    if (!orchard::runtime::create_owned_process_a(nullptr, cl.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) return -1;
+    if (WaitForSingleObject(pi.hProcess, timeout_ms) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 255);
+    DWORD code = 255;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    return static_cast<int>(code);
+}
+
+int run_quiet_capture(const std::string& cmdline, DWORD timeout_ms, std::string& out) {
+    out.clear();
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE rd = nullptr, wr = nullptr;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return -1;
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    HANDLE nul = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+    STARTUPINFOA si{}; si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput = nul; si.hStdOutput = wr; si.hStdError = wr;
+    PROCESS_INFORMATION pi{};
+    std::string cl = cmdline;
+    BOOL started = orchard::runtime::create_owned_process_a(nullptr, cl.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    CloseHandle(wr);
+    if (!started) { CloseHandle(rd); return -1; }
+    if (WaitForSingleObject(pi.hProcess, timeout_ms) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 255);
+    DWORD avail = 0;
+    while (PeekNamedPipe(rd, nullptr, 0, nullptr, &avail, nullptr) && avail > 0 && out.size() < 512) {
+        char buf[256];
+        DWORD got = 0;
+        const DWORD want = std::min<DWORD>(avail, sizeof(buf));
+        if (!ReadFile(rd, buf, want, &got, nullptr) || got == 0) break;
+        out.append(buf, got);
+    }
+    DWORD code = 255;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(rd);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    while (!out.empty() && (out.back() == '\r' || out.back() == '\n' || out.back() == ' ')) out.pop_back();
+    return static_cast<int>(code);
+}
+
+std::string read_all(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+
+// /etc/kcpassword: the auto-login password, NUL-terminated, padded to 12 bytes, XORed with
+// Apple's fixed key.
+std::string kcpassword(const std::string& pw) {
+    static const unsigned char key[] = {0x7D, 0x89, 0x52, 0x23, 0xD2, 0xBC, 0xDD, 0xEA, 0xA3, 0xB9, 0x1F};
+    std::string b = pw + '\0';
+    while (b.size() % 12) b.push_back('\0');
+    for (size_t i = 0; i < b.size(); ++i) b[i] = static_cast<char>(static_cast<unsigned char>(b[i]) ^ key[i % sizeof(key)]);
+    return b;
+}
+
+} // namespace
+
+bool Provisioner::make_payload(std::string& dir, std::string& err) {
+    if (!ssh_tools_available()) { err = ssh_tools_missing_message(); return false; }
+    const std::string guest = root_ + "\\runtime\\config\\guest";
+    const std::string key = guest + "\\id_ed25519", pwfile = guest + "\\password";
+    std::error_code ec;
+    fs::create_directories(guest, ec);
+    // The runtime's SSH key: made once, on this PC, never shipped.
+    if (!fs::exists(key, ec)) {
+        int rc = run_quiet(ssh_tool_command("ssh-keygen") + " -q -t ed25519 -N \"\" -C orchard-runtime -f \"" + key + "\"", 60000);
+        if (rc != 0 || !fs::exists(key + ".pub", ec)) { err = "Windows' OpenSSH client (ssh-keygen) isn't available."; return false; }
+    }
+    // OpenSSH refuses a private key other accounts can read.
+    if (ssh_private_key_path(root_).empty()) { err = "Orchard couldn't protect its private SSH key."; return false; }
+    // The runtime account's password (only for auto-login; Orchard itself logs in with the key).
+    std::string pw = read_all(pwfile);
+    while (!pw.empty() && (pw.back() == '\n' || pw.back() == '\r' || pw.back() == ' ')) pw.pop_back();
+    if (pw.empty()) {
+        static const char cs[] = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789";
+        std::random_device rd;   // MSVC: rand_s, a CSPRNG
+        for (int i = 0; i < 20; ++i) pw.push_back(cs[rd() % (sizeof(cs) - 1)]);
+        std::ofstream(pwfile, std::ios::binary | std::ios::trunc) << pw;
+    }
+    dir = root_ + "\\cache\\tmp\\orchard-payload";
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    std::ofstream(dir + "\\authorized_keys", std::ios::binary) << read_all(key + ".pub");
+    std::ofstream(dir + "\\password", std::ios::binary) << pw;
+    std::string kc = kcpassword(pw);
+    std::ofstream(dir + "\\kcpassword", std::ios::binary).write(kc.data(), static_cast<std::streamsize>(kc.size()));
+    fs::copy_file(root_ + "\\src\\orchard-guest\\provision\\orchard-offline-setup.sh", dir + "\\orchard-offline-setup.sh",
+                  fs::copy_options::overwrite_existing, ec);
+    if (ec) { err = "Orchard's setup files are missing. Reinstall Orchard."; return false; }
+    return true;
+}
+
+// While setup drives the runtime, nothing else may start it (RuntimeHost checks this file).
+Provisioner::SetupLock::SetupLock(const std::string& root) : path_(root + "\\runtime\\config\\setup-running") {
+    std::error_code ec;
+    fs::create_directories(fs::path(path_).parent_path(), ec);
+    std::ofstream(path_) << "setup\n";
+}
+Provisioner::SetupLock::~SetupLock() { std::error_code ec; fs::remove(path_, ec); }
+
+// Power off, wait until that QEMU is really gone (it holds the SSH port and the disk for a
+// moment after the stop), then start; a start that fails is retried.
+bool Provisioner::restart_vm() {
+    reims("stop " + vm_ + " --force");
+    for (int i = 0; i < 30 && vm_running(); ++i) Sleep(1000);
+    Sleep(3000);
+    for (int t = 0; t < 4; ++t) {
+        if (reims("start " + vm_) == 0) return true;
+        log("start failed, retrying");
+        reims("stop " + vm_ + " --force");
+        Sleep(5000);
+    }
+    return false;
+}
+
+bool Provisioner::boot_into_recovery() {
+    orchard::core::QmpUnixClient q(vm_dir_ + "\\qmp.sock");
+    auto key_events = [&](bool down, std::initializer_list<const char*> keys) {
+        std::string ev;
+        for (const char* k : keys)
+            ev += std::string(ev.empty() ? "" : ",") + "{\"type\":\"key\",\"data\":{\"down\":" + (down ? "true" : "false") +
+                  ",\"key\":{\"type\":\"qcode\",\"data\":\"" + k + "\"}}}";
+        std::string r;
+        q.execute("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[" + ev + "]}}", r, 1000);
+    };
+    auto dump = [this](std::vector<uint8_t>& p, int& w, int& h) { return screen_dump(p, w, h); };
+    for (int attempt = 0; attempt < 4; ++attempt) {   // the Cmd+R tap misses about half the time
+        if (!restart_vm()) return false;
+        // QEMU's socket is up within a second; tap Cmd+R through OpenCore's start (25 s).
+        for (int i = 0; i < 50; ++i) { std::string r; if (q.execute("{\"execute\":\"query-status\"}", r, 500)) break; Sleep(200); }
+        auto t0 = std::chrono::steady_clock::now();
+        while (std::chrono::steady_clock::now() - t0 < std::chrono::seconds(25)) {
+            key_events(true, {"meta_l", "r"});
+            Sleep(40);
+            key_events(false, {"r"});
+            Sleep(40);
+        }
+        key_events(false, {"meta_l"});
+        // Recovery takes ~60-100 s. Wait until the screen is lit and has stopped changing (the
+        // boot progress bar moves; Recovery's options window sits still), then open Terminal by
+        // its shortcut. Nothing is typed until a window has visibly appeared, so keystrokes can
+        // never land in Recovery's options window (Enter there would start a restore flow).
+        auto signature = [&](uint64_t& sig) {
+            std::vector<uint8_t> px; int w = 0, h = 0;
+            if (!screen_dump(px, w, h)) return false;
+            uint64_t s = 1469598103934665603ull; size_t lit = 0, n = 0;
+            std::vector<bool> seen(4096, false);
+            int colours = 0;
+            for (int y = 0; y < h; y += 8)
+                for (int x = 0; x < w; x += 8, ++n) {
+                    const uint8_t* p = &px[(static_cast<size_t>(y) * w + x) * 3];
+                    s = (s ^ (p[0] >> 3) ^ ((p[1] >> 3) << 5) ^ ((p[2] >> 3) << 10)) * 1099511628211ull;
+                    if (p[0] + p[1] + p[2] > 60) ++lit;
+                    int q = (p[0] >> 4) << 8 | (p[1] >> 4) << 4 | (p[2] >> 4);
+                    if (!seen[q]) { seen[q] = true; ++colours; }
+                }
+            // 0 = not a UI yet: mostly black (Apple logo), or a plain screen (the firmware's grey
+            // one right after the Cmd+R start). Recovery has a gradient, a window and icons.
+            sig = (n && lit * 20 > n && colours >= 24) ? s : 0;
+            return true;
+        };
+        uint64_t prev = 0;
+        int settled = 0;
+        bool opened = false;
+        for (int t = 0; t < 300 * slow_ && !opened; t += 5) {
+            Sleep(5000);
+            uint64_t sig = 0;
+            bool got = signature(sig);
+            log("recovery wait " + std::to_string(t) + " s: " + (!got ? "no screen" : sig == 0 ? "not a UI yet" : "UI") +
+                ", still " + std::to_string(sig != 0 && sig == prev ? settled + 1 : 0));
+            if (!got || sig == 0) { settled = 0; prev = 0; continue; }
+            settled = (sig == prev) ? settled + 1 : 0;
+            prev = sig;
+            if (settled < 3) continue;                           // unchanged for 15 s
+            for (int tries = 0; tries < 3 && !opened; ++tries) {
+                uint64_t before = sig, after = 0;
+                q.send_key_qcode("esc");
+                Sleep(800);
+                if (!q.send_key_combo({"shift", "meta_l", "t"}, 100)) log("couldn't send Recovery Terminal shortcut");
+                Sleep(6000);
+                signature(after);
+                bool term = terminal_visible();
+                log(std::string("terminal shortcut: screen ") + (after != before ? "changed" : "unchanged") + ", terminal " + (term ? "seen" : "not seen"));
+                if (after != 0 && after != before && term) opened = true;
+            }
+            if (!opened) { settled = 0; prev = 0; }
+        }
+        if (opened) {
+            Sleep(3000);   // let Terminal finish opening before typing
+            // Only Recovery has the payload stick next to a writable Data volume; normal macOS
+            // has no root Terminal here at all, so this can't succeed by accident.
+            guest_shell("ls /Volumes/*/orchard-offline-setup.sh >/dev/null");
+            if (wait_verdict(this, dump, 60, nullptr) == Verdict::Green) return true;
+        }
+        log("Recovery Terminal not confirmed (attempt " + std::to_string(attempt + 1) + ")");
+    }
+    return false;
+}
+
+// Setup Assistant came back although offline setup marked it done (seen on Tahoe: Country,
+// account and FileVault screens at first boot, then a 20-minute timeout). Orchard's key and sudo
+// already work at that point, so finish it from inside: the setup markers and MDM-style skip
+// keys again, then end Setup Assistant and restart loginwindow, which auto-logs in.
+bool Provisioner::skip_setup_assistant_via_ssh() const {
+    const std::string key = ssh_private_key_path(root_);
+    if (key.empty()) return false;
+    const std::string script =
+        "D=/private/var/db; S=$D/ConfigurationProfiles/Settings\n"
+        "touch $D/.AppleSetupDone $D/.AppleDiagnosticsSetupDone; chown root:wheel $D/.AppleSetupDone; chmod 644 $D/.AppleSetupDone\n"
+        "rm -f $D/.AppleSetupTermsOfService $D/.AppleSetupResume\n"
+        "mkdir -p $S; touch $S/.cloudConfigProfileInstalled $S/.cloudConfigRecordNotFound\n"
+        "rm -f $S/.cloudConfigHasActivationRecord $S/.cloudConfigRecordFound\n"
+        "defaults write /Library/Preferences/com.apple.loginwindow autoLoginUser orchard\n"
+        "chmod 644 /Library/Preferences/com.apple.loginwindow.plist\n"
+        "touch /Users/orchard/.skipbuddy; chown orchard:staff /Users/orchard/.skipbuddy\n"
+        "pkill -x 'Setup Assistant'; pkill -x SetupAssistantSpringboard; sleep 2\n"
+        "launchctl kickstart -k system/com.apple.loginwindow 2>/dev/null || pkill -x loginwindow\n"
+        "exit 0\n";
+    const std::string cmd = ssh_tool_command("ssh") + " -i \"" + key + "\"" +
+        " -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR"
+        " -o ConnectTimeout=8 -p " + std::to_string(runtime_ssh_port(root_, vm_)) +
+        " orchard@127.0.0.1 \"printf %s " + guest_command_base64(script) + " | base64 -D | sudo -n /bin/sh\"";
+    return run_quiet(cmd, 30000) == 0;
+}
+
+bool Provisioner::request_guest_restart() const {
+    const std::string key = ssh_private_key_path(root_);
+    if (key.empty()) return false;
+    const std::string cmd = ssh_tool_command("ssh") + " -i \"" + key + "\"" +
+        " -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR"
+        " -o ConnectTimeout=8 -p " + std::to_string(runtime_ssh_port(root_, vm_)) +
+        " orchard@127.0.0.1 \"sudo -n /sbin/shutdown -r now\"";
+    return run_quiet(cmd, 15000) == 0;
+}
+
+bool Provisioner::ssh_ok(uint32_t timeout_ms, bool require_desktop) const {
+    const std::string key = ssh_private_key_path(root_);
+    if (key.empty()) return false;
+    std::string cmd = ssh_tool_command("ssh") + " -i \"" + key + "\"" +
+                      " -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR"
+                      " -o ConnectTimeout=8 -p " + std::to_string(runtime_ssh_port(root_, vm_)) +
+                      // sshd answers before anyone is signed in: ready means Orchard's account owns the
+                      // desktop (auto-login got past any first-run screen) and sudo needs no password.
+                      " orchard@127.0.0.1 \"sudo -n true";
+    if (require_desktop) cmd += " && [ \\\"$(stat -f %Su /dev/console)\\\" = orchard ] && "
+                               "pgrep -x Finder >/dev/null && ! pgrep -x 'Setup Assistant' >/dev/null && "
+                               "! pgrep -x SetupAssistantSpringboard >/dev/null";
+    cmd += "\"";
+    return run_quiet(cmd, timeout_ms) == 0;
+}
+
+bool Provisioner::ssh_signin_status(uint32_t timeout_ms, std::string& summary) const {
+    const std::string key = ssh_private_key_path(root_);
+    if (key.empty()) return false;
+    const std::string cmd = ssh_tool_command("ssh") + " -i \"" + key + "\"" +
+        " -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR"
+        " -o ConnectTimeout=8 -p " + std::to_string(runtime_ssh_port(root_, vm_)) +
+        " orchard@127.0.0.1 \"sudo -n true && echo console=$(stat -f %Su /dev/console) "
+        "finder=$(pgrep -x Finder | wc -l | tr -d ' ') "
+        "sa=$(pgrep -x 'Setup Assistant' | wc -l | tr -d ' ') "
+        "sb=$(pgrep -x SetupAssistantSpringboard | wc -l | tr -d ' ') "
+        "uau=$(pgrep -x UserAccountUpdater | wc -l | tr -d ' ')\"";
+    return run_quiet_capture(cmd, timeout_ms, summary) == 0;
+}
+
+// Only act on an exactly recognised setup screen, never an arbitrary blue button.
+bool Provisioner::click_blue_button(int* clicked_step) {
+    std::vector<uint8_t> px; int w = 0, h = 0;
+    if (!screen_dump(px, w, h)) return false;
+    const auto first = recognize_setup_assistant(px.data(), w, h);
+    if (!setup_action_clickable(first.step)) return false;
+    Sleep(500);
+    if (!screen_dump(px, w, h)) return false;
+    const auto second = recognize_setup_assistant(px.data(), w, h);
+    if (second.step != first.step || std::abs(second.x - first.x) > 128 || std::abs(second.y - first.y) > 128) return false;
+    log("handling a recognised first-sign-in setup screen (step " + std::to_string(static_cast<int>(first.step)) + ")");
+    if (clicked_step) *clicked_step = static_cast<int>(first.step);
+    return orchard::core::QmpUnixClient(vm_dir_ + "\\qmp.sock").send_mouse_click(first.x, first.y);
+}
+
+bool Provisioner::step_first_boot_setup() {
+    set(ProvState::FirstBoot, 93, "Setting up macOS for Orchard", "Creating the runtime's account");
+    if (ssh_ok(30000)) { log("first-boot setup: already reachable"); return true; }
+    if (ssh_ok(10000, false)) {
+        log("first-boot setup: account and key already work; resuming desktop setup without Recovery");
+        return wait_for_first_sign_in();
+    }
+    std::string dir, err;
+    if (!make_payload(dir, err)) { fail(err); return false; }
+
+    // The payload as a read-only FAT stick, only for this boot.
+    // macOS is at the read-only Setup Assistant Country screen, which ignores ACPI shutdown;
+    // force-stopping here avoids a 90 s ACPI timeout before Recovery starts.
+    reims("stop " + vm_ + " --force");
+    if (reims("set " + vm_ + " --extra-args \"" + payload_extra_args(dir) + "\"") != 0) {
+        fail("Orchard couldn't attach its setup files to Recovery. Save a diagnostic report.");
+        return false;
+    }
+    bool ok = boot_into_recovery();
+    if (ok) {
+        set(ProvState::FirstBoot, 95, "Setting up macOS for Orchard", "Account, sign-in and remote access");
+        auto dump = [this](std::vector<uint8_t>& p, int& w, int& h) {
+            if (!screen_dump(p, w, h)) return false;
+            if (read_verdict(p, w, h) == Verdict::None) {
+                std::error_code ec;
+                fs::create_directories(root_ + "\\logs", ec);
+                fs::copy_file(root_ + "\\cache\\tmp\\prov_screen.ppm", root_ + "\\logs\\last-account-screen.ppm",
+                              fs::copy_options::overwrite_existing, ec);
+            }
+            return true;
+        };
+        ok = guest_shell("P=$(dirname \"$(ls /Volumes/*/orchard-offline-setup.sh | head -1)\") && "
+                         "{ sh \"$P/orchard-offline-setup.sh\" \"$P\" > /tmp/orchard-offline.log 2>&1 || "
+                         "{ tail -n 16 /tmp/orchard-offline.log; sleep 15; false; }; }") &&
+             wait_verdict(this, dump, 300, nullptr) == Verdict::Green;
+        if (!ok) err = "macOS couldn't be set up for Orchard.";
+    } else {
+        err = "Orchard couldn't start macOS's recovery system to finish the setup.";
+    }
+    // Shut Recovery down from the inside, so what the script wrote is on the disk (a forced
+    // power-off right after it lost the new key and auto-login), then a normal start without
+    // the stick (RuntimeHost adds Orchard's own options later).
+    if (ok) {
+        // macOS's sync only queues the writes; give them time, then let QEMU flush its image
+        // (stop) and exit cleanly (quit). Killing QEMU loses the qcow2 index entries it still
+        // holds in memory, and with them everything the script wrote.
+        guest_shell("sync; sync");
+        Sleep(10000);
+        orchard::core::QmpUnixClient q(vm_dir_ + "\\qmp.sock");
+        std::string r;
+        q.execute("{\"execute\":\"stop\"}", r, 30000);
+        q.execute("{\"execute\":\"quit\"}", r, 30000);
+        for (int i = 0; i < 60 && vm_running(); ++i) Sleep(1000);
+    }
+    reims("stop " + vm_ + " --force");   // only if it's somehow still there
+    // Enable the fast runtime QEMU options immediately before 96% first boot (VNC frame push,
+    // 32 MiB qcow2 L2 cache, detect-zeroes, and dedicated input/capture QMP sockets) so apps
+    // launch with low latency the instant setup finishes without requiring an extra restart.
+    {
+        std::string d = vm_dir_;
+        for (auto& c : d) if (c == '\\') c = '/';
+        reims("set " + vm_ + " --extra-args \"-vnc 127.0.0.1:15,display=gfx -set drive.disk.detect-zeroes=on -set drive.disk.l2-cache-size=32M"
+              " -qmp " + qemu_extra_arg("unix:" + qemu_option_path(d) + "/orchard-in.sock,server=on,wait=off") +
+              " -qmp " + qemu_extra_arg("unix:" + qemu_option_path(d) + "/orchard-cap.sock,server=on,wait=off") + display_args() + "\"");
+    }
+    std::error_code ec;
+    fs::remove_all(dir, ec);   // holds the password in clear text
+    if (!ok) { fail(err); return false; }
+
+    set(ProvState::FirstBoot, 96, "Starting macOS", "First sign-in");
+    // The SSH forward is present only when networking is enabled at the next boot.
+    if (reims("set " + vm_ + " --network true") != 0) {
+        fail("Orchard couldn't enable the macOS runtime's network for first sign-in.");
+        return false;
+    }
+    if (reims("set " + vm_ + " --audio true") != 0) {
+        fail("Orchard couldn't enable audio for the macOS runtime.");
+        return false;
+    }
+    if (!restart_vm()) { fail("macOS didn't start after setup."); return false; }
+    return wait_for_first_sign_in();
+}
+
+bool Provisioner::wait_for_first_sign_in() {
+    set(ProvState::FirstBoot, 96, "Starting macOS", "Finishing first sign-in");
+    // Signed in when Orchard's key works (and sudo needs no password). Apple's first-run screen may
+    // still want one "Get Started" click; press it when it shows.
+    const auto start = std::chrono::steady_clock::now();
+    int last_click = 0;
+    int last_diag_frame = -30;
+    int last_diag_log = -60;
+    int last_ssh_probe = -15;
+    int last_wake = -60;
+    int welcome_since = -1;
+    int ssh_stalled_since = -1;
+    int last_clicked_step = 0;
+    int same_step_clicks = 0;
+    int stopped_restarts = 0;
+    const bool new_install = !fs::exists(root_ + "\\runtime\\config\\runtime-ready.json");
+    const auto restart_marker = vm_dir_ + "\\orchard-welcome-restart";
+    bool restart_attempted = fs::exists(restart_marker);
+    int uau_since = -1;
+    bool uau_unstuck = false;
+    int buddy_since = -1;           // Setup Assistant owns the screen while SSH already works
+    int buddy_skips = 0;
+    int last_buddy_skip = -600;
+    int blocked_since = -1;         // no SSH and the same setup screen for this long
+    SetupAssistantStep blocked_step = SetupAssistantStep::Unknown;
+    auto unstick_account_updater = [&]() {
+        const std::string key = ssh_private_key_path(root_);
+        if (key.empty()) return false;
+        const std::string cmd = ssh_tool_command("ssh") + " -i \"" + key + "\"" +
+            " -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR"
+            " -o ConnectTimeout=8 -p " + std::to_string(runtime_ssh_port(root_, vm_)) +
+            " orchard@127.0.0.1 \"V=$(defaults read /System/Library/CoreServices/SystemVersion ProductVersion 2>/dev/null); "
+            "B=$(defaults read /System/Library/CoreServices/SystemVersion ProductBuildVersion 2>/dev/null); "
+            "if [ -n \\\"$V\\\" ] && [ -n \\\"$B\\\" ]; then "
+            "defaults write com.apple.loginwindow BuildVersionStampAsString -string \\\"$B\\\"; "
+            "defaults write com.apple.loginwindow SystemVersionStampAsString -string \\\"$V\\\"; "
+            "defaults write com.apple.loginwindow lastUpdatedBuildVersion -string \\\"$B\\\"; "
+            "defaults write com.apple.loginwindow lastUpdatedSystemVersion -string \\\"$V\\\"; "
+            "defaults write com.apple.UserAccountUpdater lastUpdatedBuildVersion -string \\\"$B\\\"; "
+            "defaults write com.apple.UserAccountUpdater lastUpdatedSystemVersion -string \\\"$V\\\"; fi; "
+            "sudo -n pkill -TERM -x IndexSettings 2>/dev/null; "
+            "sudo -n pkill -TERM -x languageassetd 2>/dev/null; sleep 2; "
+            "sudo -n pkill -9 -x UserAccountUpdater 2>/dev/null; true\"";
+        return run_quiet(cmd, 15000) == 0;
+    };
+    auto save_signin_screen = [&]() {
+        std::vector<uint8_t> snap; int sw = 0, sh = 0;
+        if (!screen_dump(snap, sw, sh)) return;
+        std::error_code ec;
+        fs::create_directories(root_ + "\\logs", ec);
+        fs::copy_file(root_ + "\\cache\\tmp\\prov_screen.ppm", root_ + "\\logs\\last-signin-screen.ppm",
+                      fs::copy_options::overwrite_existing, ec);
+    };
+    for (;;) {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - start).count();
+        if (elapsed >= 20 * 60 * slow_) break;
+        if (!vm_running()) {
+            Sleep(3000);
+            if (!vm_running()) {
+                if (++stopped_restarts > 6) {
+                    fail("The macOS runtime repeatedly stopped during first sign-in. Save a diagnostic report.");
+                    return false;
+                }
+                log("runtime stopped during first sign-in; starting it again (attempt " + std::to_string(stopped_restarts) + ")");
+                reims("start " + vm_);
+                welcome_since = -1;
+                ssh_stalled_since = -1;
+                Sleep(5000);
+                continue;
+            }
+        }
+        if (recover_paused_setup_vm()) {
+            if (snapshot().state == ProvState::Failed) return false;
+            welcome_since = -1;
+            ssh_stalled_since = -1;
+            Sleep(5000); continue;
+        }
+        if (ssh_ok(8000)) { log("first-boot setup: runtime reachable after " + std::to_string(elapsed) + " s"); return true; }
+        {
+            std::lock_guard<std::mutex> l(mu_);
+            snap_.detail = "Waiting for the macOS desktop; " + std::to_string(elapsed / 60) + " min elapsed.";
+        }
+        const int now_s = static_cast<int>(elapsed);
+        if (now_s - last_diag_frame >= 30) {
+            save_signin_screen();
+            last_diag_frame = now_s;
+        }
+        SetupAssistantStep current_step = SetupAssistantStep::Unknown;
+        {
+            std::vector<uint8_t> pixels; int w = 0, h = 0;
+            if (screen_dump(pixels, w, h)) {
+                current_step = recognize_setup_assistant(pixels.data(), w, h).step;
+                if (now_s - last_wake >= 60 && screen_fraction_nonblack() <= 0.05) {
+                    last_wake = now_s;
+                    orchard::core::QmpUnixClient q(vm_dir_ + "\\qmp.sock");
+                    std::string response;
+                    q.execute("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":["
+                              "{\"type\":\"abs\",\"data\":{\"axis\":\"x\",\"value\":1000}},"
+                              "{\"type\":\"abs\",\"data\":{\"axis\":\"y\",\"value\":1000}}]}}", response);
+                    q.send_key_qcode("shift");
+                }
+            }
+        }
+        if (current_step == SetupAssistantStep::WelcomePending) {
+            if (welcome_since < 0) welcome_since = now_s;
+        } else {
+            welcome_since = -1;
+        }
+        if (now_s >= 30 && now_s - last_click >= 10) {
+            int clicked_step = 0;
+            const bool clicked = click_blue_button(&clicked_step);
+            last_click = now_s;
+            if (clicked) {
+                if (clicked_step != last_clicked_step) {
+                    last_clicked_step = clicked_step;
+                    same_step_clicks = 1;
+                    ssh_stalled_since = -1;
+                } else {
+                    ++same_step_clicks;
+                    if (same_step_clicks < 6) ssh_stalled_since = -1;
+                }
+                welcome_since = -1;
+            }
+        }
+        if (now_s >= 30 && now_s - last_ssh_probe >= 15) {
+            last_ssh_probe = now_s;
+            std::string status;
+            if (ssh_signin_status(8000, status)) {
+                // Never treat active first-login account initialization (UserAccountUpdater) as
+                // a stall; rebooting mid-initialization forces macOS to redo it from scratch.
+                const bool initializing_account = status.find("uau=0") == std::string::npos;
+                if (initializing_account) {
+                    ssh_stalled_since = -1;
+                    if (uau_since < 0) uau_since = now_s;
+                    if (!uau_unstuck && now_s - uau_since >= 90) {
+                        uau_unstuck = true;
+                        log("UserAccountUpdater hung for 90 s during first sign-in; clearing hung updater so Finder can start");
+                        unstick_account_updater();
+                        uau_since = -1;
+                    }
+                } else {
+                    uau_since = -1;
+                    if (ssh_stalled_since < 0) ssh_stalled_since = now_s;
+                }
+                const bool buddy_running = status.find("console=orchard") == std::string::npos &&
+                    (status.find("sa=0") == std::string::npos || status.find("sb=0") == std::string::npos ||
+                     status.find("console=_mbsetupuser") != std::string::npos ||
+                     current_step != SetupAssistantStep::Unknown);
+                if (!buddy_running) buddy_since = -1;
+                else if (buddy_since < 0) buddy_since = now_s;
+                if (buddy_running && now_s - buddy_since >= 45 && buddy_skips < 3 && now_s - last_buddy_skip >= 120) {
+                    ++buddy_skips;
+                    last_buddy_skip = now_s;
+                    log("Setup Assistant is running although setup marked it done (" + status +
+                        "); finishing it over SSH, attempt " + std::to_string(buddy_skips));
+                    skip_setup_assistant_via_ssh();
+                    buddy_since = -1;
+                    ssh_stalled_since = -1;
+                }
+                if (now_s - last_diag_log >= 60) {
+                    log("first-sign-in waiting (" + std::to_string(now_s) + " s): " + status +
+                        " step=" + std::to_string(static_cast<int>(current_step)));
+                    last_diag_log = now_s;
+                }
+            } else {
+                ssh_stalled_since = -1;
+            }
+        }
+        if (current_step != SetupAssistantStep::Unknown && current_step == blocked_step) {
+            if (blocked_since < 0) blocked_since = now_s;
+        } else {
+            blocked_step = current_step;
+            blocked_since = current_step != SetupAssistantStep::Unknown ? now_s : -1;
+        }
+        if (new_install && !restart_attempted && blocked_since >= 0 && now_s - blocked_since >= 360 * slow_ &&
+            !ssh_ok(8000, false)) {
+            std::ofstream marker(restart_marker, std::ios::binary);
+            marker << "one forced restart: setup screen without SSH\n";
+            marker.close();
+            restart_attempted = true;
+            log("setup screen " + std::to_string(static_cast<int>(blocked_step)) +
+                " unchanged for 6 minutes without SSH; restarting macOS once");
+            restart_vm();
+            blocked_since = -1;
+            welcome_since = -1;
+            ssh_stalled_since = -1;
+            continue;
+        }
+        if (new_install && !restart_attempted) {
+            const int welcome_elapsed = welcome_since >= 0 ? now_s - welcome_since : 0;
+            const int ssh_stalled = ssh_stalled_since >= 0 ? now_s - ssh_stalled_since : 0;
+            const bool welcome_due = welcome_restart_due(new_install, restart_attempted, welcome_elapsed);
+            if (first_sign_in_restart_due(new_install, restart_attempted, welcome_elapsed, ssh_stalled) &&
+                (ssh_stalled >= 180 * slow_ || ssh_ok(10000, false))) {
+                // Offline setup already succeeded (SSH + passwordless sudo work), but macOS is
+                // stuck on the final Welcome animation or stalled before Finder/desktop appears.
+                // One graceful guest restart resolves this on Tahoe. Persist the marker so this
+                // recovery runs at most once per new installation and can never reboot-loop.
+                std::ofstream marker(restart_marker, std::ios::binary);
+                marker << (welcome_due ? "one graceful final-welcome restart\n" : "one graceful first-sign-in stall restart\n");
+                marker.close();
+                if (!marker) { fail("Orchard couldn't save its setup recovery state. Save a diagnostic report."); return false; }
+                restart_attempted = true;
+                welcome_since = -1;
+                ssh_stalled_since = -1;
+                log(welcome_due
+                    ? "final Welcome animation stalled for 120 s; requesting one graceful macOS restart"
+                    : "SSH reachable for 180 s without desktop progress; requesting one graceful macOS restart");
+                const bool accepted = request_guest_restart();
+                log(accepted ? "graceful first-sign-in restart accepted" : "first-sign-in restart request ended; waiting to verify the desktop");
+                Sleep(10000);
+                continue;
+            }
+        }
+        Sleep(5000);
+    }
+    save_signin_screen();
+    fail("macOS started, but Orchard couldn't sign in to it.");
+    return false;
+}
+
+bool Provisioner::repair_first_boot(const std::string& vm, int ssh_port, std::string& err) {
+    if (!ssh_tools_available()) { err = ssh_tools_missing_message(); return false; }
+    if (running_.exchange(true)) { err = "Setup is already running."; return false; }
+    vm_ = vm;
+    ssh_port_ = ssh_port;
+    vm_dir_ = root_ + "\\runtime\\reims-ctl\\vms\\" + vm;
+    { std::lock_guard<std::mutex> l(mu_); snap_ = {}; }
+    if (worker_.joinable()) worker_.join();
+    setup_crash_restarts_ = 0;
+    worker_ = std::thread([this] {
+        SetupLock lock(root_);
+        if (step_first_boot_setup()) {
+            // The main runtime, not yet marked ready (a reset or a just-installed macOS): finish
+            // exactly like setup does.
+            if (vm_ == "wsm-default" && !fs::exists(root_ + "\\runtime\\config\\runtime-ready.json")) step_finish();
+            else set(ProvState::Ready, 100, "macOS is set up for Orchard");
+        }
+        vm_ = "wsm-default";
+        ssh_port_ = 2222;
+        vm_dir_ = root_ + "\\runtime\\reims-ctl\\vms\\wsm-default";
+        running_ = false;
+    });
+    return true;
+}
+
+bool Provisioner::step_finish() {
+    set(ProvState::Finishing, 94, "Finishing up");
+    reims("eject wsm-default");
+    reims("set wsm-default --network true");
+    // The install ran with macOS's screen in a window (REIMS_VGPU_WINDOW=1). From now on macOS is
+    // never shown: no window at all, so no Apple logo or progress bar at boot.
+    reims("set wsm-default --env REIMS_VGPU_WINDOW=0");
+    {
+        // Install-time memory boost (see step_create_runtime) back to the everyday size; a size
+        // the user chose in Settings is never below 4 GB and is kept only if they set it later.
+        MEMORYSTATUSEX memory{}; memory.dwLength = sizeof(memory);
+        const uint64_t host_mib = GlobalMemoryStatusEx(&memory) ? memory.ullTotalPhys / (1024 * 1024) : 16384;
+        if (host_mib >= 24 * 1024 && read_all(vm_dir_ + "\\vm.toml").find("memory_mib = 8192") != std::string::npos)
+            reims("set wsm-default --memory " + std::to_string(setup_memory_mib(host_mib)) + "M");
+        // Lighter defaults, once per install (later Settings choices stay). PCs with 16 GB or
+        // less: "Free memory when idle" on (a paused macOS gives its memory back to Windows; on a
+        // 16 GB test PC, Windows had under 1 GB free while macOS ran). PCs with 10 GB or less,
+        // on software Metal: also "Leave room for Windows" (lavapipe on half the processor
+        // threads). The guest keeps 4 GB, macOS's minimum.
+        fs::create_directories(root_ + "\\runtime\\config");
+        const std::string once = root_ + "\\runtime\\config\\low-memory-defaults";
+        if (host_mib <= 16 * 1024 && !fs::exists(once)) {
+            const bool limit = software_metal_ && host_mib <= 10 * 1024;
+            std::ofstream(root_ + "\\runtime\\config\\idle-shutdown") << "on\n";
+            if (limit) std::ofstream(software_metal_limit_file(root_)) << "on\n";
+            std::ofstream(once) << host_mib << " MB\n";
+            log("this PC has " + std::to_string(host_mib) + " MB of memory: Free memory when idle on" +
+                (limit ? ", software Metal limited to half the processor threads" : ""));
+        }
+    }
+    fs::create_directories(root_ + "\\runtime\\config");
+    std::ofstream(root_ + "\\runtime\\config\\runtime-ready.json") << "{\"runtime\":\"full\",\"vm\":\"wsm-default\"}\n";
+    // A new install: its first boot is no update, so no restore point (RuntimeHost::keep_update_snapshot).
+    std::ofstream(root_ + "\\runtime\\config\\last-run-version") << orchard::kOrchardVersion << "\n";
+    std::error_code ec;
+    fs::remove(vm_dir_ + "\\orchard-installing", ec);
+    set(ProvState::Ready, 100, "macOS is ready");
+    return true;
+}
+
+// ---------------------------------------------------------------- driver
+
+bool Provisioner::begin(bool license_accepted, std::string& err) {
+    if (!license_accepted) { err = "Apple's license must be accepted before macOS can be installed."; return false; }
+    // Storage on a drive that is gone: reims-ctl would fail somewhere inside with an unclear error.
+    if (const auto storage = check_runtime_storage(root_); !storage.ok) { err = storage.message; return false; }
+    if (running_.exchange(true)) { err = "Setup is already running."; return false; }
+    fs::create_directories(root_ + "\\runtime\\config");
+    SYSTEMTIME st; GetLocalTime(&st);
+    char ts[40]; snprintf(ts, sizeof(ts), "%04d-%02d-%02dT%02d:%02d:%02d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    std::ofstream(root_ + "\\runtime\\config\\license-acceptance.json")
+        << "{\"license\":\"Apple macOS Software License Agreement\",\"accepted\":true,\"accepted_at\":\"" << ts
+        << "\",\"accepted_via\":\"Install in Orchard setup, with the license notice and link shown above it\"}\n";
+    { std::lock_guard<std::mutex> l(mu_); snap_ = {}; }
+    if (worker_.joinable()) worker_.join();
+    worker_ = std::thread([this] { SetupLock lock(root_); run(); running_ = false; });
+    return true;
+}
+
+void Provisioner::run() {
+    setup_crash_restarts_ = 0;
+    set(ProvState::Preparing, 1, "Checking this PC");
+    if (!ssh_tools_available()) { fail(ssh_tools_missing_message()); return; }
+    if (!fs::exists(reims_ctl_)) { fail("Orchard's runtime components are missing. Reinstall Orchard."); return; }
+    slow_ = orchard::core::runtime_emulated() ? 4 : 1;
+    if (slow_ > 1)
+        log(std::string("runtime emulated by QEMU's TCG (") + (orchard::core::host_is_arm64() ? "arm64 PC" : "REIMS_ACCEL=tcg") +
+            "): setup waits " + std::to_string(slow_) + "x longer");
+    const auto whpx = orchard::core::probe_whpx(true);
+    if (slow_ == 1 && (!whpx.hypervisor_present || !whpx.partition_create_verified)) {
+        log("WHPX preflight failed: " + whpx.error_detail);
+        fail(orchard::core::whpx_unavailable_message(whpx));
+        return;
+    }
+    // reims-vgpu draws macOS through Vulkan: without a Vulkan driver QEMU exits at once and setup
+    // could never get past 42 %. Say so before a 20 GB download.
+    if (!vm_running()) {
+        const std::string outer_vm = orchard::runtime::windows_vm_product();
+        if (!outer_vm.empty()) log("Windows runs in a virtual machine: " + outer_vm);
+        const auto gpu = orchard::core::probe_primary_gpu();
+        log("GPU: " + gpu.name + (gpu.vulkan_supported ? ", Vulkan " + std::to_string(gpu.vulkan_api_major) + "." +
+            std::to_string(gpu.vulkan_api_minor) : ", no Vulkan driver"));
+        if (!gpu.vulkan_supported) {
+            fail(start_failure("Unable to find a Vulkan driver", ""));
+            return;
+        }
+        compat_graphics_ = vulkan_below_floor(gpu);
+        // software-metal-refused: the translator refused lavapipe on this PC before (Settings >
+        // Graphics > Software Metal tries it again). Settings > Graphics > Basic: setup uses it too.
+        software_metal_ = compat_graphics_ && software_metal_available(root_) &&
+                          !fs::exists(software_metal_refused_file(root_)) &&
+                          read_graphics_mode(root_) != GraphicsMode::Basic;
+        if (software_metal_) {
+            log("software Metal: " + gpu.name + " is below Vulkan 1.3; macOS's Metal runs on the processor (Mesa lavapipe)");
+            // A runtime defined before (an earlier try, or 0.3.1-beta1's VMware SVGA) is moved onto it.
+            const std::string toml = read_all(vm_dir_ + "\\vm.toml");
+            if (!toml.empty() && !fs::exists(root_ + "\\runtime\\config\\runtime-ready.json") &&
+                (toml.find("graphics = \"vmware-svga\"") != std::string::npos || !toml_uses_software_metal_at(toml, root_))) {
+                std::string out;
+                const int rc = reims("set " + vm_ + " --graphics reims-vgpu" + software_metal_set_args(root_), &out);
+                log("reims-ctl set " + vm_ + " --graphics reims-vgpu (software Metal) -> " + std::to_string(rc));
+                if (rc != 0 && !fall_back_from_software_metal("reims-ctl didn't take the software Metal settings")) return;
+            }
+        } else if (compat_graphics_) {
+            log("compatibility graphics: " + gpu.name + " is below Vulkan 1.3; macOS uses VMware SVGA (no GPU acceleration)");
+            // A runtime defined before (an earlier try that stopped at 42 %) still names reims-vgpu.
+            const std::string toml = read_all(vm_dir_ + "\\vm.toml");
+            if (!toml.empty() && toml.find("graphics = \"vmware-svga\"") == std::string::npos &&
+                !fs::exists(root_ + "\\runtime\\config\\runtime-ready.json")) {
+                std::string out;
+                const int rc = reims("set " + vm_ + " --graphics vmware-svga", &out);
+                log("reims-ctl set " + vm_ + " --graphics vmware-svga -> " + std::to_string(rc));
+                if (rc != 0) { fail("Orchard couldn't switch macOS to compatibility graphics for this PC's graphics card."); return; }
+            }
+        }
+    }
+    MEMORYSTATUSEX memory{}; memory.dwLength = sizeof(memory);
+    if (!vm_running() && GlobalMemoryStatusEx(&memory)) {
+        const auto required = setup_memory_mib(memory.ullTotalPhys / (1024 * 1024), read_all(vm_dir_ + "\\vm.toml"));
+        if (!setup_commit_available(memory.ullAvailPageFile, required)) {
+            fail("Windows does not have enough available committed memory to start macOS (" +
+                 std::to_string(required) + " MiB needed, plus overhead). Close other apps or enable a system-managed Windows paging file, then try again. Downloaded installer files are kept.");
+            return;
+        }
+    }
+    if (!fs::exists(root_ + "\\runtime\\config\\runtime-ready.json")) {
+        // What is still to be written: the rest of the download, and the disk's growth to its
+        // install-time peak. A resumed setup needs only what is left.
+        const auto storage = plan();
+        const uint64_t have = disk_bytes();
+        const uint64_t disk_peak = 40000000000ull;
+        const uint64_t still = (storage.reuse_installer ? 0 : storage.download_bytes) + (have < disk_peak ? disk_peak - have : 0);
+        if (storage.free_bytes != 0 && storage.free_bytes < still) {
+            char need[32], got[32];
+            snprintf(need, sizeof(need), "%.1f", static_cast<double>(still) / 1e9);
+            snprintf(got, sizeof(got), "%.1f", static_cast<double>(storage.free_bytes) / 1e9);
+            fail("Not enough free space on " + storage.drive + ": setup needs about " + need + " GB more, and " + got +
+                 " GB is free. Free some space or choose another drive. Afterwards the runtime uses about 20 GB.");
+            return;
+        }
+    }
+    if (!step_create_runtime()) return;
+    if (!fs::exists(vm_dir_ + "\\orchard-installing") &&
+        !fs::exists(root_ + "\\runtime\\config\\runtime-ready.json") &&
+        legacy_install_needs_resume(read_all(root_ + "\\logs\\provision.log"))) {
+        std::ofstream marker(vm_dir_ + "\\orchard-installing", std::ios::binary);
+        marker << "resuming installer launched by an older Orchard build\n"; marker.close();
+        if (!marker) { fail("Orchard couldn't save the existing installation's recovery state."); return; }
+        log("retry: recovered an older installation checkpoint; preserving the existing disk instead of opening Recovery again");
+    }
+    if (fs::exists(vm_dir_ + "\\orchard-installing") && !vm_running()) {
+        log("retry: continuing the installation already launched on the existing disk");
+        apply_install_io_profile();
+        std::string out;
+        if (reims("start wsm-default", &out) != 0) {
+            fail(start_failure(out, "The existing macOS installation couldn't be resumed. Save a diagnostic report."));
+            return;
+        }
+    }
+    if (vm_running() && ssh_ok(10000, false)) {
+        log("retry: existing macOS account is reachable; continuing first sign-in without reinstalling");
+        if (wait_for_first_sign_in()) step_finish();
+        return;
+    }
+    // A retry may find an already installed OS waiting at its initial setup screen. Never
+    // run disk preparation again in that case; proceed using the existing installed disk.
+    std::vector<uint8_t> initial; int iw = 0, ih = 0;
+    if (vm_running() && screen_dump(initial, iw, ih)) {
+        const auto screen = recognize_setup_assistant(initial.data(), iw, ih).step;
+        if (screen != SetupAssistantStep::Unknown) {
+            log("retry: installed macOS setup detected; preserving disk and continuing first sign-in");
+            if (step_first_boot_setup()) step_finish();
+            return;
+        }
+    }
+    if (fs::exists(vm_dir_ + "\\orchard-installing")) {
+        set(ProvState::Installing, 58, "Continuing macOS installation", "Using the installation already on this disk");
+    } else {
+        bool already_at_setup = false;
+        if (!step_boot_recovery(&already_at_setup)) return;
+        if (already_at_setup) {
+            if (step_first_boot_setup()) step_finish();
+            return;
+        }
+        if (!step_install()) return;
+    }
+    if (!step_wait_first_boot()) return;
+    if (!step_first_boot_setup()) return;
+    step_finish();
+}
+
+// ---------------------------------------------------------------- pre-checks
+
+std::string Provisioner::checks_json(const ProvPlan& p) const {
+    std::vector<SetupCheck> checks;
+    // The same checks run() makes once Install is pressed, shown before it is.
+    if (!p.whpx_ready) checks.push_back({"virtualization", "fail", "Virtualization", p.whpx_problem});
+    else if (p.emulated)
+        checks.push_back({"virtualization", "warn", "Virtualization", "This PC has an ARM processor. Windows can't run Intel "
+                          "macOS directly on it, so Orchard emulates the processor: setup takes several hours and apps run several "
+                          "times slower than on an Intel or AMD PC."});
+    else checks.push_back({"virtualization", "ok", "Virtualization", "Windows Hypervisor Platform is ready"});
+    const auto gpu = orchard::core::probe_primary_gpu();
+    if (!gpu.vulkan_supported) checks.push_back({"graphics", "fail", "Graphics", start_failure_text("Unable to find a Vulkan driver", "")});
+    else if (vulkan_below_floor(gpu) && software_metal_available(root_))
+        checks.push_back({"graphics", "warn", "Graphics", gpu.name + " supports Vulkan " + std::to_string(gpu.vulkan_api_major) + "." +
+                          std::to_string(gpu.vulkan_api_minor) + ", below the 1.3 that Orchard's accelerated Mac graphics need. "
+                          "Orchard draws macOS's graphics on the processor instead (software Metal): Mac apps, Metal ones "
+                          "included, work, but everything is slower than on a newer graphics card and uses more of the processor. "
+                          "A newer card (NVIDIA GTX 900 series, AMD RX 400 series or newer) gives full speed."});
+    else if (vulkan_below_floor(gpu))
+        checks.push_back({"graphics", "warn", "Graphics", gpu.name + " supports Vulkan " + std::to_string(gpu.vulkan_api_major) + "." +
+                          std::to_string(gpu.vulkan_api_minor) + ", below the 1.3 that Orchard's accelerated Mac graphics need. "
+                          "Orchard uses compatibility graphics instead: macOS works, but it is noticeably slower, and apps that "
+                          "need Metal graphics (games, iOS Simulator, many video and 3D apps) won't open. A newer graphics card "
+                          "(NVIDIA GTX 900 series, AMD RX 400 series or newer) gives full speed."});
+    else checks.push_back({"graphics", "ok", "Graphics", gpu.name + " (Vulkan " + std::to_string(gpu.vulkan_api_major) + "." +
+                           std::to_string(gpu.vulkan_api_minor) + ")"});
+    if (!ssh_tools_available()) checks.push_back({"openssh", "fail", "OpenSSH Client", ssh_tools_missing_message()});
+    ULONGLONG installed_kb = 0;
+    MEMORYSTATUSEX memory{}; memory.dwLength = sizeof(memory);
+    uint64_t installed = GetPhysicallyInstalledSystemMemory(&installed_kb) ? installed_kb * 1024ull
+                       : GlobalMemoryStatusEx(&memory) ? memory.ullTotalPhys : 0;
+    checks.push_back(memory_check(installed));
+    {
+        int regs[4] = {};
+        char vendor[13] = {};
+        __cpuid(regs, 0);
+        std::memcpy(vendor, &regs[1], 4); std::memcpy(vendor + 4, &regs[3], 4); std::memcpy(vendor + 8, &regs[2], 4);
+        std::string brand;
+        __cpuid(regs, 0x80000000);
+        if (static_cast<unsigned>(regs[0]) >= 0x80000004u) {
+            char text[49] = {};
+            for (int i = 0; i < 3; ++i) { __cpuid(regs, 0x80000002 + i); std::memcpy(text + 16 * i, regs, 16); }
+            brand = text;
+            brand.erase(0, brand.find_first_not_of(' '));
+            while (!brand.empty() && brand.back() == ' ') brand.pop_back();
+        }
+        checks.push_back(processor_check(vendor, brand, p.emulated));
+    }
+    const auto storage = check_runtime_storage(root_);
+    if (!storage.ok) {
+        checks.push_back({"storage", "fail", "Storage location", storage.message});
+    } else {
+        const auto location = runtime_storage_path(root_);
+        const auto shown = location.u8string();
+        checks.push_back({"storage", "ok", "Storage location", std::string(reinterpret_cast<const char*>(shown.data()), shown.size())});
+        char gb_free[32], gb_needed[32];
+        snprintf(gb_free, sizeof(gb_free), "%.1f GB", static_cast<double>(p.free_bytes) / 1e9);
+        snprintf(gb_needed, sizeof(gb_needed), "%.0f GB", static_cast<double>(p.disk_needed_bytes) / 1e9);
+        if (p.free_bytes < p.disk_needed_bytes)
+            checks.push_back({"space", "fail", "Free space", "There isn't enough free space on " + p.drive + ": setup needs about " +
+                              gb_needed + " and " + gb_free + " is free. Free some space or choose another storage location."});
+        else checks.push_back({"space", "ok", "Free space", std::string(gb_free) + " free on " + p.drive});
+        // The volume the runtime's files will be written to (a chosen folder may be on another drive).
+        wchar_t volume[MAX_PATH] = {}, file_system[MAX_PATH] = {};
+        std::error_code ec;
+        const auto probe = fs::exists(location, ec) ? location : fs::path(root_);
+        if (GetVolumePathNameW(probe.c_str(), volume, MAX_PATH)) {
+            std::string fs_name;
+            if (GetVolumeInformationW(volume, nullptr, 0, nullptr, nullptr, nullptr, file_system, MAX_PATH))
+                fs_name = fs::path(file_system).string();
+            for (auto& check : drive_checks(p.drive, fs_name, GetDriveTypeW(volume) == DRIVE_REMOVABLE))
+                checks.push_back(std::move(check));
+        }
+    }
+    std::ostringstream o;
+    o << '[';
+    for (size_t i = 0; i < checks.size(); ++i)
+        o << (i ? "," : "") << "{\"id\":\"" << esc(checks[i].id) << "\",\"level\":\"" << esc(checks[i].level)
+          << "\",\"title\":\"" << esc(checks[i].title) << "\",\"detail\":\"" << esc(checks[i].detail) << "\"}";
+    o << ']';
+    return o.str();
+}
+
+} // namespace orchard::runtime

@@ -8,4 +8,4 @@ contact_links:
     about: Do not post vulnerabilities, credentials or exploit details publicly.
   - name: Diagnostic instructions and support
     url: https://github.com/mxhm11cr/WSM/blob/main/SUPPORT.md
-    about: Find the setup logs, optional PPM screens and WSM diagnostic report.
+    about: Find the setup logs, optional PPM screens and Orchard diagnostic report.

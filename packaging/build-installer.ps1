@@ -1,13 +1,13 @@
 ﻿# Builds dist\Orchard-Setup-<version>.exe from this checkout's programs (.\build.ps1) and the
-# runtime parts of an installed WSM, without building QEMU, reims-ctl or the GPU files.
+# runtime parts of an installed Orchard, without building QEMU, reims-ctl or the GPU files.
 #
-#   .\packaging\build-installer.ps1                      runtime parts from %LOCALAPPDATA%\Programs\WSM
-#   .\packaging\build-installer.ps1 -FromInstall D:\WSM  ... from another installation
+#   .\packaging\build-installer.ps1                      runtime parts from %LOCALAPPDATA%\Programs\Orchard
+#   .\packaging\build-installer.ps1 -FromInstall D:\Orchard  ... from another installation
 #
-# Needs Inno Setup 6 (winget install JRSoftware.InnoSetup). The installer has WSM's AppId, so it
-# installs over (upgrades) an existing WSM, keeping macOS, apps and settings.
+# Needs Inno Setup 6 (winget install JRSoftware.InnoSetup). The installer has Orchard's AppId, so it
+# installs over (upgrades) an existing Orchard, keeping macOS, apps and settings.
 param(
-    [string]$FromInstall = (Join-Path $env:LOCALAPPDATA 'Programs\WSM'),
+    [string]$FromInstall = (Join-Path $env:LOCALAPPDATA 'Programs\Orchard'),
     [string]$BinDir = "",
     [string]$MesaDir = "",
     [string]$Iscc = ""
@@ -25,8 +25,8 @@ if (-not $Iscc) {
     if (-not $Iscc) { throw 'Inno Setup 6 not found. Install it (winget install JRSoftware.InnoSetup) or pass -Iscc.' }
 }
 
-$hpp = Get-Content -Raw (Join-Path $root 'src\wsm-runtime\include\wsm\version.hpp')
-if ($hpp -notmatch 'kWsmVersion\s*=\s*"([^"]+)"') { throw 'kWsmVersion not found in version.hpp' }
+$hpp = Get-Content -Raw (Join-Path $root 'src\orchard-runtime\include\orchard\version.hpp')
+if ($hpp -notmatch 'kOrchardVersion\s*=\s*"([^"]+)"') { throw 'kOrchardVersion not found in version.hpp' }
 $version = $Matches[1]
 # File version fields take digits only: 0.2.7-dev -> 0.2.7.0
 $numbers = @(($version -split '[-+]')[0] -split '\.' | ForEach-Object { [int]$_ })
@@ -37,9 +37,9 @@ $releaseArgs = @{ Version = $version; NoZip = $true; FromInstall = $FromInstall 
 if ($BinDir) { $releaseArgs.BinDir = $BinDir }
 if ($MesaDir) { $releaseArgs.MesaDir = $MesaDir }
 & (Join-Path $PSScriptRoot 'build-release.ps1') @releaseArgs
-$stage = Join-Path $root "dist\WSM-$version-win64"
+$stage = Join-Path $root "dist\Orchard-$version-win64"
 
-& $Iscc "/DStageDir=$stage" "/DMyAppVersion=$version" "/DMyFileVersion=$fileVersion" (Join-Path $PSScriptRoot 'wsm-setup.iss')
+& $Iscc "/DStageDir=$stage" "/DMyAppVersion=$version" "/DMyFileVersion=$fileVersion" (Join-Path $PSScriptRoot 'orchard-setup.iss')
 if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed ($LASTEXITCODE)" }
 $exe = Join-Path $root "dist\Orchard-Setup-$version.exe"
 $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()

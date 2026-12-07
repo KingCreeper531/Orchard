@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(WSM VERSION 0.1.0 LANGUAGES C CXX)
+project(Orchard VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -14,11 +14,11 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 
-add_subdirectory(src/wsm-proto)
-add_subdirectory(src/wsm-core)
-add_subdirectory(src/wsm-compositor)
-add_subdirectory(src/wsm-services)
-add_subdirectory(src/wsm-runtime)
+add_subdirectory(src/orchard-proto)
+add_subdirectory(src/orchard-core)
+add_subdirectory(src/orchard-compositor)
+add_subdirectory(src/orchard-services)
+add_subdirectory(src/orchard-runtime)
 add_subdirectory(src/metal-compat)
 
 enable_testing()

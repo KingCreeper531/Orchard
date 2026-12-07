@@ -2,7 +2,7 @@
 # using a portable MSYS2 CLANG64 toolchain.
 # Uses --profile minimal for Rust to avoid extracting 55,000+ rust-docs HTML files on HDD.
 #
-# Paths are relative to the WSM checkout (-Root, default: the folder above scripts\), so the
+# Paths are relative to the Orchard checkout (-Root, default: the folder above scripts\), so the
 # build works from any drive. Expected layout under -Root:
 #   toolchains\msys64\        portable MSYS2 (CLANG64)
 #   upstream\reims-vgpu\      a checkout of steelbrain/reims-vgpu (see THIRD_PARTY_NOTICES.md)
@@ -15,7 +15,7 @@ $Root = (Resolve-Path -LiteralPath $Root).Path.TrimEnd('\')
 $envScript = Join-Path $Root 'env.ps1'
 if (Test-Path -LiteralPath $envScript) { . $envScript }
 
-# C:\path\to\WSM -> /c/path/to/WSM (MSYS2 form).
+# C:\path\to\Orchard -> /c/path/to/Orchard (MSYS2 form).
 function ConvertTo-MsysPath([string]$p) {
     $full = [IO.Path]::GetFullPath($p)
     '/' + $full.Substring(0, 1).ToLowerInvariant() + ($full.Substring(2) -replace '\\', '/')

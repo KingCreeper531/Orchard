@@ -15,16 +15,16 @@
 
 ---
 
-<p align="center"><img src="assets/branding/wsm-icon.png" width="128" alt="WSM icon"></p>
-<h1 align="center">WSM</h1>
+<p align="center"><img src="assets/branding/orchard-icon.png" width="128" alt="Orchard icon"></p>
+<h1 align="center">Orchard</h1>
 <p align="center"><strong>Windows Subsystem for macOS</strong><br>Like WSL — but for macOS apps.</p>
 <p align="center"><img src="assets/branding/release-badge.svg" alt="Release 0.2.6"> <img src="assets/branding/platform-badge.svg" alt="Windows x64 and Windows on ARM64"> <img src="assets/branding/runtime-badge.svg" alt="macOS Tahoe"></p>
 
-WSM brings macOS applications to your Windows desktop. Inspired by the convenience of WSL, it manages a virtualized macOS runtime in the background and presents supported apps in their own windows alongside your Windows applications.
+Orchard brings macOS applications to your Windows desktop. Inspired by the convenience of WSL, it manages a virtualized macOS runtime in the background and presents supported apps in their own windows alongside your Windows applications.
 
-After setup, add an app through the WSM library or open a supported Mac installer from File Explorer. WSM integrates app windows with the Windows taskbar, offers Start menu and desktop shortcuts, and provides shared clipboard and Windows drive access. The runtime can pause when idle and resume when needed.
+After setup, add an app through the Orchard library or open a supported Mac installer from File Explorer. Orchard integrates app windows with the Windows taskbar, offers Start menu and desktop shortcuts, and provides shared clipboard and Windows drive access. The runtime can pause when idle and resume when needed.
 
-> **Still in development — for users and media:** WSM is not yet fully stable or a finished product. Version 0.2.6 improves responsiveness with approximately 60 fps app streaming and roughly 30 ms input-to-picture response in development measurements. It adds AMD and Windows-on-ARM support paths and regular iOS Simulator support. Hardware and application compatibility still vary; physical AMD/ARM64 validation remains limited, and software emulation on ARM64 is substantially slower.
+> **Still in development — for users and media:** Orchard is not yet fully stable or a finished product. Version 0.2.6 improves responsiveness with approximately 60 fps app streaming and roughly 30 ms input-to-picture response in development measurements. It adds AMD and Windows-on-ARM support paths and regular iOS Simulator support. Hardware and application compatibility still vary; physical AMD/ARM64 validation remains limited, and software emulation on ARM64 is substantially slower.
 
 [Getting started](#getting-started) · [Discord](https://discord.gg/xYSAg4SfAJ) · [Features](#features) · [Screenshots](#screenshots) · [Performance](#performance) · [How it works](#how-it-works) · [FAQ](#faq)
 
@@ -36,7 +36,7 @@ https://github.com/user-attachments/assets/9007e6b3-848b-4b0f-9528-843d5ef581c4
 
 [Watch the full iOS Simulator video](docs/media/ios.mp4)
 
-iOS Simulator is now a supported feature, rather than experimental. For the best experience, use a PC with **at least 16 GB RAM**, and allocate **at least 8 GB RAM and preferably 6 or more vCPUs** to the macOS runtime in WSM Settings.
+iOS Simulator is now a supported feature, rather than experimental. For the best experience, use a PC with **at least 16 GB RAM**, and allocate **at least 8 GB RAM and preferably 6 or more vCPUs** to the macOS runtime in Orchard Settings.
 
 ### Xcode on Windows
 
@@ -52,9 +52,9 @@ https://github.com/user-attachments/assets/bd40b507-60a3-48b9-a1b2-0593067ff6a4
 
 ### Logic Pro — community screenshot
 
-![Logic Pro running in WSM — screenshot contributed by a user](docs/media/logicpro.webp)
+![Logic Pro running in Orchard — screenshot contributed by a user](docs/media/logicpro.webp)
 
-Logic Pro screenshot contributed by a WSM user. Individual app results and workflows may vary.
+Logic Pro screenshot contributed by a Orchard user. Individual app results and workflows may vary.
 
 ### Safari on Windows
 
@@ -62,7 +62,7 @@ https://github.com/user-attachments/assets/e5e10dcc-f928-4ec8-910c-68377bc18349
 
 [Watch the full Safari video](assets/videos/safari.mp4)
 
-### WSM App Library
+### Orchard App Library
 
 https://github.com/user-attachments/assets/dc418428-faef-4d71-acfd-998a7267f0c0
 
@@ -73,7 +73,7 @@ https://github.com/user-attachments/assets/dc418428-faef-4d71-acfd-998a7267f0c0
 - **Individual app windows** — macOS applications appear alongside Windows applications, with their own taskbar icons.
 - **Native-style sizing and menus** — resize app windows from their edges; app scaling follows Windows display scaling, and the app's real File, Edit and View menus appear on hover.
 - **Fullscreen apps** — use the green window button, F11 or Alt+Enter; press Esc to return to the previous window size.
-- **App library and installation** — manage apps from WSM or open supported `.dmg`, `.pkg`, and `.app` files.
+- **App library and installation** — manage apps from Orchard or open supported `.dmg`, `.pkg`, and `.app` files.
 - **System Apps folder** — 38 built-in macOS apps, including Finder, System Settings, Terminal, Activity Monitor, Console, Disk Utility, Calculator, Notes and Preview.
 - **Xcode workflows** — automated first-launch component setup and license handling, including after Xcode updates.
 - **iOS Simulator** — run simulator devices alongside Windows applications, with a lighter device profile and regular support in 0.2.6.
@@ -81,7 +81,7 @@ https://github.com/user-attachments/assets/dc418428-faef-4d71-acfd-998a7267f0c0
 - **GPU acceleration on supported hosts** — a virtual GPU exposes Metal support; graphics-driver and hardware compatibility still apply.
 - **One installer for x64 and ARM64 PCs** — hardware virtualization on supported Intel/AMD systems, and a slower software-emulated runtime on Windows on ARM64.
 - **Desktop integration** — shortcuts, clipboard sharing, AltGr input, file drag and drop, and Windows folders in Finder.
-- **Runtime settings and updates** — choose CPU and memory allocations, reclaim memory when idle, change the runtime password and check for WSM updates.
+- **Runtime settings and updates** — choose CPU and memory allocations, reclaim memory when idle, change the runtime password and check for Orchard updates.
 
 ## Getting started
 
@@ -100,28 +100,28 @@ https://github.com/user-attachments/assets/dc418428-faef-4d71-acfd-998a7267f0c0
 | Xcode without iOS Simulator | 8 GB | About 4 GB | Allocate according to the workload and available cores |
 | iOS Simulator | 16 GB | At least 8 GB | 6 or more vCPUs recommended for the best experience |
 
-These allocations are configured in WSM Settings. Leave enough memory and CPU resources for Windows and other applications. Large projects and multiple simulator devices can need more resources.
+These allocations are configured in Orchard Settings. Leave enough memory and CPU resources for Windows and other applications. Large projects and multiple simulator devices can need more resources.
 
 ### Windows on ARM64
 
-`WSM-Setup-0.2.6.exe` also installs on Windows on ARM64, including Snapdragon PCs. WSM runs through Windows' x64 emulation, while the x86-64 macOS guest uses QEMU's TCG software CPU emulation. Setup, first boot and CPU-heavy apps can take several times longer than on an x64 PC using WHPX. Graphics-driver availability remains relevant, and the x86-64 guest retains its app-architecture limitations.
+`Orchard-Setup-0.2.6.exe` also installs on Windows on ARM64, including Snapdragon PCs. Orchard runs through Windows' x64 emulation, while the x86-64 macOS guest uses QEMU's TCG software CPU emulation. Setup, first boot and CPU-heavy apps can take several times longer than on an x64 PC using WHPX. Graphics-driver availability remains relevant, and the x86-64 guest retains its app-architecture limitations.
 
-The AMD/ARM support changes were developer-tested on an Intel PC; real AMD and ARM64 hardware coverage is still being expanded. Include a WSM diagnostic report when reporting a platform-specific failure.
+The AMD/ARM support changes were developer-tested on an Intel PC; real AMD and ARM64 hardware coverage is still being expanded. Include a Orchard diagnostic report when reporting a platform-specific failure.
 
 ### Installation
 
 1. Download the latest Orchard installer from [Orchard's releases](https://github.com/KingCreeper531/Orchard/releases/latest). (WSM's own installers share Orchard's install slot and would replace it.)
-2. Run the installer and choose where to install WSM.
-3. Open WSM and follow the setup wizard to prepare the macOS runtime.
-4. Add a supported app or choose a built-in app from the library, then launch it from WSM or its shortcut.
+2. Run the installer and choose where to install Orchard.
+3. Open Orchard and follow the setup wizard to prepare the macOS runtime.
+4. Add a supported app or choose a built-in app from the library, then launch it from Orchard or its shortcut.
 
-The WSM package does not include a macOS disk image; setup downloads macOS from Apple. The first launch after a full shutdown takes longer than launching an app when the runtime is already running.
+The Orchard package does not include a macOS disk image; setup downloads macOS from Apple. The first launch after a full shutdown takes longer than launching an app when the runtime is already running.
 
 Allow approximately **40–60 minutes for the complete initial setup on an SSD on a hardware-accelerated x64 PC**, including the macOS download and installation. This is an estimate: internet speed, storage, hardware and background load affect the total, and slower drives or ARM64 software emulation can take substantially longer. Setup identifies the drive type and warns before using a slow drive. An initial clean runtime uses around 20 GB after setup in development testing; downloads and installation need additional temporary space, and installed apps increase usage.
 
-To update an existing installation, save your Mac documents, quit WSM from the system tray and run the new installer over the same WSM installation. Keep the existing runtime disk; an ordinary WSM update does not require downloading or installing macOS again.
+To update an existing installation, save your Mac documents, quit Orchard from the system tray and run the new installer over the same Orchard installation. Keep the existing runtime disk; an ordinary Orchard update does not require downloading or installing macOS again.
 
-To uninstall, use Windows **Installed apps**. The uninstaller asks whether to keep or delete the macOS runtime and your Mac apps; [docs/UNINSTALL.md](docs/UNINSTALL.md) lists everything WSM stores and how to remove it by hand.
+To uninstall, use Windows **Installed apps**. The uninstaller asks whether to keep or delete the macOS runtime and your Mac apps; [docs/UNINSTALL.md](docs/UNINSTALL.md) lists everything Orchard stores and how to remove it by hand.
 
 ## Screenshots
 
@@ -172,10 +172,10 @@ These are example measurements, not guaranteed timings or end-to-end latency for
 
 ## How it works
 
-WSM uses a virtualized macOS environment with hardware acceleration. Its host service manages the runtime, tracks macOS windows and forwards their contents and input to individual Windows windows. The manager provides setup and the app library; guest-side services handle application integration and shared resources.
+Orchard uses a virtualized macOS environment with hardware acceleration. Its host service manages the runtime, tracks macOS windows and forwards their contents and input to individual Windows windows. The manager provides setup and the app library; guest-side services handle application integration and shared resources.
 
 ```text
-Windows desktop & WSM Manager
+Windows desktop & Orchard Manager
         ↓
 Host service & window compositor
         ↓
@@ -186,19 +186,19 @@ macOS applications
 
 ## Project structure
 
-- `src/wsm-core` — host checks and runtime management.
-- `src/wsm-runtime` — background service, app management, setup and streaming.
-- `src/wsm-compositor` — Windows window composition.
-- `src/wsm-manager` — setup wizard and app library interface.
-- `src/wsm-guest` and `src/wsm-guest-agent` — guest-side scripts and integration.
-- `src/wsm-services` and `src/wsm-proto` — services and shared protocol definitions.
+- `src/orchard-core` — host checks and runtime management.
+- `src/orchard-runtime` — background service, app management, setup and streaming.
+- `src/orchard-compositor` — Windows window composition.
+- `src/orchard-manager` — setup wizard and app library interface.
+- `src/orchard-guest` and `src/orchard-guest-agent` — guest-side scripts and integration.
+- `src/orchard-services` and `src/orchard-proto` — services and shared protocol definitions.
 - `tests` — core tests; `packaging` — release packaging.
 
 ## FAQ
 
-### Is WSM a virtual machine?
+### Is Orchard a virtual machine?
 
-WSM uses a virtualized macOS runtime behind the scenes. Its goal is to integrate individual applications into your Windows workflow, rather than require you to work inside a separate desktop.
+Orchard uses a virtualized macOS runtime behind the scenes. Its goal is to integrate individual applications into your Windows workflow, rather than require you to work inside a separate desktop.
 
 ### Will every Mac app work?
 
@@ -206,7 +206,7 @@ Compatibility varies with the app, its architecture, and its requirements. Some 
 
 ### Can I access Windows files?
 
-WSM exposes Windows drives inside macOS through `~/Windows`. An application may ask for permission to access a shared volume.
+Orchard exposes Windows drives inside macOS through `~/Windows`. An application may ask for permission to access a shared volume.
 
 ### Why is the first launch slower?
 
@@ -222,13 +222,13 @@ The macOS runtime needs to start after a full shutdown. Opening an app while it 
 
 ## Building from source
 
-On a PC with Visual Studio 2022 or newer ("Desktop development with C++"), run `.\build.ps1` from the checkout (add `-Test` to run the headless tests). It finds CMake, fetches the pinned WebView2 SDK when it is missing and builds the WSM programs; on a deep checkout path it builds under `%LOCALAPPDATA%\WSM-build` to stay inside MSBuild's 260-character limit. The runtime parts are built with `scripts\build-reims-vgpu.ps1`, which works relative to the checkout (`toolchains\msys64`, `upstream\reims-vgpu`).
+On a PC with Visual Studio 2022 or newer ("Desktop development with C++"), run `.\build.ps1` from the checkout (add `-Test` to run the headless tests). It finds CMake, fetches the pinned WebView2 SDK when it is missing and builds the Orchard programs; on a deep checkout path it builds under `%LOCALAPPDATA%\Orchard-build` to stay inside MSBuild's 260-character limit. The runtime parts are built with `scripts\build-reims-vgpu.ps1`, which works relative to the checkout (`toolchains\msys64`, `upstream\reims-vgpu`).
 
-The native components use C++20, CMake, MSVC and WebView2. Extract the Microsoft.Web.WebView2 SDK into `third_party/webview2`, or configure `-DWSM_WEBVIEW2_DIR=<SDK directory>`. The Windows CI workflow documents a pinned SDK version and builds the native targets with selected headless tests. Release packaging additionally needs the prepared runtime binaries and firmware; CI does not prove that real macOS installation or app/device workflows work.
+The native components use C++20, CMake, MSVC and WebView2. Extract the Microsoft.Web.WebView2 SDK into `third_party/webview2`, or configure `-DORCHARD_WEBVIEW2_DIR=<SDK directory>`. The Windows CI workflow documents a pinned SDK version and builds the native targets with selected headless tests. Release packaging additionally needs the prepared runtime binaries and firmware; CI does not prove that real macOS installation or app/device workflows work.
 
 ## Contributing, support and security
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR. Behavioral changes require real WSM testing before merging; untested work should remain a draft until a maintainer or trusted tester verifies it. Use the [issue forms](https://github.com/mxhm11cr/WSM/issues/new/choose) and [diagnostic instructions](SUPPORT.md) for setup and runtime problems. Please follow the [community conduct guidelines](CODE_OF_CONDUCT.md).
+Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR. Behavioral changes require real Orchard testing before merging; untested work should remain a draft until a maintainer or trusted tester verifies it. Use the [issue forms](https://github.com/mxhm11cr/WSM/issues/new/choose) and [diagnostic instructions](SUPPORT.md) for setup and runtime problems. Please follow the [community conduct guidelines](CODE_OF_CONDUCT.md).
 
 Join the [WSM Discord community](https://discord.gg/xYSAg4SfAJ) for discussion, community help and testing feedback. Reproducible bug reports should still use GitHub's issue forms so logs and progress stay together.
 
@@ -236,8 +236,8 @@ Report vulnerabilities privately following [SECURITY.md](SECURITY.md), rather th
 
 ## License and attribution
 
-Original WSM code and documentation are licensed under [Apache-2.0](LICENSE), unless otherwise stated. Preserve applicable copyright, license and attribution notices, including [NOTICE](NOTICE), and identify modifications as required by the license. Third-party components retain their own licenses; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Media, third-party application interfaces and trademarks are not relicensed as WSM source code.
+Original Orchard code and documentation are licensed under [Apache-2.0](LICENSE), unless otherwise stated. Preserve applicable copyright, license and attribution notices, including [NOTICE](NOTICE), and identify modifications as required by the license. Third-party components retain their own licenses; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Media, third-party application interfaces and trademarks are not relicensed as Orchard source code.
 
 ## Acknowledgments
 
-WSM builds on work from QEMU, reims-vgpu, OpenCore, EDK2 and other upstream projects. macOS and related marks belong to Apple Inc.; Windows belongs to Microsoft Corporation. WSM is an independent project and is not affiliated with either company.
+Orchard builds on work from QEMU, reims-vgpu, OpenCore, EDK2 and other upstream projects. macOS and related marks belong to Apple Inc.; Windows belongs to Microsoft Corporation. Orchard is an independent project and is not affiliated with either company.

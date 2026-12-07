@@ -10,14 +10,14 @@ Affected areas, regression risks, upgrade/data-preservation considerations:
 ## Testing evidence
 
 Tested commit:
-WSM version / Windows version:
+Orchard version / Windows version:
 Relevant hardware, storage, scaling or device:
 
 Automated commands and results:
-Real WSM reproduction and verification steps, before/after results:
+Real Orchard reproduction and verification steps, before/after results:
 Relevant logs/screenshots/video (reviewed for sensitive data):
 
-If not tested in WSM, keep this PR as **Draft**, identify what remains to test
+If not tested in Orchard, keep this PR as **Draft**, identify what remains to test
 and request a maintainer/trusted tester. A green build alone is not sufficient.
 For documentation-only changes, explain why runtime testing is not applicable.
 
@@ -30,7 +30,7 @@ modifications. Write "No third-party code added" when applicable.
 
 - [ ] I read CONTRIBUTING.md and accurately described the testing performed.
 - [ ] This is focused, and significant changes were discussed first.
-- [ ] Behavioral changes were verified in real WSM, or this is explicitly Draft.
+- [ ] Behavioral changes were verified in real Orchard, or this is explicitly Draft.
 - [ ] Applicable setup/retry/upgrade/app/device paths were checked as described.
 - [ ] No secrets, private keys, runtime disks or unrelated files are included.
 - [ ] Required upstream notices and license/source references are preserved.

@@ -464,3 +464,8 @@ body.dropping .drop { opacity: 1; }
 ::-webkit-scrollbar-thumb { background: transparent; border: 3px solid transparent; border-radius: 999px; background-clip: padding-box; }
 :hover::-webkit-scrollbar-thumb { background-color: rgba(255, 255, 255, .28); }
 ::-webkit-scrollbar-button { display: none; }
+
+/* Settings > Updates > What's new: the release notes as GitHub has them (Markdown, shown as text). */
+#update-notes { margin-top: 6px; font-size: var(--t-sm); color: var(--ink-2); }
+#update-notes summary { cursor: pointer; color: var(--ink); }
+#update-notes pre { white-space: pre-wrap; font: inherit; margin: 6px 0 0; max-height: 220px; overflow: auto; max-width: 52ch; }

@@ -58,6 +58,19 @@ static std::string list(const std::vector<std::string>& releases) {
 static const std::string kShaA(64, 'a'), kShaB(64, 'b'), kShaC(64, 'c'), kShaD(64, 'd');
 
 int main() {
+    // ---- release notes (Settings > Updates > What's new)
+    {
+        const std::string rel = release("v0.3.3", false, false, signed_assets("0.3.3", 1000, kShaA),
+                                        "## Orchard 0.3.3\\r\\n\\n- Faster \\\"Mac\\\" apps\\n- caf\\u00e9 \\ud83c\\udf4e \\\\ done");
+        CHECK(release_notes(rel) == "## Orchard 0.3.3\n\n- Faster \"Mac\" apps\n- caf\xC3\xA9 \xF0\x9F\x8D\x8E \\ done");
+        CHECK(parse_release(rel).notes == release_notes(rel));
+        CHECK(release_notes(rel, 10) == "## Orchard");
+        CHECK(release_notes("{\"tag_name\": \"v1\", \"body\": null}").empty());
+        CHECK(release_notes("{\"tag_name\": \"v1\"}").empty());
+        ReleaseInfo picked;
+        CHECK(pick_beta_release(list({release("v0.3.3-beta1", false, true, signed_assets("0.3.3-beta1", 9, kShaB), "Beta {notes}")}), picked));
+        CHECK(picked.notes == "Beta {notes}");
+    }
     // ---- version order the channels rely on
     CHECK(compare_versions("0.3.2-beta1", "0.3.2") == -1 && compare_versions("0.3.2", "0.3.2-beta3") == 1);
     CHECK(compare_versions("0.3.2-beta1", "0.3.2-beta3") == -1 && compare_versions("v0.3.2-beta10", "0.3.2-beta9") == 1);

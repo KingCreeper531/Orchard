@@ -231,6 +231,7 @@
             <div>
               <div class="row-title">Orchard <span id="update-current"></span></div>
               <div class="row-sub" id="update-note" role="status" aria-live="polite">Checks for updates once a day.</div>
+              <details id="update-notes" hidden><summary>What's new</summary><pre id="update-notes-text"></pre></details>
             </div>
             <button class="btn" id="update-action">Check now</button>
           </div>
@@ -264,7 +265,7 @@
           <div class="row">
             <div>
               <div class="row-title">Diagnostic report</div>
-              <div class="row-sub">Collects logs with your user name and file paths removed.</div>
+              <div class="row-sub">Collects logs and Orchard's settings into one file, with your user name and file paths removed, and shows it in File Explorer so you can send it.</div>
             </div>
             <button class="btn" id="export-report">Save</button>
           </div>

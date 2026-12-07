@@ -67,6 +67,18 @@ std::wstring widen(const std::string& s) {
     return w;
 }
 
+// jesc that keeps line breaks (as \n), for release notes.
+std::string jesc_lines(const std::string& s) {
+    std::string o;
+    for (char c : s) {
+        if (c == '"' || c == '\\') { o += '\\'; o += c; }
+        else if (c == '\n') o += "\\n";
+        else if (c == '\t') o += ' ';
+        else if (static_cast<unsigned char>(c) >= 0x20) o += c;
+    }
+    return o;
+}
+
 std::string jesc(const std::string& s) {
     std::string o;
     for (char c : s) {
@@ -422,6 +434,7 @@ ReleaseInfo parse_release(const std::string& body, bool exact_installer) {
         while (p != std::string::npos && ++p < body.size() && std::isspace(static_cast<unsigned char>(body[p]))) {}
         r.draft = p != std::string::npos && body.compare(p, 4, "true") == 0;
     }
+    r.notes = release_notes(body);
     // The Windows installer asset: Orchard-Setup-<version>.exe.
     const std::string wanted = kInstallerPrefix + tag + ".exe";
     for (size_t from = 0;;) {
@@ -486,6 +499,47 @@ bool pick_beta_release(const std::string& releases_json, ReleaseInfo& out) {
     return found;
 }
 
+std::string release_notes(const std::string& json, size_t max) {
+    // The release's own "body": a string value (assets and authors have none).
+    for (size_t at = 0; (at = json.find("\"body\"", at)) != std::string::npos; at += 6) {
+        size_t p = at + 6;
+        while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
+        if (p >= json.size() || json[p] != ':') continue;
+        ++p;
+        while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
+        if (p >= json.size() || json[p] != '"') return {};   // null: no notes
+        std::string out;
+        for (++p; p < json.size() && json[p] != '"' && out.size() < max; ++p) {
+            if (json[p] != '\\') { out += json[p]; continue; }
+            if (++p >= json.size()) break;
+            switch (json[p]) {
+                case 'n': out += '\n'; break;
+                case 'r': break;
+                case 't': out += '\t'; break;
+                case 'b': case 'f': break;
+                case 'u': {
+                    if (p + 4 >= json.size()) return out;
+                    unsigned cp = static_cast<unsigned>(std::strtoul(json.substr(p + 1, 4).c_str(), nullptr, 16));
+                    p += 4;
+                    // A surrogate pair (emoji) becomes one code point.
+                    if (cp >= 0xD800 && cp < 0xDC00 && p + 6 < json.size() && json[p + 1] == '\\' && json[p + 2] == 'u') {
+                        const unsigned lo = static_cast<unsigned>(std::strtoul(json.substr(p + 3, 4).c_str(), nullptr, 16));
+                        if (lo >= 0xDC00 && lo < 0xE000) { cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00); p += 6; }
+                    }
+                    if (cp < 0x80) out += static_cast<char>(cp);
+                    else if (cp < 0x800) { out += static_cast<char>(0xC0 | (cp >> 6)); out += static_cast<char>(0x80 | (cp & 0x3F)); }
+                    else if (cp < 0x10000) { out += static_cast<char>(0xE0 | (cp >> 12)); out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F)); out += static_cast<char>(0x80 | (cp & 0x3F)); }
+                    else { out += static_cast<char>(0xF0 | (cp >> 18)); out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F)); out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F)); out += static_cast<char>(0x80 | (cp & 0x3F)); }
+                    break;
+                }
+                default: out += json[p];   // quote, backslash, slash
+            }
+        }
+        return out;
+    }
+    return {};
+}
+
 bool update_offered(const ReleaseInfo& release, const std::string& current) {
     return !release.version.empty() && compare_versions(release.version, current) > 0 && !release.installer_url.empty();
 }
@@ -515,7 +569,7 @@ std::string Updater::state_json() const {
     o << "{\"current\":\"" << jesc(s.current) << "\",\"latest\":\"" << jesc(s.latest) << "\",\"available\":"
       << (s.available ? "true" : "false") << ",\"checking\":" << (s.checking ? "true" : "false")
       << ",\"installing\":" << (s.installing ? "true" : "false") << ",\"automatic\":" << (s.automatic ? "true" : "false")
-      << ",\"beta\":" << (s.beta ? "true" : "false")
+      << ",\"beta\":" << (s.beta ? "true" : "false") << ",\"notes\":\"" << jesc_lines(s.notes) << "\""
       << ",\"winget\":" << (s.winget ? "true" : "false") << ",\"checked_at\":" << s.checked_at
       << ",\"error\":\"" << jesc(s.error) << "\",\"enabled\":" << (s.enabled ? "true" : "false")
       << ",\"source\":\"" << jesc(kReleaseRepo) << "\"}";
@@ -557,7 +611,7 @@ bool Updater::set_beta_channel(bool on, std::string& error) {
     // soon even if nobody asks.
     st_.latest.clear();
     st_.available = false;
-    st_.installer_url.clear(); st_.installer_size = 0; st_.installer_sha256.clear(); st_.installer_sig_url.clear();
+    st_.installer_url.clear(); st_.installer_size = 0; st_.installer_sha256.clear(); st_.installer_sig_url.clear(); st_.notes.clear();
     st_.winget = false;
     st_.error.clear();
     st_.checked_at = 0;
@@ -607,6 +661,7 @@ bool Updater::check_now() {
         next.installer_size = rel.installer_size;
         next.installer_sha256 = rel.installer_sha256;
         next.installer_sig_url = rel.installer_sig_url;
+        next.notes = rel.notes;
         next.available = update_offered(rel, next.current);
         // winget installs what its manifest names, out of reach of these checks: a build that pins
         // a key or publisher always downloads and checks the installer itself. winget's manifest

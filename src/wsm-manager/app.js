@@ -649,6 +649,9 @@ async function refreshUpdate() {
   else if (u.error) { note.textContent = u.error; b.textContent = "Check now"; }
   else if (u.checked_at) { note.textContent = `Up to date. Last checked ${new Date(u.checked_at * 1000).toLocaleString()}.`; b.textContent = "Check now"; }
   else { note.textContent = "Checks for updates once a day."; b.textContent = "Check now"; }
+  // The available version's release notes, as plain text (never as HTML).
+  $("update-notes").hidden = !(u.available && u.notes);
+  $("update-notes-text").textContent = u.available && u.notes ? u.notes : "";
   clearTimeout(updatePoll);
   if (u.checking && $("settings").classList.contains("open")) updatePoll = setTimeout(refreshUpdate, 1500);
 }
@@ -754,6 +757,18 @@ $("idle-shutdown-toggle").onclick = async () => {
   refreshIdleShutdown();
 };
 
+// A setting that applies at macOS's next start: restart now, or leave it for later.
+async function offerRestart(what) {
+  if (!confirm(`Restart macOS now to use ${what}? Open Mac apps will close.`)) {
+    toast("Saved. It applies the next time macOS starts.");
+    return;
+  }
+  toast("macOS is restarting…");
+  const s = await api("/api/vm/stop", { method: "POST" });
+  const r = s.ok ? await api("/api/vm/start", { method: "POST" }) : s;
+  refreshRuntime();
+  toast(r.ok ? `macOS restarted with ${what}.` : (r.error || "macOS didn't restart."), r.ok ? "ok" : "bad");
+}
 // Settings > Graphics: where macOS's graphics run, and software Metal's processor limit.
 const GRAPHICS_NAMES = { card: "the graphics card", software: "software Metal (on the processor)", basic: "basic graphics (no Metal)" };
 async function refreshGraphics() {
@@ -784,7 +799,7 @@ $("graphics-select").onchange = async () => {
   try {
     const r = await api("/api/settings/graphics", { method: "POST", body: sel.value });
     if (!r.ok) toast(r.error || "Couldn't change the graphics.", "bad");
-    else if (r.restart_needed) toast("Saved. It applies the next time macOS starts (Shut down, then open a Mac app).");
+    else if (r.restart_needed) await offerRestart("the new graphics");
   } catch { toast("Couldn't change the graphics.", "bad"); }
   sel.disabled = false;
   refreshGraphics();
@@ -795,7 +810,7 @@ $("sm-limit-toggle").onclick = async () => {
   try {
     const r = await api("/api/settings/software-metal-limit", { method: "POST", body: on ? "on" : "off" });
     if (!r.ok) toast("Couldn't change the setting.", "bad");
-    else if (r.restart_needed) toast("Saved. It applies the next time macOS starts.");
+    else if (r.restart_needed) await offerRestart("the new processor limit");
   } catch { toast("Couldn't change the setting.", "bad"); }
   b.disabled = false;
   refreshGraphics();
@@ -908,7 +923,7 @@ $("share-add-rw").onclick = () => shareCall("/api/share/folders/add", "rw");
 $("share-add-ro").onclick = () => shareCall("/api/share/folders/add", "ro");
 $("export-report").onclick = async () => {
   const r = await api("/api/diagnostics/export", { method: "POST" });
-  toast(r.ok ? `Report saved to ${r.path}` : "Couldn't save the report.", r.ok ? "ok" : "bad");
+  toast(r.ok ? `Report saved to ${r.path}. It's selected in File Explorer, ready to send.` : "Couldn't save the report.", r.ok ? "ok" : "bad");
 };
 $("show-runtime-password").onclick = () => {
   const input = $("runtime-password");

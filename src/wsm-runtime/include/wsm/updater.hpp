@@ -49,6 +49,7 @@ struct ReleaseInfo {
     std::string installer_sha256;   // lowercase hex, empty when GitHub has none
     std::string installer_sig_url;  // its "<installer>.sig" asset, empty when the release has none
     bool draft = false;
+    std::string notes;              // the release notes (Markdown), at most 4000 characters
 };
 // The fields of one release object (the answer of /releases/latest, or one entry of /releases).
 // `exact_installer`: the installer must be named Orchard-Setup-<version>.exe; otherwise the first
@@ -59,6 +60,8 @@ ReleaseInfo parse_release(const std::string& release_json, bool exact_installer 
 bool pick_beta_release(const std::string& releases_json, ReleaseInfo& out);
 // Whether `release` is an update for a build at `current`: strictly newer and with an installer.
 bool update_offered(const ReleaseInfo& release, const std::string& current);
+// The "body" (release notes) of one release object, unescaped (UTF-8) and cut at `max` bytes.
+std::string release_notes(const std::string& release_json, size_t max = 4000);
 
 // ---- update signatures
 //
@@ -101,6 +104,7 @@ struct UpdateState {
     uint64_t installer_size = 0;
     std::string installer_sha256;  // lowercase hex, empty when GitHub has none
     std::string installer_sig_url; // its "<installer>.sig" asset, empty when the release has none
+    std::string notes;           // the latest release's notes, for Settings > Updates > What's new
     bool available = false;
     bool checking = false;
     bool installing = false;

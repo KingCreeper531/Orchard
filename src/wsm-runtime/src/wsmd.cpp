@@ -251,9 +251,42 @@ bool export_diagnostics(const std::string& root, std::string& out_path) {
         const fs::path qexe = fs::path(root) / "runtime" / "reims-ctl" / "qemu" / "current" / "bin" / "qemu-system-x86_64.exe";
         const auto qsize = fs::file_size(qexe, qec);
         r << "QEMU: " << (qec ? std::string("(missing)") : std::to_string(qsize) + " bytes") << "\n";
+        // Windows build, and the graphics card as Orchard sees it (decides card / software Metal).
+        OSVERSIONINFOEXW ov{}; ov.dwOSVersionInfoSize = sizeof(ov);
+        using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOEXW*);
+        if (auto rtl = reinterpret_cast<RtlGetVersionFn>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion")); rtl && rtl(&ov) == 0)
+            r << "Windows: " << ov.dwMajorVersion << "." << ov.dwMinorVersion << " build " << ov.dwBuildNumber << "\n";
+        const auto gpu = wsm::core::probe_primary_gpu();
+        r << "Graphics card: " << (gpu.name.empty() ? std::string("(none found)") : gpu.name) << ", "
+          << (gpu.vulkan_supported ? "Vulkan " + std::to_string(gpu.vulkan_api_major) + "." + std::to_string(gpu.vulkan_api_minor) : std::string("no Vulkan"))
+          << ", " << (gpu.dedicated_vram_bytes >> 20) << " MiB dedicated\n";
     }
     fs::path vmdir = fs::path(root) / "runtime" / "reims-ctl" / "vms" / "wsm-default";
+    {
+        // Orchard's settings that change how macOS runs.
+        const fs::path cfg = fs::path(root) / "runtime" / "config";
+        auto marker = [&](const char* name) {
+            std::error_code mec;
+            if (!fs::exists(cfg / name, mec)) return std::string("no");
+            std::string v = tail(cfg / name, 200);
+            while (!v.empty() && (v.back() == '\n' || v.back() == '\r')) v.pop_back();
+            return v.empty() ? std::string("yes") : v.substr(0, 120);
+        };
+        const std::string toml = tail(vmdir / "vm.toml", 8192);
+        r << "\n== Orchard settings ==\n"
+          << "Graphics (Settings): " << wsm::runtime::graphics_mode_name(wsm::runtime::read_graphics_mode(root))
+          << "; in vm.toml: " << wsm::runtime::graphics_name(wsm::runtime::toml_graphics(toml)) << "\n"
+          << "Software Metal files: " << (wsm::runtime::software_metal_available(root) ? "present" : "missing")
+          << "; refused before: " << marker("software-metal-refused") << "\n"
+          << "Leave room for Windows: " << marker("software-metal-limit") << "\n"
+          << "Free memory when idle: " << marker("idle-shutdown") << "\n"
+          << "Low-memory defaults applied: " << marker("low-memory-defaults") << "\n"
+          << "Automatic updates: " << marker("auto-update") << "; beta versions: " << marker("update-beta") << "\n"
+          << "Last version that started macOS: " << marker("last-run-version") << "\n"
+          << "Restore point: " << (fs::exists(vmdir / "pre-update" / "snapshot.json") ? tail(vmdir / "pre-update" / "snapshot.json", 400) : std::string("none\n"));
+    }
     r << "\n== vm.toml ==\n" << tail(vmdir / "vm.toml", 8192);
+    r << "\n== Orchard runtime log (tail) ==\n" << tail(fs::path(root) / "logs" / "runtime.log", 32 * 1024);
     r << "\n== runtime log (tail) ==\n" << tail(vmdir / "logs" / "qemu.log", 64 * 1024);
     r << "\n== setup log (tail) ==\n" << tail(fs::path(root) / "logs" / "provision.log", 64 * 1024);
     r << "\n== daemon runtime log (tail) ==\n" << tail(fs::path(root) / "logs" / "wsm-default-qemu.log", 32 * 1024);
@@ -272,7 +305,7 @@ bool export_diagnostics(const std::string& root, std::string& out_path) {
     wchar_t temp[MAX_PATH]{};
     DWORD temp_len = GetTempPathW(MAX_PATH, temp);
     if (temp_len > 0 && temp_len < MAX_PATH) locations.emplace_back(temp);
-    const bool saved = wsm::runtime::write_diagnostic_report(locations, std::string("WSM-diagnostics-") + stamp + ".txt", redact(r.str()), out_path);
+    const bool saved = wsm::runtime::write_diagnostic_report(locations, std::string("Orchard-diagnostics-") + stamp + ".txt", redact(r.str()), out_path);
     if (saved) {
         for (const char* screen : {"installer-error-screen", "last-installer-screen", "last-account-screen", "last-signin-screen"}) {
             std::vector<uint8_t> bmp;
@@ -1356,6 +1389,15 @@ int main() {
         } else if (method == "POST" && path == "/api/diagnostics/export") {
             std::string out;
             bool ok = export_diagnostics(wsm_root, out);
+            if (ok) {
+                // Shown in Explorer, selected: ready to drag into an email or chat.
+                std::wstring w(MultiByteToWideChar(CP_UTF8, 0, out.c_str(), -1, nullptr, 0), L'\0');
+                if (!w.empty()) {
+                    MultiByteToWideChar(CP_UTF8, 0, out.c_str(), -1, w.data(), static_cast<int>(w.size()));
+                    w.pop_back();
+                    ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"/select,\"" + w + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+                }
+            }
             resp = http_response(200, "OK", std::string("{\"ok\":") + (ok ? "true" : "false") +
                                  ",\"path\":\"" + json_escape_str(out) + "\"}");
         } else if (method == "GET" && path == "/ui/styles.css") {
@@ -1363,7 +1405,7 @@ int main() {
         } else if (method == "GET" && path == "/ui/app.js") {
             resp = http_response(200, "OK", read_file_text(ui_dir + "\\app.js"), "application/javascript; charset=utf-8");
         } else if (method == "GET" && path == "/api/health") {
-            resp = http_response(200, "OK", "{\"status\":\"ok\",\"version\":\"0.1.0\",\"service\":\"wsmd\"}");
+            resp = http_response(200, "OK", std::string("{\"status\":\"ok\",\"version\":\"") + wsm::kWsmVersion + "\",\"service\":\"wsmd\"}");
         } else if (int share_status = 0; path.rfind("/api/share", 0) == 0 &&
                    share_ctl.handle(method, path, extract_http_body(req), share_status, resp)) {
             // /api/share...: what macOS sees of Windows (share_settings.hpp). Questions on the

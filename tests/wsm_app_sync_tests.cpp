@@ -142,6 +142,18 @@ int main() {
     CHECK(!runtime_idle_ready(true, true, 0, true, 900000));
     CHECK(!runtime_idle_ready(true, true, 0, false, 180000));
     CHECK(runtime_idle_ready(true, true, 0, false, 180001));
+    // "Free memory when idle" pauses after 1 + 1 minutes; without it, 3 + 3 as before.
+    CHECK(idle_quiet_needed_ms(false) == 180000 && idle_wait_ms(false) == 180000);
+    CHECK(idle_quiet_needed_ms(true) == 60000 && idle_wait_ms(true) == 60000);
+    CHECK(runtime_idle_ready(true, true, 0, false, 60001, idle_quiet_needed_ms(true)));
+    CHECK(!runtime_idle_ready(true, true, 0, false, 60001, idle_quiet_needed_ms(false)));
+    CHECK(std::string(idle_blocker(false, true, 0, false, 0, 60000, false)) == "not running");
+    CHECK(std::string(idle_blocker(true, true, 0, false, 900000, 60000, true)) == "setup or no-autopause");
+    CHECK(std::string(idle_blocker(true, false, 0, false, 900000, 60000, false)) == "desktop not ready");
+    CHECK(std::string(idle_blocker(true, true, 2, false, 900000, 60000, false)) == "Mac app window open");
+    CHECK(std::string(idle_blocker(true, true, 0, true, 900000, 60000, false)) == "install, setup or app launch in progress");
+    CHECK(std::string(idle_blocker(true, true, 0, false, 30000, 60000, false)) == "recent activity");
+    CHECK(std::string(idle_blocker(true, true, 0, false, 60001, 60000, false)).empty());
     // The background app check holds the idle count; anything else not idle restarts it.
     CHECK(idle_step(false, false) == IdleStep::Reset);
     CHECK(idle_step(false, true) == IdleStep::Reset);

@@ -1528,18 +1528,20 @@ bool Provisioner::step_finish() {
         const uint64_t host_mib = GlobalMemoryStatusEx(&memory) ? memory.ullTotalPhys / (1024 * 1024) : 16384;
         if (host_mib >= 24 * 1024 && read_all(vm_dir_ + "\\vm.toml").find("memory_mib = 8192") != std::string::npos)
             reims("set wsm-default --memory " + std::to_string(setup_memory_mib(host_mib)) + "M");
-        // PCs with 10 GB or less: lighter defaults, once per install (later Settings choices stay).
-        // "Free memory when idle" on (a paused macOS gives its memory back to Windows), and on
-        // software Metal "Leave room for Windows" (lavapipe on half the processor threads). The
-        // guest keeps 4 GB, macOS's minimum.
+        // Lighter defaults, once per install (later Settings choices stay). PCs with 16 GB or
+        // less: "Free memory when idle" on (a paused macOS gives its memory back to Windows; on a
+        // 16 GB test PC, Windows had under 1 GB free while macOS ran). PCs with 10 GB or less,
+        // on software Metal: also "Leave room for Windows" (lavapipe on half the processor
+        // threads). The guest keeps 4 GB, macOS's minimum.
         fs::create_directories(root_ + "\\runtime\\config");
         const std::string once = root_ + "\\runtime\\config\\low-memory-defaults";
-        if (host_mib <= 10 * 1024 && !fs::exists(once)) {
+        if (host_mib <= 16 * 1024 && !fs::exists(once)) {
+            const bool limit = software_metal_ && host_mib <= 10 * 1024;
             std::ofstream(root_ + "\\runtime\\config\\idle-shutdown") << "on\n";
-            if (software_metal_) std::ofstream(software_metal_limit_file(root_)) << "on\n";
+            if (limit) std::ofstream(software_metal_limit_file(root_)) << "on\n";
             std::ofstream(once) << host_mib << " MB\n";
             log("this PC has " + std::to_string(host_mib) + " MB of memory: Free memory when idle on" +
-                (software_metal_ ? ", software Metal limited to half the processor threads" : ""));
+                (limit ? ", software Metal limited to half the processor threads" : ""));
         }
     }
     fs::create_directories(root_ + "\\runtime\\config");

@@ -755,7 +755,7 @@ async function refreshIdleShutdown() {
   const b = $("idle-shutdown-toggle");
   b.setAttribute("aria-pressed", String(!!r.enabled)); b.textContent = r.enabled ? "On" : "Off";
   if (r.host_mib && r.host_mib <= 16 * 1024 && !r.enabled)
-    $("idle-shutdown-note").textContent = "Recommended on this PC: when macOS pauses after the last Mac app closes, give its memory back to Windows. The next app wakes macOS instead of starting it again, usually much faster. If that can't help on this PC, macOS shuts down after 10 minutes instead.";
+    $("idle-shutdown-note").textContent = "Recommended on this PC: two minutes after the last Mac app closes, macOS pauses and gives its memory back to Windows. The next app wakes macOS instead of starting it again, usually much faster. If that can't help on this PC, macOS shuts down after 10 minutes instead.";
 }
 $("idle-shutdown-toggle").onclick = async () => {
   const b = $("idle-shutdown-toggle"); const on = b.getAttribute("aria-pressed") !== "true";
@@ -1012,7 +1012,13 @@ function checkLowMemory(vm) {
   let seen = false; try { seen = sessionStorage.getItem("orchard-low-mem") === "1"; } catch {}
   if (seen) return;
   try { sessionStorage.setItem("orchard-low-mem", "1"); } catch {}
-  toast(`Windows is low on memory (${(free / 1024).toFixed(1)} GB free), so Mac apps may be slow. Close programs you aren't using, or give macOS less memory in Settings.`, "bad");
+  const msg = `Windows is low on memory (${(free / 1024).toFixed(1)} GB free), so Mac apps may be slow.`;
+  const plain = `${msg} Close programs you aren't using, or give macOS less memory in Settings.`;
+  api("/api/settings/idle-shutdown").then((r) => {
+    toast(r && !r.enabled
+      ? `${msg} Turn on Settings > Free memory when idle to get macOS's memory back whenever no Mac app is open, or give macOS less memory.`
+      : plain, "bad");
+  }).catch(() => toast(plain, "bad"));
 }
 
 // The runtime's disk speed matters more than anything else. Say so once if it's a hard disk.

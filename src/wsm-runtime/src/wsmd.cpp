@@ -210,6 +210,11 @@ std::string icon_png_cached(const std::string& root, const wsm::runtime::AppBund
     return p == std::string::npos ? std::string{} : d.substr(p);
 }
 
+// What the idle rule is doing right now (paused, counting, or why not), for the report and status.
+static std::mutex g_idle_mu;
+static std::string g_idle_status;
+static std::string idle_status() { std::lock_guard<std::mutex> l(g_idle_mu); return g_idle_status; }
+
 // Collects logs to the actual Desktop (which can be redirected to OneDrive), with fallbacks.
 bool export_diagnostics(const std::string& root, std::string& out_path) {
     namespace fs = std::filesystem;
@@ -280,6 +285,7 @@ bool export_diagnostics(const std::string& root, std::string& out_path) {
           << "; refused before: " << marker("software-metal-refused") << "\n"
           << "Leave room for Windows: " << marker("software-metal-limit") << "\n"
           << "Free memory when idle: " << marker("idle-shutdown") << "\n"
+          << "Idle pause: " << idle_status() << "\n"
           << "Low-memory defaults applied: " << marker("low-memory-defaults") << "\n"
           << "Automatic updates: " << marker("auto-update") << "; beta versions: " << marker("update-beta") << "\n"
           << "Last version that started macOS: " << marker("last-run-version") << "\n"
@@ -897,19 +903,33 @@ int main() {
             int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
             // Idle = no app window, no install or setup, nothing sent to the runtime for a while
             // (a launch or install step in flight counts as activity). A file switches it off.
-            bool idle = wsm::runtime::runtime_idle_ready(st == wsm::runtime::RtState::Running,
-                        streamer.desktop_ready(), streamer.window_count(),
-                        installer.busy() || provisioner.busy() || streamer.launching(),
-                        now - streamer.last_activity_ms()) &&
-                        std::filesystem::exists(wsm_root + "\\runtime\\config\\runtime-ready.json") &&
-                        !std::filesystem::exists(wsm_root + "\\runtime\\config\\setup-running") &&
-                        !std::filesystem::exists(wsm_root + "\\runtime\\config\\no-autopause") &&
-                        ![&] { std::lock_guard<std::mutex> l(provision.mutex); return provision.running; }();
+            const bool free_memory = std::filesystem::exists(wsm_root + "\\runtime\\config\\idle-shutdown");
+            const bool running = st == wsm::runtime::RtState::Running;
+            const bool busy = installer.busy() || provisioner.busy() || streamer.launching();
+            const bool desktop = streamer.desktop_ready();
+            const size_t windows = streamer.window_count();
+            const int64_t quiet = now - streamer.last_activity_ms();
+            const int64_t needed_quiet = wsm::runtime::idle_quiet_needed_ms(free_memory);
+            const bool switched_off = !std::filesystem::exists(wsm_root + "\\runtime\\config\\runtime-ready.json") ||
+                        std::filesystem::exists(wsm_root + "\\runtime\\config\\setup-running") ||
+                        std::filesystem::exists(wsm_root + "\\runtime\\config\\no-autopause") ||
+                        [&] { std::lock_guard<std::mutex> l(provision.mutex); return provision.running; }();
+            const bool idle = !switched_off &&
+                        wsm::runtime::runtime_idle_ready(running, desktop, windows, busy, quiet, needed_quiet);
             const auto step = wsm::runtime::idle_step(idle, app_scan_busy.load());
+            {
+                std::ostringstream s;
+                if (st == wsm::runtime::RtState::Paused) s << "paused" << (idle_trimmed_at ? ", memory given back to Windows" : "");
+                else if (!idle) s << "not pausing: " << wsm::runtime::idle_blocker(running, desktop, windows, busy, quiet, needed_quiet, switched_off)
+                                  << " (quiet " << quiet / 1000 << " s of " << needed_quiet / 1000 << ")";
+                else s << "idle " << (idle_since ? (now - idle_since) / 1000 : 0) << " s of " << wsm::runtime::idle_wait_ms(free_memory) / 1000
+                       << (step == wsm::runtime::IdleStep::Hold ? ", app check running" : "");
+                std::lock_guard<std::mutex> l(g_idle_mu); g_idle_status = s.str();
+            }
             if (step == wsm::runtime::IdleStep::Reset) { idle_since = 0; continue; }
             if (idle_since == 0) idle_since = now;
             if (step == wsm::runtime::IdleStep::Hold) continue;   // pause after the app check
-            if (now - idle_since > 3 * 60 * 1000) {
+            if (now - idle_since > wsm::runtime::idle_wait_ms(free_memory)) {
                 idle_since = 0;
                 const std::string pending = wsm_root + "\\runtime\\config\\compact-pending";
                 const bool requested = wsm::runtime::compact_requested(read_file_text(pending));
@@ -1455,6 +1475,7 @@ int main() {
                  << ",\"qmp_reachable\":" << (rt.qmp_reachable ? "true" : "false")
                  << ",\"guest_connected\":" << (streamer.watching() ? "true" : "false")
                  << ",\"open_windows\":" << streamer.window_count()
+                 << ",\"idle\":\"" << json_escape_str(idle_status()) << "\""
                  << ",\"last_error\":\"" << json_escape_str(st.last_error) << "\""
                  << ",\"qemu_log_tail\":\"" << json_escape_str(vm.read_qemu_log_tail(25)) << "\""
                  << ",\"vcpus\":" << runtime_size().first

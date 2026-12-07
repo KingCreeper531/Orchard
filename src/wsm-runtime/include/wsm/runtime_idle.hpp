@@ -5,8 +5,24 @@
 
 namespace wsm::runtime {
 inline bool runtime_idle_ready(bool running, bool desktop_ready, size_t windows, bool busy,
-                               int64_t quiet_ms) {
-    return running && desktop_ready && windows == 0 && !busy && quiet_ms > 180000;
+                               int64_t quiet_ms, int64_t needed_quiet_ms = 180000) {
+    return running && desktop_ready && windows == 0 && !busy && quiet_ms > needed_quiet_ms;
+}
+// How long macOS has to be quiet, then idle, before it pauses: 3 + 3 minutes by default (a pause
+// alone frees no memory, it only spares the processor, and waking is instant). With "Free memory
+// when idle" on, the pause gives macOS's memory back to Windows, which is the point: 1 + 1 minutes.
+inline int64_t idle_quiet_needed_ms(bool free_memory) { return free_memory ? 60000 : 180000; }
+inline int64_t idle_wait_ms(bool free_memory) { return free_memory ? 60000 : 180000; }
+// Why macOS isn't pausing yet, for the diagnostic report and /api/vm/status.
+inline const char* idle_blocker(bool running, bool desktop_ready, size_t windows, bool busy,
+                                int64_t quiet_ms, int64_t needed_quiet_ms, bool switched_off) {
+    if (!running) return "not running";
+    if (switched_off) return "setup or no-autopause";
+    if (!desktop_ready) return "desktop not ready";
+    if (windows) return "Mac app window open";
+    if (busy) return "install, setup or app launch in progress";
+    if (quiet_ms <= needed_quiet_ms) return "recent activity";
+    return "";
 }
 // The 3-minute idle count before a pause. The background check for new Mac apps runs every 20 s
 // and takes seconds (longer on a PC short of memory): it holds the count without restarting it,

@@ -21,8 +21,7 @@ history lists each change and why. In short:
   runtime, apps and settings.
 - **Updates.** Updates from WSM's releases are switched off.
 - **Mac Desktop.** Shows the wallpaper, Dock and desktop icons while it is open.
-- **Fixes.** Settings > Storage names the drive; the Add app tile no longer blinks; macOS
-  pauses after 10 quiet minutes instead of 3 (paging on PCs short of memory).
+- **Fixes.** Settings > Storage names the drive; the Add app tile no longer blinks.
 - **Earlier work in this fork.** Mac desktop window, chosen shared folders, signed updates,
   storage on missing drives, clean uninstall, Apple-silicon app checks, API lock-down,
   experimental notifications, covered windows and drag-out (see the git log).

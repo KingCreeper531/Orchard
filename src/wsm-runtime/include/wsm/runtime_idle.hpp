@@ -23,8 +23,10 @@ inline bool compact_requested(std::string_view marker) {
 //  - The trim works when Windows can page QEMU out: a page file exists and the first trim raised
 //    Windows' available memory. Without one (or if nothing was freed) the trim is useless, and
 //    the old rule applies: shut down 7 minutes after the pause (10 after macOS went idle).
-//  - With a working trim, shut down only if Windows is short of memory all the same: under a tenth
-//    of its RAM available, or under 1.5 GB of commit left (paged-out memory still counts there).
+//  - With a working trim the paused QEMU holds almost no RAM (measured: 4429 MB -> 2 MB), so low
+//    available RAM is someone else's and shutting macOS down wouldn't give any back. What it still
+//    holds is commit (its memory lives on in the page file): shut down only when Windows has under
+//    1.5 GB of commit left, where programs start failing to get memory.
 struct IdleMemory {
     uint64_t total_phys = 0, avail_phys = 0, total_page_file = 0, avail_page_file = 0;
 };
@@ -38,7 +40,7 @@ inline bool idle_trim_helped(const IdleMemory& before, const IdleMemory& after) 
 inline bool idle_should_shut_down(int64_t paused_ms, bool trim_helped, const IdleMemory& now) {
     if (paused_ms <= 7 * 60 * 1000) return false;
     if (!trim_helped) return true;
-    return now.avail_phys < now.total_phys / 10 || now.avail_page_file < (1536ull << 20);
+    return now.avail_page_file < (1536ull << 20);
 }
 inline bool maintenance_can_shutdown(uint64_t started, uint64_t current, bool desktop_ready,
                                      size_t windows, bool busy) {

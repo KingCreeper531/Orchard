@@ -155,7 +155,7 @@ int main() {
         CHECK(!idle_should_shut_down(7 * 60 * 1000, false, before));
         CHECK(idle_should_shut_down(7 * 60 * 1000 + 1, false, freed));   // trim useless: the old rule
         CHECK(!idle_should_shut_down(60 * 60 * 1000, true, freed));      // trim worked, memory fine
-        CHECK(idle_should_shut_down(8 * 60 * 1000, true, tight));        // trim worked, still short
+        CHECK(!idle_should_shut_down(8 * 60 * 1000, true, tight));       // RAM short, but not QEMU's any more
         CHECK(idle_should_shut_down(8 * 60 * 1000, true, IdleMemory{8 * G, 3 * G, 16 * G, G}));   // commit short
     }
     // A Mac desktop still waiting for macOS expires after a boot timeout, never once it is open (#109).

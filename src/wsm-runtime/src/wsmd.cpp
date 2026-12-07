@@ -1233,6 +1233,22 @@ int main() {
                 ",\"problem\":\"" + wsm::runtime::storage_problem_id(health.problem) + "\",\"retry_first\":" + (health.retry_first ? "true" : "false") +
                 ",\"location\":\"" + json_escape_str(std::string(reinterpret_cast<const char*>(where.data()), where.size())) +
                 "\",\"message\":\"" + json_escape_str(health.message) + "\",\"error\":\"" + json_escape_str(error) + "\"}");
+        } else if (method == "POST" && path == "/api/setup/enable-hypervisor") {
+            // Setup's "Turn it on": Windows Hypervisor Platform needs an administrator, so DISM runs
+            // in its own console behind one UAC prompt, and says to restart when it is done. This
+            // returns once the prompt is answered.
+            const std::wstring args =
+                L"/c dism.exe /online /enable-feature /featurename:HypervisorPlatform /all /norestart"
+                L" & echo. & echo When it says the operation completed, restart Windows and open Orchard again. & pause";
+            wchar_t sysdir[MAX_PATH] = {};
+            GetSystemDirectoryW(sysdir, MAX_PATH);
+            const std::wstring cmd_exe = std::wstring(sysdir) + L"\\cmd.exe";
+            SHELLEXECUTEINFOW sei{}; sei.cbSize = sizeof(sei);
+            sei.fMask = SEE_MASK_NOASYNC;
+            sei.lpVerb = L"runas"; sei.lpFile = cmd_exe.c_str(); sei.lpParameters = args.c_str(); sei.nShow = SW_SHOWNORMAL;
+            const bool started = ShellExecuteExW(&sei) != FALSE;
+            resp = http_response(200, "OK", started ? "{\"ok\":true}"
+                                                    : "{\"ok\":false,\"error\":\"Windows Hypervisor Platform wasn't turned on: the administrator prompt was cancelled.\"}");
         } else if (method == "POST" && path == "/api/setup/storage") {
             std::string error;
             if (provisioner.busy() || runtime.status().pid || std::filesystem::exists(wsm_root + "\\runtime\\config\\setup-running")) {
@@ -1344,7 +1360,11 @@ int main() {
             std::string state = wsm::runtime::rt_state_name(rt.state);
             if (rt.state == wsm::runtime::RtState::Running && !streamer.desktop_ready()) state = "waiting_for_guest";
             if (rt.state == wsm::runtime::RtState::Running && streamer.setup_active() && streamer.setup_needs_attention()) state = "setup_attention";
+            // Windows' free memory: under ~1 GB, Windows pages macOS's memory out and Mac apps crawl.
+            MEMORYSTATUSEX host_mem{}; host_mem.dwLength = sizeof(host_mem);
+            const uint64_t host_free_mib = GlobalMemoryStatusEx(&host_mem) ? host_mem.ullAvailPhys / (1024 * 1024) : 0;
             body << "{\"state\":\"" << state << "\",\"working_set_mb\":" << rt.working_set_mb
+                 << ",\"host_free_mib\":" << host_free_mib
                  << ",\"legacy_state\":\"" << vm_state_to_string(st.state)
                  << "\",\"pid\":" << rt.pid
                  << ",\"exit_code\":" << st.last_exit_code
@@ -1647,17 +1667,30 @@ int main() {
                 // A paused runtime resumes instantly; a cold one boots, and the open is retried
                 // in the background so this request returns at once.
                 auto t0 = GetTickCount64();
-                const bool was_running = runtime.status().state == wsm::runtime::RtState::Running;
-                runtime.ensure_running(start_err);
+                const auto state = runtime.status().state;
+                const bool was_running = state == wsm::runtime::RtState::Running;
+                const bool cold = !was_running && state != wsm::runtime::RtState::Paused;
+                // This server answers one request at a time. Opening an app on a macOS that isn't
+                // up yet used to wait here for SSH (up to 30 s per try) and the whole Manager
+                // stalled meanwhile. Now only a warm open (~0.2 s) runs here; a resume or a cold
+                // start opens the app in the background once macOS's desktop is up.
+                if (!cold) runtime.ensure_running(start_err);   // a resume takes ~0.3 s
                 // Reconnect the window watcher only after a resume/boot. Doing it on every launch
                 // dropped and re-created every open window (flicker) and slowed the launch.
-                if (!was_running || !streamer.watching()) streamer.kick();
-                std::string launch_err;
-                bool sent = streamer.launch_app(info.id, launch_err);
+                if (!cold && (!was_running || !streamer.watching())) streamer.kick();
+                streamer.note_launch(info.id);   // "Opening…" shows now, also during a boot
+                bool sent = false;
+                if (was_running && streamer.watching()) {
+                    std::string launch_err;
+                    sent = streamer.launch_app(info.id, launch_err);
+                }
                 if (!sent) {
                     std::string id = info.id;
-                    std::thread([&streamer, id] {
+                    std::thread([&streamer, &runtime, id, cold] {
                         std::string e;
+                        if (cold) { runtime.ensure_running(e); streamer.kick(); }
+                        // The window watcher connects once macOS's desktop is up.
+                        for (int i = 0; i < 300 && !streamer.watching(); ++i) Sleep(1000);
                         for (int i = 0; i < 60 && !streamer.launch_app(id, e); ++i) Sleep(3000);
                     }).detach();
                 }

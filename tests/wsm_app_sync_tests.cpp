@@ -67,27 +67,22 @@ int main() {
     CHECK(compare_versions("0.3.0-beta", "0.3.0") == -1 && compare_versions("v0.2.7", "0.2.7-dev") == 1);
     CHECK(compare_versions("0.2.7-dev", "0.2.6") == 1 && compare_versions("0.2.7-dev", "0.2.7-rc1") == 0);
     CHECK(compare_versions("0.2.7+abc", "0.2.7") == 0 && compare_versions("0.2.6", "0.2.7-dev") == -1);
-    // This fork has no release source: no checks, offers or installs (an upstream release would
+    // Orchard takes updates from its own GitHub releases only (an upstream WSM release would
     // install over it under the same AppId).
     CHECK(release_source_valid("someone/WSM") && release_source_valid("a-b/c_d.e"));
     CHECK(!release_source_valid("") && !release_source_valid("WSM") && !release_source_valid("a/b/c"));
     CHECK(!release_source_valid("/WSM") && !release_source_valid("a/") && !release_source_valid("a/b?x=1"));
-    CHECK(release_source().empty());
+    CHECK(release_source() == "KingCreeper531/Orchard");   // Orchard's own releases, never upstream WSM's
     {
         const auto uroot = std::filesystem::temp_directory_path() / ("wsm-updater-test-" + std::to_string(GetCurrentProcessId()));
         std::filesystem::create_directories(uroot / "runtime" / "config");
-        std::ofstream(uroot / "runtime" / "config" / "auto-update") << "on\n";   // left over from the official WSM
         {
-            Updater u(uroot.string());
-            CHECK(!u.state().enabled);
-            u.check_async();
-            u.tick(true);
-            const UpdateState s = u.state();
-            CHECK(!s.checking && !s.available && !s.installing && s.checked_at == 0);
+            Updater u(uroot.string());   // no check here: that would go to the network
+            CHECK(u.state().enabled);
             std::string err;
-            CHECK(!u.install(err) && err == kUpdatesOffMessage);
-            CHECK(u.state_json().find("\"enabled\":false") != std::string::npos);
-            CHECK(!std::filesystem::exists(uroot / "runtime" / "config" / "update-checked"));
+            CHECK(!u.install(err) && err == "Orchard is up to date.");   // nothing found yet
+            CHECK(u.state_json().find("\"enabled\":true") != std::string::npos);
+            CHECK(u.state_json().find("KingCreeper531/Orchard") != std::string::npos);
         }
         std::error_code ec; std::filesystem::remove_all(uroot, ec);
     }

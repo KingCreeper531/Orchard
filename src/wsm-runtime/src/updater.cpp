@@ -26,14 +26,14 @@ namespace wsm::runtime {
 namespace {
 
 constexpr const wchar_t* kHost = L"api.github.com";
-// Where this build's releases come from, as GitHub "owner/name". Empty in this fork: it shares
-// the original project's installer AppId, so installing an upstream release would replace it.
-// With no source WSM never checks for, offers or installs an update. A fork that publishes its
-// own releases passes /DWSM_RELEASE_REPO="owner/name" (and /DWSM_WINGET_ID="..." if it is on
-// winget) to the compiler.
+// Where this build's releases come from, as GitHub "owner/name": Orchard's own releases (never
+// upstream WSM's, which share the installer AppId and would replace Orchard). A build can point
+// elsewhere with /DWSM_RELEASE_REPO="owner/name" (and /DWSM_WINGET_ID="..." if it is on winget).
 #ifndef WSM_RELEASE_REPO
-#define WSM_RELEASE_REPO ""
+#define WSM_RELEASE_REPO "KingCreeper531/Orchard"
 #endif
+// The installer's release asset: Orchard-Setup-<version>.exe (packaginguild-installer.ps1).
+constexpr const char* kInstallerPrefix = "Orchard-Setup-";
 #ifndef WSM_WINGET_ID
 #define WSM_WINGET_ID ""
 #endif
@@ -43,8 +43,9 @@ constexpr const char* kWingetId = WSM_WINGET_ID;
 // A fork that signs its releases puts its key here (packaging\sign-update.ps1 -NewKey prints it),
 // or passes /DWSM_UPDATE_PUBLIC_KEY="..." to the compiler. Empty: releases need no signature,
 // exactly as before (upstream publishes none).
+// Orchard's release key: every Orchard release carries Orchard-Setup-<version>.exe.sig made with it.
 #ifndef WSM_UPDATE_PUBLIC_KEY
-#define WSM_UPDATE_PUBLIC_KEY ""
+#define WSM_UPDATE_PUBLIC_KEY "c95DINaXNBu6FOPHV225eYDwXGRgKORNlNkl788oPpintSMHCKhqhlBd1ThxrQNLZjbHQnwK5RU9+NifW+Fndg=="
 #endif
 constexpr const char* kUpdatePublicKey = WSM_UPDATE_PUBLIC_KEY;
 // Optional Authenticode pin: the installer must be validly signed by this publisher (the
@@ -466,7 +467,7 @@ void Updater::check_now() {
         while (!tag.empty() && (tag[0] == 'v' || tag[0] == 'V')) tag.erase(0, 1);
         next.latest = tag;
         next.error.clear();
-        // The Windows installer asset: WSM-Setup-<version>.exe.
+        // The Windows installer asset: Orchard-Setup-<version>.exe.
         next.installer_url.clear(); next.installer_size = 0; next.installer_sha256.clear(); next.installer_sig_url.clear();
         for (size_t from = 0;;) {
             size_t at = 0;
@@ -474,7 +475,7 @@ void Updater::check_now() {
             if (url.empty()) break;
             from = at + 1;
             const std::string name = url.substr(url.find_last_of('/') + 1);
-            if (name.rfind("WSM-Setup-", 0) != 0 || name.size() < 5 || name.substr(name.size() - 4) != ".exe") continue;
+            if (name.rfind(kInstallerPrefix, 0) != 0 || name.size() < 5 || name.substr(name.size() - 4) != ".exe") continue;
             if (url.rfind("https://github.com/", 0) != 0) continue;
             next.installer_url = url;
             // Fields of the same asset come before browser_download_url.
@@ -537,7 +538,7 @@ bool Updater::install(std::string& error) {
         const fs::path dir = fs::path(tmp) / L"WSM-Update";
         std::error_code ec;
         fs::create_directories(dir, ec);
-        const fs::path setup = dir / (L"WSM-Setup-" + widen(s.latest) + L".exe");
+        const fs::path setup = dir / (widen(kInstallerPrefix) + widen(s.latest) + L".exe");
         std::string dl_error;
         bool ok = https_get(widen(s.installer_url), nullptr, setup.wstring(), 1ull << 31, dl_error);
         if (ok && s.installer_size && fs::file_size(setup, ec) != s.installer_size) { ok = false; dl_error = "The downloaded update is incomplete."; }
@@ -553,7 +554,7 @@ bool Updater::install(std::string& error) {
             if (!trust.public_key_b64.empty() && !s.installer_sig_url.empty() &&
                 !https_get(widen(s.installer_sig_url), &sig, L"", 4096, dl_error))
                 ok = false;
-            if (ok) ok = verify_installer(setup.wstring(), "WSM-Setup-" + s.latest + ".exe", sig, trust, dl_error);
+            if (ok) ok = verify_installer(setup.wstring(), kInstallerPrefix + s.latest + ".exe", sig, trust, dl_error);
         }
         if (!ok) {
             fs::remove(setup, ec);

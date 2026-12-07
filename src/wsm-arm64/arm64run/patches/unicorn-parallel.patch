@@ -1,0 +1,18 @@
+Translated code safe for threads running at the same time.
+
+arm64run gives every arm64 thread its own processor (engine), each on its own host thread, all in
+one address space. Unicorn translates for a single processor: atomic instructions (CAS, LDADD,
+LDXR/STXR pairs) become plain load, compare and store, and barriers are dropped, so two threads
+could both take a lock. With CF_PARALLEL, QEMU's parallel code is used: host atomic operations
+(cmpxchg16b for 16-byte pairs) and real barriers.
+
+--- a/qemu/include/exec/exec-all.h
++++ b/qemu/include/exec/exec-all.h
+@@ -378,5 +378,6 @@
+ static inline uint32_t curr_cflags(void)
+ {
+-    return 0;
++    /* arm64run: several processors share memory, each on its own host thread. */
++    return CF_PARALLEL;
+ }
+ 

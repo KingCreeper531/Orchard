@@ -1,0 +1,37 @@
+Real 64-bit atomics, and no endless loop on an atomic the parallel code can't do.
+
+With CF_PARALLEL (unicorn-parallel.patch), 64-bit atomic instructions need CONFIG_ATOMIC64,
+which configure leaves off on clang hosts, and Unicorn never handled EXCP_ATOMIC: its run loop
+retried the instruction forever.
+
+--- a/qemu/include/qemu/osdep.h
++++ b/qemu/include/qemu/osdep.h
+@@ -28,6 +28,11 @@
+ #define QEMU_OSDEP_H
+ 
+ #include "config-host.h"
++/* arm64run: configure's 64-bit atomics test uses GCC-only builtins, so clang hosts get no
++ * CONFIG_ATOMIC64 and every 64-bit atomic instruction took the stop-the-world path. */
++#if !defined(CONFIG_ATOMIC64) && (defined(__x86_64__) || defined(__aarch64__))
++#define CONFIG_ATOMIC64 1
++#endif
+ #ifdef NEED_CPU_H
+ #include "config-target.h"
+ #else
+--- a/qemu/softmmu/cpus.c
++++ b/qemu/softmmu/cpus.c
+@@ -119,6 +119,14 @@
+                 break;
+             }
+ 
++            if (r == EXCP_ATOMIC) {
++                /* arm64run: an atomic operation the parallel code can't do (one
++                 * crossing pages, say): run that one instruction again, translated
++                 * for a single processor. Without this the loop never ends. */
++                cpu->cflags_next_tb = 1;
++                continue;
++            }
++
+             // printf(">>> stop with r = %x, HLT=%x\n", r, EXCP_HLT);
+             if (r == EXCP_DEBUG) {
+                 cpu_handle_guest_debug(cpu);

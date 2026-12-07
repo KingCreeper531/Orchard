@@ -15,6 +15,7 @@
 #include <mach/mach_vm.h>
 #include <mach-o/fat.h>
 #include <mach-o/loader.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,6 +29,9 @@
 #ifndef CPU_TYPE_ARM64
 #define CPU_TYPE_ARM64 (CPU_TYPE_ARM | CPU_ARCH_ABI64)
 #endif
+#ifndef MACH64_MSG_VECTOR
+#define MACH64_MSG_VECTOR 0x0000000100000000ull   // mach_msg2: data is a vector, not one buffer
+#endif
 #define ARM_THREAD_STATE64 6
 #define STACK_BASE 0x170000000ull     // the main thread's stack, below the arm64 shared cache
 #define STACK_SIZE (8ull << 20)
@@ -36,46 +40,69 @@
 #define COMMPAGE_RO 0xFFFFF4000ull     // _COMM_PAGE64_RO_ADDRESS
 #define PAGE 4096ull
 
-static uc_engine *uc;
 static int trace = 0;
-static uint64_t arm64_thread_start, arm64_wqthread;   // libpthread's entry points for new threads
-
 static void die(const char *what) { fprintf(stderr, "arm64run: %s\n", what); exit(127); }
 static void die_uc(const char *what, uc_err e) { fprintf(stderr, "arm64run: %s: %s\n", what, uc_strerror(e)); exit(127); }
-#define TRACE(...) do { if (trace) fprintf(stderr, "[arm64run] " __VA_ARGS__); } while (0)
 
-// ---- memory: every region is mapped at the same address for the host and the emulated CPU.
-// mapped[] lists what the emulated CPU has, sorted and without overlaps.
+// ---- processors: every arm64 thread runs on a host thread of its own, with an emulated processor
+// (Unicorn engine) of its own. They share all memory, as threads do. Unicorn is patched to translate
+// for processors running at the same time (patches/unicorn-parallel.patch).
 
 struct range { uint64_t s, e; };
-static struct range *mapped;
-static size_t nmapped, capmapped;
+
+struct cpu {
+    uc_engine *engine;
+    int id;                       // for traces: 0 is the main thread
+    struct range *mapped;         // what this processor has mapped, sorted, no overlaps
+    size_t nmapped, capmapped;
+    uint64_t inval_seen;          // how many of the shared invalidations it has applied
+    int done;                     // the thread ended, or (workqueue) went back to the kernel
+    uint64_t ret_events;          // workqueue: what the thread gave back with its return
+    int ret_nevents;
+    uint64_t wq_self, wq_stacklow;// workqueue: the arm64 pthread and stack of this host thread
+    int wq_used;                  // it ran before: the next start is a reuse
+    mach_port_t kport;            // the thread's port, as the kernel gives it to libpthread
+};
+
+static __thread struct cpu *cpu;  // the processor of the calling host thread
+#define uc (cpu->engine)
+static int next_cpu_id;
+#define TRACE(...) do { if (trace) { fprintf(stderr, "[arm64run %d] ", cpu ? cpu->id : -1); fprintf(stderr, __VA_ARGS__); } } while (0)
+
+// libpthread's registration (bsdthread_register): where new threads start, and its layout.
+static uint64_t arm64_thread_start, arm64_wqthread, arm64_pthread_size;
+static uint32_t arm64_tsd_offset;
+
+// ---- memory: every region is mapped at the same address for the host and the emulated processors.
+// A processor maps host memory the first time it touches it. When the program unmaps memory or
+// changes its protection, the processor that made the call forgets it at once, and the others when
+// they next enter arm64run (system call, fault): an invalidation is queued for them.
 
 static uint64_t page_down(uint64_t a) { return a & ~(PAGE - 1); }
 static uint64_t page_up(uint64_t a) { return (a + PAGE - 1) & ~(PAGE - 1); }
 
 static void add_range(uint64_t s, uint64_t e) {
-    if (nmapped == capmapped) {
-        capmapped = capmapped ? capmapped * 2 : 64;
-        mapped = realloc(mapped, capmapped * sizeof *mapped);
+    if (cpu->nmapped == cpu->capmapped) {
+        cpu->capmapped = cpu->capmapped ? cpu->capmapped * 2 : 64;
+        cpu->mapped = realloc(cpu->mapped, cpu->capmapped * sizeof *cpu->mapped);
     }
     size_t i = 0;
-    while (i < nmapped && mapped[i].s < s) ++i;
-    memmove(mapped + i + 1, mapped + i, (nmapped - i) * sizeof *mapped);
-    mapped[i] = (struct range){s, e};
-    ++nmapped;
+    while (i < cpu->nmapped && cpu->mapped[i].s < s) ++i;
+    memmove(cpu->mapped + i + 1, cpu->mapped + i, (cpu->nmapped - i) * sizeof *cpu->mapped);
+    cpu->mapped[i] = (struct range){s, e};
+    ++cpu->nmapped;
 }
 
-// Maps [s, e) into the emulated CPU, skipping what it already has.
+// Maps [s, e) into this processor, skipping what it already has.
 static void map_missing(uint64_t s, uint64_t e, int prot) {
     s = page_down(s); e = page_up(e);
     uint64_t at = s;
     size_t i = 0;
     while (at < e) {
-        while (i < nmapped && mapped[i].e <= at) ++i;
+        while (i < cpu->nmapped && cpu->mapped[i].e <= at) ++i;
         uint64_t stop = e;
-        if (i < nmapped && mapped[i].s <= at) { at = mapped[i].e; continue; }
-        if (i < nmapped && mapped[i].s < stop) stop = mapped[i].s;
+        if (i < cpu->nmapped && cpu->mapped[i].s <= at) { at = cpu->mapped[i].e; continue; }
+        if (i < cpu->nmapped && cpu->mapped[i].s < stop) stop = cpu->mapped[i].s;
         uc_err err = uc_mem_map_ptr(uc, at, stop - at, prot & UC_PROT_ALL, (void *)at);
         if (err != UC_ERR_OK) {
             fprintf(stderr, "arm64run: mapping %#llx-%#llx: %s\n", at, stop, uc_strerror(err));
@@ -87,32 +114,45 @@ static void map_missing(uint64_t s, uint64_t e, int prot) {
     }
 }
 
-// The program unmapped [s, e): the emulated CPU must not keep it.
+// This processor drops whatever it has mapped in [s, e) (whole regions: Unicorn can't split one
+// mapped from a pointer). What's still there in the host is mapped again on the next touch, with
+// the host's protection then.
 static void forget(uint64_t s, uint64_t e) {
     s = page_down(s); e = page_up(e);
-    for (size_t i = 0; i < nmapped;) {
-        struct range r = mapped[i];
+    for (size_t i = 0; i < cpu->nmapped;) {
+        struct range r = cpu->mapped[i];
         if (r.e <= s || r.s >= e) { ++i; continue; }
-        // Unicorn can't split a region mapped from a pointer: drop it whole, then map back what
-        // stays (it is mapped again from the same host memory).
         uc_mem_unmap(uc, r.s, r.e - r.s);
-        memmove(mapped + i, mapped + i + 1, (nmapped - i - 1) * sizeof *mapped);
-        --nmapped;
+        memmove(cpu->mapped + i, cpu->mapped + i + 1, (cpu->nmapped - i - 1) * sizeof *cpu->mapped);
+        --cpu->nmapped;
         TRACE("unmap %#llx-%#llx\n", r.s, r.e);
-        if (r.s < s) map_missing(r.s, s, UC_PROT_ALL);
-        if (r.e > e) map_missing(e, r.e, UC_PROT_ALL);
     }
-    uc_ctl_remove_cache(uc, s, e);
 }
 
-// Protection changed on [s, e) (mprotect, vm_protect, mmap over it).
-static void reprotect(uint64_t s, uint64_t e, int prot) {
-    s = page_down(s); e = page_up(e);
-    for (size_t i = 0; i < nmapped; ++i) {
-        uint64_t a = mapped[i].s > s ? mapped[i].s : s, b = mapped[i].e < e ? mapped[i].e : e;
-        if (a < b) uc_mem_protect(uc, a, b - a, prot & UC_PROT_ALL);
-    }
-    uc_ctl_remove_cache(uc, s, e);
+#define NINVAL 1024
+static struct range inval[NINVAL];
+static uint64_t ninval;           // invalidations queued so far (inval[] keeps the last NINVAL)
+static pthread_mutex_t inval_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// Applies the invalidations other processors queued since this one last looked.
+static void catch_up(void) {
+    if (__atomic_load_n(&ninval, __ATOMIC_ACQUIRE) == cpu->inval_seen) return;
+    pthread_mutex_lock(&inval_lock);
+    if (ninval - cpu->inval_seen > NINVAL) forget(0, UINT64_MAX & ~(PAGE - 1));
+    else for (uint64_t k = cpu->inval_seen; k < ninval; ++k) forget(inval[k % NINVAL].s, inval[k % NINVAL].e);
+    cpu->inval_seen = ninval;
+    pthread_mutex_unlock(&inval_lock);
+}
+
+// The program unmapped [s, e) or changed its protection: no processor may keep its old view.
+static void invalidate(uint64_t s, uint64_t e) {
+    catch_up();
+    forget(s, e);
+    pthread_mutex_lock(&inval_lock);
+    inval[ninval % NINVAL] = (struct range){page_down(s), page_up(e)};
+    __atomic_store_n(&ninval, ninval + 1, __ATOMIC_RELEASE);
+    cpu->inval_seen = ninval;
+    pthread_mutex_unlock(&inval_lock);
 }
 
 // Host memory at exactly addr (it has to be free).
@@ -122,25 +162,68 @@ static void *alloc_at(uint64_t addr, uint64_t size) {
     return p;
 }
 
-// The emulated CPU touched an address it doesn't have: if the host has memory there (the kernel
-// mapped it for the program), map the whole host region in and carry on.
-static bool hook_unmapped(uc_engine *u, uc_mem_type type, uint64_t addr, int size, int64_t value, void *user) {
-    (void)u; (void)size; (void)value; (void)user;
+// The host region at addr, if any: its bounds and protection.
+static bool host_region(uint64_t addr, uint64_t *s, uint64_t *e, int *prot) {
     mach_vm_address_t a = addr;
     mach_vm_size_t sz = 0;
     vm_region_basic_info_data_64_t info;
     mach_msg_type_number_t n = VM_REGION_BASIC_INFO_COUNT_64;
     mach_port_t obj;
-    if (mach_vm_region(mach_task_self(), &a, &sz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &n, &obj) == KERN_SUCCESS &&
-        a <= addr && addr < a + sz && (info.protection & VM_PROT_READ)) {
-        // The host's memory has no execute permission (see on_svc): readable is executable here.
-        map_missing(a, a + sz, info.protection | UC_PROT_EXEC);
-        return true;
-    }
+    if (mach_vm_region(mach_task_self(), &a, &sz, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &n, &obj) != KERN_SUCCESS ||
+        a > addr || addr >= a + sz)
+        return false;
+    *s = a; *e = a + sz;
+    // The host's memory has no execute permission (see on_svc): readable is executable here.
+    *prot = (info.protection & VM_PROT_READ) ? (info.protection | UC_PROT_EXEC) & UC_PROT_ALL : 0;
+    return true;
+}
+
+static void report_fault(const char *what, uint64_t addr) {
     uint64_t pc;
     uc_reg_read(uc, UC_ARM64_REG_PC, &pc);
-    fprintf(stderr, "arm64run: %s of unmapped memory at %#llx (pc %#llx)\n",
-            type == UC_MEM_FETCH_UNMAPPED ? "execution" : type == UC_MEM_WRITE_UNMAPPED ? "write" : "read", addr, pc);
+    fprintf(stderr, "arm64run: %s at %#llx (pc %#llx, thread %d)\n", what, addr, pc, cpu->id);
+}
+
+static const char *access_name(uc_mem_type type) {
+    switch (type) {
+    case UC_MEM_FETCH_UNMAPPED: case UC_MEM_FETCH_PROT: return "execution";
+    case UC_MEM_WRITE_UNMAPPED: case UC_MEM_WRITE_PROT: return "write";
+    default: return "read";
+    }
+}
+
+// The processor touched an address it doesn't have: if the host has memory there (the kernel
+// mapped it for the program), map the whole host region in and carry on.
+static bool hook_unmapped(uc_engine *u, uc_mem_type type, uint64_t addr, int size, int64_t value, void *user) {
+    (void)u; (void)size; (void)value; (void)user;
+    catch_up();
+    uint64_t s, e;
+    int prot;
+    if (host_region(addr, &s, &e, &prot) && prot) {
+        map_missing(s, e, prot);
+        return true;
+    }
+    char what[64];
+    snprintf(what, sizeof what, "%s of unmapped memory", access_name(type));
+    report_fault(what, addr);
+    return false;
+}
+
+// The processor's view of the protection is out of date when another thread changed it: look again.
+static bool hook_prot(uc_engine *u, uc_mem_type type, uint64_t addr, int size, int64_t value, void *user) {
+    (void)u; (void)size; (void)value; (void)user;
+    catch_up();
+    uint64_t s, e;
+    int prot;
+    int need = type == UC_MEM_WRITE_PROT ? UC_PROT_WRITE : type == UC_MEM_FETCH_PROT ? UC_PROT_EXEC : UC_PROT_READ;
+    if (host_region(addr, &s, &e, &prot) && (prot & need)) {
+        forget(s, e);
+        map_missing(s, e, prot);
+        return true;
+    }
+    char what[64];
+    snprintf(what, sizeof what, "%s of protected memory", access_name(type));
+    report_fault(what, addr);
     return false;
 }
 
@@ -448,7 +531,7 @@ static bool sysctl_here(const uint64_t *x) {
 //   (objc_msgSend's cache lookup) only matter when a thread is interrupted inside one, which is
 //   up to arm64run's own thread switching.
 static bool mig_reply_here(const uint64_t *x) {
-    if ((x[1] & 3) != 3) return false;   // a request with a reply (MACH_SEND_MSG | MACH_RCV_MSG)
+    if ((x[1] & 3) != 3 || (x[1] & MACH64_MSG_VECTOR)) return false;   // a request with a reply, in one buffer
     int32_t id = (int32_t)(x[4] >> 32);
     if (id != 8000 && id != 8001) return false;
     struct {
@@ -476,7 +559,7 @@ struct msg_fixup { int32_t id, flavor; uint64_t buf; };
 
 static struct msg_fixup msg_before(const uint64_t *x) {
     struct msg_fixup f = {0, 0, 0};
-    if ((x[1] & 3) != 3) return f;
+    if ((x[1] & 3) != 3 || (x[1] & MACH64_MSG_VECTOR)) return f;
     f.id = (int32_t)(x[4] >> 32);
     f.buf = x[0];
     if (f.id == 200) f.flavor = *(const int32_t *)(x[0] + 32);   // after the header and NDR
@@ -498,11 +581,221 @@ static void msg_after(struct msg_fixup f) {
     TRACE("host_info %d: arm64 processor in the answer\n", f.flavor);
 }
 
+// ---- threads
+
+static void hook_intr(uc_engine *u, uint32_t intno, void *user);
+static pthread_key_t cpu_key;     // ends a workqueue thread's processor with its host thread
+
+static struct cpu *cpu_new(void) {
+    struct cpu *c = calloc(1, sizeof *c);
+    c->id = __atomic_fetch_add(&next_cpu_id, 1, __ATOMIC_RELAXED);
+    uc_err e = uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &c->engine);
+    if (e != UC_ERR_OK) die_uc("starting an ARM processor", e);
+    uc_ctl_set_cpu_model(c->engine, UC_CPU_ARM64_MAX);
+    uc_hook h;
+    uc_hook_add(c->engine, &h, UC_HOOK_INTR, hook_intr, NULL, 1, 0);
+    uc_hook_add(c->engine, &h, UC_HOOK_MEM_UNMAPPED, hook_unmapped, NULL, 1, 0);
+    uc_hook_add(c->engine, &h, UC_HOOK_MEM_PROT, hook_prot, NULL, 1, 0);
+    c->inval_seen = __atomic_load_n(&ninval, __ATOMIC_ACQUIRE);   // it has nothing mapped yet
+    return c;
+}
+
+static void cpu_free(struct cpu *c) {
+    uc_close(c->engine);
+    free(c->mapped);
+    free(c);
+}
+
+// Runs this thread's processor from pc until the thread ends (or returns to the workqueue).
+static void cpu_run(uint64_t pc) {
+    cpu->done = 0;
+    uc_err e = uc_emu_start(uc, pc, 0, 0, 0);
+    if (e != UC_ERR_OK && !cpu->done) {
+        uint64_t at, lr;
+        uc_reg_read(uc, UC_ARM64_REG_PC, &at);
+        uc_reg_read(uc, UC_ARM64_REG_LR, &lr);
+        fprintf(stderr, "arm64run: thread %d stopped at pc %#llx (lr %#llx): %s\n", cpu->id, at, lr, uc_strerror(e));
+        exit(134);
+    }
+}
+
+static void set_regs(uint64_t sp, const uint64_t *x, int n, uint64_t tsd) {
+    uc_reg_write(uc, UC_ARM64_REG_SP, &sp);
+    for (int i = 0; i < n; ++i) uc_reg_write(uc, UC_ARM64_REG_X0 + i, &x[i]);
+    uc_reg_write(uc, UC_ARM64_REG_TPIDRRO_EL0, &tsd);
+}
+
+// pthread priority -> QoS class, for the host thread that runs an arm64 thread.
+static qos_class_t pp_qos_class(uint64_t pp) {
+    static const qos_class_t by_thread_qos[] = {QOS_CLASS_UNSPECIFIED, (qos_class_t)0x05 /* maintenance */, QOS_CLASS_BACKGROUND,
+                                               QOS_CLASS_UTILITY, QOS_CLASS_DEFAULT, QOS_CLASS_USER_INITIATED,
+                                               QOS_CLASS_USER_INTERACTIVE};
+    unsigned bits = (pp >> 8) & 0x3f;
+    return bits ? by_thread_qos[__builtin_ctz(bits) + 1 < 7 ? __builtin_ctz(bits) + 1 : 6] : QOS_CLASS_UNSPECIFIED;
+}
+
+// bsdthread_create(func, arg, stack, pthread, flags), done as the kernel does it: the new thread
+// starts in libpthread's thread_start(pthread, kport, func, arg, stacksize, flags), on the stack
+// libpthread made for it, with its TSD base set.
+struct new_thread { uint64_t func, arg, stack, pthread, flags; };
+
+static void *thread_main(void *p) {
+    struct new_thread t = *(struct new_thread *)p;
+    free(p);
+    cpu = cpu_new();
+    cpu->kport = mach_thread_self();
+    if (t.flags & 0x08000000 /*PTHREAD_START_QOSCLASS*/)
+        pthread_set_qos_class_self_np(pp_qos_class(t.flags & 0x00ffffff), 0);
+    TRACE("new thread: pthread %#llx, start %#llx(%#llx)\n", t.pthread, t.func, t.arg);
+    uint64_t x[6] = {t.pthread, cpu->kport, t.func, t.arg, 0, t.flags};
+    set_regs(t.stack & ~15ull, x, 6, t.pthread + arm64_tsd_offset);
+    cpu_run(arm64_thread_start);
+    struct cpu *c = cpu;
+    cpu = NULL;
+    cpu_free(c);
+    return NULL;
+}
+
+static void bsdthread_create(const uint64_t *x) {
+    struct new_thread *t = malloc(sizeof *t);
+    *t = (struct new_thread){x[0], x[1], x[2], x[3], x[4]};
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr, 4 << 20);   // arm64run's own stack, not the program's
+    pthread_t h;
+    int err = pthread_create(&h, &attr, thread_main, t);
+    pthread_attr_destroy(&attr);
+    if (err) { free(t); bsd_return(err, 0, 1); return; }
+    bsd_return(x[3], 0, 0);
+}
+
+// bsdthread_terminate(stackaddr, freesize, kport, join_semaphore): the kernel frees the stack,
+// drops the port, wakes the joiner and ends the thread.
+static void bsdthread_terminate(const uint64_t *x) {
+    TRACE("thread ends\n");
+    if (x[1]) {
+        mach_vm_deallocate(mach_task_self(), x[0], x[1]);
+        invalidate(x[0], x[0] + x[1]);
+    }
+    if (x[2]) mach_port_deallocate(mach_task_self(), (mach_port_t)x[2]);
+    if (x[3]) semaphore_signal((semaphore_t)x[3]);
+    cpu->kport = MACH_PORT_NULL;
+    cpu->done = 1;
+    uc_emu_stop(uc);
+}
+
+// ---- the workqueue (GCD's threads): the kernel's own. arm64run registers itself with its own
+// libpthread for workqueue threads; when the kernel starts one (or wakes a parked one) with work
+// for the program, arm64run enters arm64 libpthread's start_wqthread on that thread, as the kernel
+// would, and the program's "return to the kernel" ends the call back into the host libpthread,
+// which then makes that return. Kernel events and workloops the program sets up go to the kernel
+// as they are: they are this process's.
+
+typedef void (*wq_func_t)(unsigned long priority);
+typedef void (*wq_kevent_func_t)(void **events, int *nevents);
+typedef void (*wq_workloop_func_t)(uint64_t *workloop_id, void **events, int *nevents);
+extern int _pthread_workqueue_init_with_workloop(wq_func_t, wq_kevent_func_t, wq_workloop_func_t, int offset, int flags);
+
+#define WQ_FLAG_THREAD_PRIO_QOS 0x00004000
+#define WQ_FLAG_THREAD_OVERCOMMIT 0x00010000
+#define WQ_FLAG_THREAD_REUSE 0x00020000
+#define WQ_FLAG_THREAD_NEWSPI 0x00040000
+#define WQ_FLAG_THREAD_KEVENT 0x00080000
+#define WQ_FLAG_THREAD_EVENT_MANAGER 0x00100000
+#define WQ_FLAG_THREAD_TSD_BASE_SET 0x00200000
+#define WQ_FLAG_THREAD_WORKLOOP 0x00400000
+#define WQ_FLAG_THREAD_COOPERATIVE 0x01000000
+
+static void cpu_destroy(void *p) {   // a workqueue thread ended
+    struct cpu *c = p;
+    if (c->wq_self)
+        mach_vm_deallocate(mach_task_self(), c->wq_stacklow - PAGE * 4, PAGE * 4 + (512 << 10) + page_up(arm64_pthread_size));
+    if (c->kport) mach_port_deallocate(mach_task_self(), c->kport);
+    cpu_free(c);
+}
+
+static void wq_enter(uint32_t kind, void **events, int *nevents) {
+    if (!cpu) {
+        cpu = cpu_new();
+        cpu->kport = mach_thread_self();
+        pthread_setspecific(cpu_key, cpu);
+    }
+    if (!cpu->wq_self) {
+        // As the kernel lays out a workqueue thread: guard, 512 KB stack, then the pthread.
+        uint64_t size = PAGE * 4 + (512 << 10) + page_up(arm64_pthread_size);
+        mach_vm_address_t a = 0;
+        if (mach_vm_allocate(mach_task_self(), &a, size, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) die("no memory for a thread");
+        mach_vm_protect(mach_task_self(), a, PAGE * 4, false, VM_PROT_NONE);
+        cpu->wq_stacklow = a + PAGE * 4;
+        cpu->wq_self = cpu->wq_stacklow + (512 << 10);
+    }
+    // The priority the kernel gave the host libpthread (its TSD QoS slot), as upcall flags.
+    uint64_t pp = (uint64_t)pthread_getspecific(4);
+    uint32_t flags = WQ_FLAG_THREAD_NEWSPI | WQ_FLAG_THREAD_TSD_BASE_SET | kind;
+    if (cpu->wq_used) flags |= WQ_FLAG_THREAD_REUSE;
+    if (pp & 0x02000000) flags |= WQ_FLAG_THREAD_EVENT_MANAGER;
+    else {
+        unsigned bits = (pp >> 8) & 0x3f;
+        flags |= WQ_FLAG_THREAD_PRIO_QOS | (bits ? __builtin_ctz(bits) + 1 : 4);
+        if (pp & 0x80000000) flags |= WQ_FLAG_THREAD_OVERCOMMIT;
+        if (pp & 0x08000000) flags |= WQ_FLAG_THREAD_COOPERATIVE;
+    }
+    uint64_t ev = events ? (uint64_t)*events : 0;
+    int nev = nevents ? *nevents : 0;
+    TRACE("workqueue thread: flags %#x, %d event(s)\n", flags, nev);
+    // start_wqthread(self, kport, stacklowaddr, keventlist, flags, nkevents)
+    uint64_t x[6] = {cpu->wq_self, cpu->kport, cpu->wq_stacklow, ev, flags, (uint64_t)nev};
+    set_regs((cpu->wq_self - 64) & ~15ull, x, 6, cpu->wq_self + arm64_tsd_offset);
+    cpu_run(arm64_wqthread);
+    cpu->wq_used = 1;
+    if (events) { *events = (void *)cpu->ret_events; *nevents = cpu->ret_nevents; }
+}
+
+static void wq_worker(unsigned long priority) { (void)priority; wq_enter(0, NULL, NULL); }
+static void wq_kevent(void **events, int *nevents) { wq_enter(WQ_FLAG_THREAD_KEVENT, events, nevents); }
+static void wq_workloop(uint64_t *id, void **events, int *nevents) {
+    (void)id;   // the kernel puts it just before the events, where arm64 libpthread looks for it
+    wq_enter(WQ_FLAG_THREAD_KEVENT | WQ_FLAG_THREAD_WORKLOOP, events, nevents);
+}
+
+// workq_kernreturn(op, item, arg2, arg3): true when handled here.
+static bool workq_kernreturn(const uint64_t *x) {
+    switch (x[0]) {
+    case 0x04:    // WQOPS_THREAD_RETURN
+    case 0x40:    // WQOPS_THREAD_KEVENT_RETURN
+    case 0x100:   // WQOPS_THREAD_WORKLOOP_RETURN
+        if (!cpu->wq_self) return false;
+        cpu->ret_events = x[1];
+        cpu->ret_nevents = (int)x[2];
+        TRACE("workqueue thread returns (%#llx, %d event(s))\n", x[0], (int)x[2]);
+        cpu->done = 1;
+        uc_emu_stop(uc);
+        return true;
+    case 0x10:    // WQOPS_QUEUE_NEWSPISUPP: done when arm64run registered
+    case 0x400:   // WQOPS_SETUP_DISPATCH: the host libpthread's setup stands
+        bsd_return(0, 0, 0);
+        return true;
+    }
+    return false;
+}
+
+static int workq_err;
+static void workq_init(void) { workq_err = _pthread_workqueue_init_with_workloop(wq_worker, wq_kevent, wq_workloop, 0, 0); }
+
+static void workq_open(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, workq_init);
+    TRACE("workq_open -> %d\n", workq_err);
+    bsd_return(workq_err, 0, workq_err != 0);
+}
+
 static void on_svc(void) {
     uint64_t x[8], x16;
     for (int i = 0; i < 8; ++i) uc_reg_read(uc, xreg[i], &x[i]);
     uc_reg_read(uc, UC_ARM64_REG_X16, &x16);
     int64_t number = (int64_t)x16;
+    catch_up();
 
     if (number == (int64_t)0x80000000) {
         // Platform calls: x3 = 2 sets the thread's TSD base (TPIDRRO_EL0), 3 reads it.
@@ -526,8 +819,8 @@ static void on_svc(void) {
         if (trap == 47 && result == MACH_MSG_SUCCESS) msg_after(fix);
         TRACE("mach trap %d(%#llx, %#llx, %#llx) -> %#llx\n", trap, x[0], x[1], x[2], result);
         if (result == KERN_SUCCESS) {
-            if (trap == 12) forget(x[1], x[1] + x[2]);                    // mach_vm_deallocate
-            else if (trap == 14) reprotect(x[1], x[1] + x[2], (int)x[4]); // mach_vm_protect
+            if (trap == 12) invalidate(x[1], x[1] + x[2]);   // mach_vm_deallocate
+            else if (trap == 14) invalidate(x[1], x[1] + x[2]);   // mach_vm_protect
         }
         uc_reg_write(uc, UC_ARM64_REG_X0, &result);
         return;
@@ -565,13 +858,29 @@ static void on_svc(void) {
         break;
     case 366:   // bsdthread_register(thread_start, wqthread, pthread_size, data, data_size, dq_offset)
         // arm64run's own (Intel) libpthread has registered with the kernel already, and new arm64
-        // threads will be started by arm64run, at the arm64 entry points kept here.
+        // threads are started by arm64run, at the arm64 entry points kept here. data is
+        // struct _pthread_registration_data (packed): tsd_offset at 24.
         arm64_thread_start = x[0];
         arm64_wqthread = x[1];
-        TRACE("bsdthread_register: arm64 thread_start %#llx, wqthread %#llx\n", x[0], x[1]);
+        arm64_pthread_size = x[2];
+        if (x[3] && x[4] >= 28) arm64_tsd_offset = *(const uint32_t *)(x[3] + 24);
+        TRACE("bsdthread_register: thread_start %#llx, wqthread %#llx, pthread size %#llx, tsd at %#x\n",
+              x[0], x[1], x[2], arm64_tsd_offset);
         // DISPATCHFUNC FINEPRIO BSDTHREADCTL SETSELF QOS_MAINTENANCE KEVENT WORKLOOP QOS_DEFAULT
         bsd_return(0x400000DF, 0, 0);
         return;
+    case 360:   // bsdthread_create
+        bsdthread_create(x);
+        return;
+    case 361:   // bsdthread_terminate
+        bsdthread_terminate(x);
+        return;
+    case 367:   // workq_open
+        workq_open();
+        return;
+    case 368:   // workq_kernreturn
+        if (workq_kernreturn(x)) return;
+        break;
     case 274: { // sysctlbyname(name, namelen, old, oldlenp, new, newlen)
         int i = hw_index((const char *)x[0], x[1]);
         if (i >= 0) { hw_answer(i, x[2], x[3]); return; }
@@ -580,8 +889,7 @@ static void on_svc(void) {
     }
     // The host never runs the program's memory, only the emulated processor does: ask the kernel
     // for memory without execute permission (it would check Intel code signatures for it).
-    uint64_t prot_asked = 0;
-    if (number == 74 || number == 197) { prot_asked = x[2]; x[2] &= ~(uint64_t)PROT_EXEC; }
+    if (number == 74 || number == 197) x[2] &= ~(uint64_t)PROT_EXEC;
     result = host_syscall8(0x2000000 | (uint64_t)number, x, &second, &carry);
     TRACE("syscall %lld(%#llx, %#llx, %#llx, %#llx) -> %#llx%s\n", number, x[0], x[1], x[2], x[3], result,
           carry ? " (error)" : "");
@@ -590,9 +898,9 @@ static void on_svc(void) {
         TRACE("  sysctl {%d, %d%s}\n", mib[0], mib[1], x[1] > 2 ? ", ..." : "");
     }
     if (!carry) {
-        if (number == 73) forget(x[0], x[0] + x[1]);                                       // munmap
-        else if (number == 74) reprotect(x[0], x[0] + x[1], (int)prot_asked);             // mprotect
-        else if (number == 197 && (x[3] & MAP_FIXED)) reprotect(result, result + x[1], (int)prot_asked);  // mmap
+        if (number == 73) invalidate(x[0], x[0] + x[1]);              // munmap
+        else if (number == 74) invalidate(x[0], x[0] + x[1]);         // mprotect
+        else if (number == 197 && (x[3] & MAP_FIXED)) invalidate(result, result + x[1]);  // mmap over memory
     }
     bsd_return(result, second, (int)carry);
 }
@@ -639,12 +947,9 @@ int main(int argc, char **argv, char **envp) {
     char exe[1024];
     if (!realpath(argv[i], exe)) die("can't find the program");
 
-    uc_err e = uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc);
-    if (e != UC_ERR_OK) die_uc("starting the ARM processor", e);
-    uc_ctl_set_cpu_model(uc, UC_CPU_ARM64_MAX);
-    uc_hook h1, h2;
-    uc_hook_add(uc, &h1, UC_HOOK_INTR, hook_intr, NULL, 1, 0);
-    uc_hook_add(uc, &h2, UC_HOOK_MEM_UNMAPPED, hook_unmapped, NULL, 1, 0);
+    pthread_key_create(&cpu_key, cpu_destroy);
+    cpu = cpu_new();
+    cpu->kport = mach_thread_self();
 
     struct image prog, dyld;
     load_image(exe, 0, &prog);
@@ -666,13 +971,9 @@ int main(int argc, char **argv, char **envp) {
     }
     uc_reg_write(uc, UC_ARM64_REG_SP, &sp);
 
-    e = uc_emu_start(uc, entry, 0, 0, 0);
-    if (e != UC_ERR_OK) {
-        uint64_t pc, lr;
-        uc_reg_read(uc, UC_ARM64_REG_PC, &pc);
-        uc_reg_read(uc, UC_ARM64_REG_LR, &lr);
-        fprintf(stderr, "arm64run: stopped at pc %#llx (lr %#llx): %s\n", pc, lr, uc_strerror(e));
-        return 134;
-    }
+    cpu_run(entry);
+    // The main thread ended without exit() (pthread_exit): the process lasts while other threads
+    // do, as it would.
+    if (cpu->done) pthread_exit(NULL);
     return 0;
 }

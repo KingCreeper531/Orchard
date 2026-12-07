@@ -19,6 +19,12 @@ if [[ "$(defaults read com.apple.dock autohide 2>/dev/null)" != 1 ||
     defaults write com.apple.dock no-bouncing -bool true
     killall Dock 2>/dev/null
 fi
+# The Mac desktop shows desktop icons while it is open; hidden again here should WSM have
+# stopped before closing it.
+if [[ "$(defaults read com.apple.finder CreateDesktop 2>/dev/null)" != 0 ]]; then
+    defaults write com.apple.finder CreateDesktop -bool false
+    killall Finder 2>/dev/null
+fi
 # MiniBuddy (Setup Assistant -MiniBuddyYes: "what's new", Apple Account, analytics after an
 # update or new system components) would cover the session. Mark the running version as seen on
 # every connect, so updates never bring it back. Never kill it: ending Setup Assistant while it

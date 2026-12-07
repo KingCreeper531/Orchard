@@ -13,6 +13,7 @@
 #include "orchard/setup_resume.hpp"
 #include "orchard/ssh_tools.hpp"
 #include "orchard/vm_health.hpp"
+#include "orchard/guest_user.hpp"
 #include "orchard/ssh_port.hpp"
 #include "orchard/drive_kind.hpp"
 #include "orchard/vm_guest_detect.hpp"
@@ -540,6 +541,7 @@ bool Provisioner::step_create_runtime() {
             fail("macOS couldn't be prepared. Save a diagnostic report to check what went wrong, then try again.");
         return false;
     }
+    save_runtime_guest_user(root_, kGuestUser, vm_);   // the account the offline setup creates
     reims("set wsm-default --env REIMS_VGPU_WINDOW=1");
     if (software_metal_) {
         const int sm = reims("set wsm-default" + software_metal_set_args(root_));
@@ -560,7 +562,9 @@ bool Provisioner::step_create_runtime() {
 void Provisioner::apply_install_io_profile() {
     if (fs::exists(root_ + "\\runtime\\config\\runtime-ready.json") || vm_running()) return;
     const std::string toml = read_all(vm_dir_ + "\\vm.toml");
-    if (toml.find("orchardpayload") != std::string::npos || toml.find("orchard-cap.sock") != std::string::npos) return;
+    // Setup's own options, or the runtime's (named wsm before the rename).
+    for (const char* own : {"orchardpayload", "orchard-cap.sock", "wsmpayload", "wsm-cap.sock"})
+        if (toml.find(own) != std::string::npos) return;
     if (toml.find("cache.no-flush=on") != std::string::npos && (display_args().empty() || toml.find("\"-display\"") != std::string::npos)) return;
     reims("set " + vm_ + " --extra-args \"-set drive.disk.l2-cache-size=32M -set drive.disk.cache.no-flush=on" + display_args() + "\"");
 }
@@ -891,7 +895,7 @@ bool Provisioner::step_wait_first_boot() {
 // After the install, macOS would stop at Setup Assistant with no account Orchard can use. The
 // fix runs offline, from the installed disk's own Recovery (no installer image needed, so it
 // also works after the installer was cleaned up):
-//   payload folder on Windows -> QEMU virtual FAT USB stick "ORCHARDPAYLOAD"
+//   payload folder on Windows -> QEMU virtual FAT USB stick "ORCHARDDATA"
 //   reboot holding Cmd+R (tapped: OpenCore's KeySupport forgets keys that don't repeat)
 //   Terminal via Shift+Cmd+T -> sh orchard-offline-setup.sh -> green/red verdict
 //   normal boot -> auto-login -> SSH with the new key proves it.
@@ -1111,22 +1115,24 @@ bool Provisioner::boot_into_recovery() {
 bool Provisioner::skip_setup_assistant_via_ssh() const {
     const std::string key = ssh_private_key_path(root_);
     if (key.empty()) return false;
+    // sudo names the account SSH signed in to: orchard, or wsm on a Mac set up before the rename.
     const std::string script =
+        "U=$SUDO_USER; H=$(dscl . -read \"/Users/$U\" NFSHomeDirectory | awk '{print $2}')\n"
         "D=/private/var/db; S=$D/ConfigurationProfiles/Settings\n"
         "touch $D/.AppleSetupDone $D/.AppleDiagnosticsSetupDone; chown root:wheel $D/.AppleSetupDone; chmod 644 $D/.AppleSetupDone\n"
         "rm -f $D/.AppleSetupTermsOfService $D/.AppleSetupResume\n"
         "mkdir -p $S; touch $S/.cloudConfigProfileInstalled $S/.cloudConfigRecordNotFound\n"
         "rm -f $S/.cloudConfigHasActivationRecord $S/.cloudConfigRecordFound\n"
-        "defaults write /Library/Preferences/com.apple.loginwindow autoLoginUser orchard\n"
+        "defaults write /Library/Preferences/com.apple.loginwindow autoLoginUser \"$U\"\n"
         "chmod 644 /Library/Preferences/com.apple.loginwindow.plist\n"
-        "touch /Users/orchard/.skipbuddy; chown orchard:staff /Users/orchard/.skipbuddy\n"
+        "touch \"$H/.skipbuddy\"; chown \"$U\":staff \"$H/.skipbuddy\"\n"
         "pkill -x 'Setup Assistant'; pkill -x SetupAssistantSpringboard; sleep 2\n"
         "launchctl kickstart -k system/com.apple.loginwindow 2>/dev/null || pkill -x loginwindow\n"
         "exit 0\n";
     const std::string cmd = ssh_tool_command("ssh") + " -i \"" + key + "\"" +
         " -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR"
         " -o ConnectTimeout=8 -p " + std::to_string(runtime_ssh_port(root_, vm_)) +
-        " orchard@127.0.0.1 \"printf %s " + guest_command_base64(script) + " | base64 -D | sudo -n /bin/sh\"";
+        " " + guest_ssh_target(root_, vm_) + " \"printf %s " + guest_command_base64(script) + " | base64 -D | sudo -n /bin/sh\"";
     return run_quiet(cmd, 30000) == 0;
 }
 
@@ -1136,7 +1142,7 @@ bool Provisioner::request_guest_restart() const {
     const std::string cmd = ssh_tool_command("ssh") + " -i \"" + key + "\"" +
         " -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR"
         " -o ConnectTimeout=8 -p " + std::to_string(runtime_ssh_port(root_, vm_)) +
-        " orchard@127.0.0.1 \"sudo -n /sbin/shutdown -r now\"";
+        " " + guest_ssh_target(root_, vm_) + " \"sudo -n /sbin/shutdown -r now\"";
     return run_quiet(cmd, 15000) == 0;
 }
 
@@ -1148,12 +1154,26 @@ bool Provisioner::ssh_ok(uint32_t timeout_ms, bool require_desktop) const {
                       " -o ConnectTimeout=8 -p " + std::to_string(runtime_ssh_port(root_, vm_)) +
                       // sshd answers before anyone is signed in: ready means Orchard's account owns the
                       // desktop (auto-login got past any first-run screen) and sudo needs no password.
-                      " orchard@127.0.0.1 \"sudo -n true";
-    if (require_desktop) cmd += " && [ \\\"$(stat -f %Su /dev/console)\\\" = orchard ] && "
+                      " " + guest_ssh_target(root_, vm_) + " \"sudo -n true";
+    if (require_desktop) cmd += " && [ \\\"$(stat -f %Su /dev/console)\\\" = \\\"$(id -un)\\\" ] && "
                                "pgrep -x Finder >/dev/null && ! pgrep -x 'Setup Assistant' >/dev/null && "
                                "! pgrep -x SetupAssistantSpringboard >/dev/null";
     cmd += "\"";
-    return run_quiet(cmd, timeout_ms) == 0;
+    if (run_quiet(cmd, timeout_ms) == 0) return true;
+    // Signed in to the other account name? (A setup that went on across the rename, say.) That
+    // account's real name becomes the one Orchard uses; a renamed account answers to both and
+    // names itself "orchard", so this never flips back.
+    const std::string current = runtime_guest_user(root_, vm_);
+    const std::string other = current == kGuestUser ? kLegacyGuestUser : kGuestUser;
+    std::string name;
+    if (run_quiet_capture(ssh_tool_command("ssh") + " -i \"" + key + "\"" +
+            " -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR"
+            " -o ConnectTimeout=8 -p " + std::to_string(runtime_ssh_port(root_, vm_)) + " " + other + "@127.0.0.1 id -un",
+            8000, name) != 0) return false;
+    while (!name.empty() && (name.back() == '\n' || name.back() == '\r' || name.back() == ' ')) name.pop_back();
+    if (name == current || !save_runtime_guest_user(root_, name, vm_)) return false;
+    log("macOS account: " + name);
+    return false;   // the caller's next try uses it
 }
 
 bool Provisioner::ssh_signin_status(uint32_t timeout_ms, std::string& summary) const {
@@ -1162,7 +1182,7 @@ bool Provisioner::ssh_signin_status(uint32_t timeout_ms, std::string& summary) c
     const std::string cmd = ssh_tool_command("ssh") + " -i \"" + key + "\"" +
         " -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR"
         " -o ConnectTimeout=8 -p " + std::to_string(runtime_ssh_port(root_, vm_)) +
-        " orchard@127.0.0.1 \"sudo -n true && echo console=$(stat -f %Su /dev/console) "
+        " " + guest_ssh_target(root_, vm_) + " \"sudo -n true && echo console=$(stat -f %Su /dev/console) "
         "finder=$(pgrep -x Finder | wc -l | tr -d ' ') "
         "sa=$(pgrep -x 'Setup Assistant' | wc -l | tr -d ' ') "
         "sb=$(pgrep -x SetupAssistantSpringboard | wc -l | tr -d ' ') "
@@ -1216,6 +1236,8 @@ bool Provisioner::step_first_boot_setup() {
             }
             return true;
         };
+        // This build's offline setup creates "orchard", whichever build made the VM.
+        save_runtime_guest_user(root_, kGuestUser, vm_);
         ok = guest_shell("P=$(dirname \"$(ls /Volumes/*/orchard-offline-setup.sh | head -1)\") && "
                          "{ sh \"$P/orchard-offline-setup.sh\" \"$P\" > /tmp/orchard-offline.log 2>&1 || "
                          "{ tail -n 16 /tmp/orchard-offline.log; sleep 15; false; }; }") &&
@@ -1299,7 +1321,7 @@ bool Provisioner::wait_for_first_sign_in() {
         const std::string cmd = ssh_tool_command("ssh") + " -i \"" + key + "\"" +
             " -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR"
             " -o ConnectTimeout=8 -p " + std::to_string(runtime_ssh_port(root_, vm_)) +
-            " orchard@127.0.0.1 \"V=$(defaults read /System/Library/CoreServices/SystemVersion ProductVersion 2>/dev/null); "
+            " " + guest_ssh_target(root_, vm_) + " \"V=$(defaults read /System/Library/CoreServices/SystemVersion ProductVersion 2>/dev/null); "
             "B=$(defaults read /System/Library/CoreServices/SystemVersion ProductBuildVersion 2>/dev/null); "
             "if [ -n \\\"$V\\\" ] && [ -n \\\"$B\\\" ]; then "
             "defaults write com.apple.loginwindow BuildVersionStampAsString -string \\\"$B\\\"; "

@@ -10,6 +10,10 @@
 VERSION=10
 STAMP=/Library/Orchard/trim-version
 U=$(id -u)
+# Named WSM before the rename: the stamp moves along, the old caches go (rebuilt as needed).
+[[ -d /Library/WSM && ! -e /Library/Orchard ]] && sudo mv /Library/WSM /Library/Orchard
+[[ -d ~/Library/Caches/WSM ]] && rm -rf ~/Library/Caches/WSM
+[[ -d ~/Downloads/WSM && ! -e ~/Downloads/Orchard ]] && mv ~/Downloads/WSM ~/Downloads/Orchard   # files dropped in from Windows
 # Keep the Dock out of captured application pixels, including runtimes already trimmed.
 if [[ "$(defaults read com.apple.dock autohide 2>/dev/null)" != 1 ||
       "$(defaults read com.apple.dock autohide-delay 2>/dev/null)" != 86400 ]]; then

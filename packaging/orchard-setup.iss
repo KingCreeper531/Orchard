@@ -1,5 +1,8 @@
-; Orchard, built from WSM (github.com/mxhm11cr/WSM, Apache License 2.0). Same AppId and folder as WSM, so it
-; replaces (upgrades) an installed Orchard and keeps its macOS runtime, apps and settings.
+; Orchard, built from WSM (github.com/mxhm11cr/WSM, Apache License 2.0). Same AppId as WSM, so it
+; replaces (upgrades) an installed WSM or Orchard and keeps its macOS runtime, apps and settings.
+; Their folder before the rename, %LOCALAPPDATA%\Programs\WSM, moves to ...\Programs\Orchard when
+; someone runs setup, or when Orchard's own updater asks for it (/MOVE=1). An update another
+; build's updater starts silently stays in place: that updater restarts bin\WsmManager.exe there.
 ; Build with ISCC /DStageDir="..." /DMyAppVersion="0.3.2" orchard-setup.iss
 #ifndef MyAppVersion
   #define MyAppVersion "0.3.2"
@@ -14,6 +17,13 @@
 #ifndef StageDir
   #define StageDir SourcePath + "..\dist\Orchard-" + MyAppVersion + "-win64"
 #endif
+; OldDefaultDir / NewDefaultDir: overridden only to test the move in a scratch folder.
+#ifndef OldDefaultDir
+  #define OldDefaultDir "{localappdata}\Programs\WSM"
+#endif
+#ifndef NewDefaultDir
+  #define NewDefaultDir "{localappdata}\Programs\Orchard"
+#endif
 #ifndef OutputName
   #define OutputName "Orchard-Setup-" + MyAppVersion
 #endif
@@ -27,7 +37,7 @@ VersionInfoProductName=Orchard
 AppVersion={#MyAppVersion}
 VersionInfoVersion={#MyFileVersion}
 AppPublisher=Orchard (based on WSM by mxhm11cr)
-DefaultDirName={localappdata}\Programs\Orchard
+DefaultDirName={#NewDefaultDir}
 DefaultGroupName=Orchard
 UsePreviousAppDir=yes
 DisableProgramGroupPage=yes
@@ -48,14 +58,30 @@ RestartApplications=no
 
 [Files]
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; For the updater of a build from before the rename, which restarts bin\WsmManager.exe after
+; installing; orchardd removes this copy once it isn't running.
+Source: "{#StageDir}\bin\OrchardManager.exe"; DestDir: "{app}\bin"; DestName: "WsmManager.exe"; Flags: ignoreversion; Check: OldUpdaterRestarts
+
+[InstallDelete]
+; The programs and files under their names before the rename.
+Type: files; Name: "{app}\bin\wsmd.exe"
+Type: files; Name: "{app}\bin\WsmManager.exe"
+Type: files; Name: "{app}\bin\wsm.exe"
+Type: files; Name: "{app}\bin\wsmlaunch.exe"
+Type: files; Name: "{app}\ui\wsm.png"
+Type: filesandordirs; Name: "{app}\src\wsm-guest"
+
+[Run]
+; Moved by an update: whoever started it restarts Orchard in the old folder, which is gone.
+Filename: "{app}\bin\OrchardManager.exe"; Flags: nowait; Check: MovedSilently
 
 #ifndef UpgradeSmokeTest
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
 [InstallDelete]
 ; WSM's own shortcuts: Orchard's replace them.
-Type: files; Name: "{autoprograms}\Orchard.lnk"
-Type: files; Name: "{autodesktop}\Orchard.lnk"
+Type: files; Name: "{autoprograms}\WSM.lnk"
+Type: files; Name: "{autodesktop}\WSM.lnk"
 [Icons]
 Name: "{autoprograms}\Orchard"; Filename: "{app}\bin\OrchardManager.exe"; WorkingDir: "{app}\bin"
 Name: "{autodesktop}\Orchard"; Filename: "{app}\bin\OrchardManager.exe"; WorkingDir: "{app}\bin"; Tasks: desktopicon
@@ -70,16 +96,27 @@ var
   // Uninstall: the user chose to delete the macOS runtime and every Orchard folder (#85).
   RemoveAllData: Boolean;
   CleanupFailed: Boolean;
+  // The installation in the folder from before the rename, until it has moved to {app}.
+  MoveFrom: String;
+  Moved: Boolean;
+  // Before installing: bin\WsmManager.exe was there (a build from before the rename).
+  HadOldManager: Boolean;
 
 function NormalPath(Path: String): String;
 begin
   Result := Lowercase(RemoveBackslashUnlessRoot(ExpandFileName(Path)));
 end;
 
+// Where the installation is now: its old folder until it has moved.
+function InstallDir: String;
+begin
+  if MoveFrom <> '' then Result := MoveFrom else Result := ExpandConstant('{app}');
+end;
+
 function ExistingInstallation: Boolean;
 begin
-  Result := FileExists(ExpandConstant('{app}\bin\orchardd.exe')) or
-    FileExists(ExpandConstant('{app}\bin\OrchardManager.exe')) or
+  Result := FileExists(InstallDir + '\bin\orchardd.exe') or FileExists(InstallDir + '\bin\wsmd.exe') or
+    FileExists(InstallDir + '\bin\OrchardManager.exe') or FileExists(InstallDir + '\bin\WsmManager.exe') or
     ((RegisteredDirectory <> '') and
      (NormalPath(RegisteredDirectory) = NormalPath(ExpandConstant('{app}'))));
 end;
@@ -93,6 +130,25 @@ begin
   Key := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\' + Id + '_is1';
   if not RegQueryStringValue(HKCU, Key, 'Inno Setup: App Path', RegisteredDirectory) then
     RegQueryStringValue(HKLM, Key, 'Inno Setup: App Path', RegisteredDirectory);
+  // In the folder from before the rename: it moves (see the top of this file).
+  if (RegisteredDirectory <> '') and
+     (NormalPath(RegisteredDirectory) = NormalPath(ExpandConstant('{#OldDefaultDir}'))) and
+     not DirExists(ExpandConstant('{#NewDefaultDir}')) and
+     (not WizardSilent or (ExpandConstant('{param:MOVE|0}') = '1')) then begin
+    MoveFrom := RemoveBackslashUnlessRoot(RegisteredDirectory);
+    RegisteredDirectory := ExpandConstant('{#NewDefaultDir}');
+    WizardForm.DirEdit.Text := RegisteredDirectory;
+  end;
+end;
+
+function OldUpdaterRestarts: Boolean;
+begin
+  Result := WizardSilent and HadOldManager and not Moved;
+end;
+
+function MovedSilently: Boolean;
+begin
+  Result := WizardSilent and Moved;
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
@@ -101,7 +157,7 @@ begin
   if CurPageID <> wpReady then exit;
   if (RegisteredDirectory <> '') and
      (NormalPath(RegisteredDirectory) <> NormalPath(ExpandConstant('{app}'))) then begin
-    SuppressibleMsgBox('Orchard (or WSM) is already installed at ' + RegisteredDirectory + '.' + #13#10 +
+    SuppressibleMsgBox('Orchard (or WSM) is already installed at ' + InstallDir + '.' + #13#10 +
       'Update that installation to keep using its macOS runtime and avoid running conflicting copies.',
       mbError, MB_OK, IDOK);
     Result := False;
@@ -137,11 +193,11 @@ end;
 // The macOS runtime (QEMU) or reims-ctl of this installation is running.
 function RuntimeRunning: Boolean;
 begin
-  Result := FileInUse(ExpandConstant('{app}\runtime\reims-ctl\qemu\current\bin\qemu-system-x86_64.exe')) or
-     FileInUse(ExpandConstant('{app}\runtime\reims-ctl\qemu\current\bin\qemu-system-x86_64w.exe')) or
-     FileInUse(ExpandConstant('{app}\runtime\reims-ctl\qemu\current\bin\qemu-img.exe')) or
-     FileInUse(ExpandConstant('{app}\cache\cargo\bin\reims-ctl.exe')) or
-     FileInUse(ExpandConstant('{app}\cache\cargo\bin\reims-util.exe'));
+  Result := FileInUse(InstallDir + '\runtime\reims-ctl\qemu\current\bin\qemu-system-x86_64.exe') or
+     FileInUse(InstallDir + '\runtime\reims-ctl\qemu\current\bin\qemu-system-x86_64w.exe') or
+     FileInUse(InstallDir + '\runtime\reims-ctl\qemu\current\bin\qemu-img.exe') or
+     FileInUse(InstallDir + '\cache\cargo\bin\reims-ctl.exe') or
+     FileInUse(InstallDir + '\cache\cargo\bin\reims-util.exe');
 end;
 
 // This installation's programs only, matched by path. WithRuntime also stops its QEMU and
@@ -153,8 +209,9 @@ var
   FileName, AppDir, Query: String;
 begin
   Result := False;
-  AppDir := NormalPath(ExpandConstant('{app}')) + '\';
-  Query := 'Name="orchardd.exe" OR Name="OrchardManager.exe" OR Name="orchard.exe" OR Name="orchardlaunch.exe"';
+  AppDir := NormalPath(InstallDir) + '\';
+  Query := 'Name="orchardd.exe" OR Name="OrchardManager.exe" OR Name="orchard.exe" OR Name="orchardlaunch.exe"' +
+    ' OR Name="wsmd.exe" OR Name="WsmManager.exe" OR Name="wsm.exe" OR Name="wsmlaunch.exe"';
   if WithRuntime then
     Query := Query + ' OR Name="qemu-system-x86_64.exe" OR Name="qemu-system-x86_64w.exe" OR Name="qemu-img.exe"' +
       ' OR Name="reims-ctl.exe" OR Name="reims-util.exe"';
@@ -192,10 +249,10 @@ var
 begin
   Result := True;
   for I := 0 to 19 do begin
-    if not FileInUse(ExpandConstant('{app}\bin\orchardd.exe')) and
-       not FileInUse(ExpandConstant('{app}\bin\OrchardManager.exe')) and
-       not FileInUse(ExpandConstant('{app}\bin\orchard.exe')) and
-       not FileInUse(ExpandConstant('{app}\bin\orchardlaunch.exe')) then exit;
+    if not FileInUse(InstallDir + '\bin\orchardd.exe') and not FileInUse(InstallDir + '\bin\wsmd.exe') and
+       not FileInUse(InstallDir + '\bin\OrchardManager.exe') and not FileInUse(InstallDir + '\bin\WsmManager.exe') and
+       not FileInUse(InstallDir + '\bin\orchard.exe') and not FileInUse(InstallDir + '\bin\wsm.exe') and
+       not FileInUse(InstallDir + '\bin\orchardlaunch.exe') and not FileInUse(InstallDir + '\bin\wsmlaunch.exe') then exit;
     Sleep(100);
   end;
   Result := False;
@@ -217,8 +274,21 @@ begin
     Result := 'Close Orchard and its background service, then try again. Nothing has been replaced.';
     exit;
   end;
-  if not ProgramsClosed then
+  if not ProgramsClosed then begin
     Result := 'Orchard is still closing. Please try again in a moment. Nothing has been replaced.';
+    exit;
+  end;
+  HadOldManager := FileExists(InstallDir + '\bin\WsmManager.exe');
+  if MoveFrom <> '' then begin
+    if not RenameFile(MoveFrom, ExpandConstant('{app}')) then begin
+      Result := 'Orchard couldn''t move its folder from ' + MoveFrom + ' to ' + ExpandConstant('{app}') + '.' + #13#10 +
+        'Close File Explorer windows and programs using files in it, then try again. Nothing has been replaced.';
+      exit;
+    end;
+    Log('Moved ' + MoveFrom + ' to ' + ExpandConstant('{app}'));
+    MoveFrom := '';
+    Moved := True;
+  end;
 end;
 
 function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo,

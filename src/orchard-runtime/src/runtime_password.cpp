@@ -3,6 +3,7 @@
 #include "orchard/guest_app_path.hpp"
 #include "orchard/ssh_private_key.hpp"
 #include "orchard/ssh_tools.hpp"
+#include "orchard/guest_user.hpp"
 #include "orchard/ssh_port.hpp"
 #include <windows.h>
 #include <filesystem>
@@ -38,7 +39,7 @@ int run_guest_script(const std::string& root, const std::string& script) {
     if (key.empty()) { CloseHandle(read_pipe); CloseHandle(write_pipe); CloseHandle(nul); return -1; }
     std::string cmd = ssh_tool_command("ssh") + " -T -i \"" + key +
         "\" -p " + std::to_string(runtime_ssh_port(root)) + " -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL"
-        " -o LogLevel=ERROR -o ConnectTimeout=8 orchard@127.0.0.1 /bin/sh -s";
+        " -o LogLevel=ERROR -o ConnectTimeout=8 " + guest_ssh_target(root) + " /bin/sh -s";
     STARTUPINFOA si{}; si.cb = sizeof(si); si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE; si.hStdInput = read_pipe; si.hStdOutput = nul; si.hStdError = nul;
     PROCESS_INFORMATION pi{};
@@ -108,7 +109,7 @@ bool reconcile_runtime_password_with_runner(const std::string& root, std::string
     // Exit 0: macOS accepts the pending password (the change went through); 1: it doesn't.
     const std::string script =
         "# orchard-reconcile\nset -u\npw=$(printf %s '" + guest_command_base64(proposed) + "' | /usr/bin/base64 -D)\n"
-        "/usr/bin/dscl . -authonly orchard \"$pw\" >/dev/null 2>&1 && exit 0\nexit 1\n";
+        "/usr/bin/dscl . -authonly \"$(id -un)\" \"$pw\" >/dev/null 2>&1 && exit 0\nexit 1\n";
     const int rc = runner(root, script);
     std::error_code ec;
     if (rc == 0) {
@@ -150,16 +151,16 @@ bool change_runtime_password_with_runner(const std::string& root, const std::str
         "set -u\nold=$(printf %s '" + guest_command_base64(old) + "' | /usr/bin/base64 -D)\n"
         "new=$(printf %s '" + guest_command_base64(password) + "' | /usr/bin/base64 -D)\n"
         "sudo -n /usr/bin/true >/dev/null 2>&1 || exit 12\n"
-        "old_ok=0; [ -n \"$old\" ] && /usr/bin/dscl . -authonly orchard \"$old\" >/dev/null 2>&1 && old_ok=1\n"
+        "old_ok=0; [ -n \"$old\" ] && /usr/bin/dscl . -authonly \"$(id -un)\" \"$old\" >/dev/null 2>&1 && old_ok=1\n"
         "tmp=$(/usr/bin/mktemp /tmp/orchard-password.XXXXXX) || exit 13\n"
         "dest=/private/etc/.orchard-kcpassword-$$\n"
         "trap 'rm -f \"$tmp\"; sudo -n rm -f \"$dest\"' EXIT\n"
         "printf %s '" + guest_command_base64(kc_password(password)) + "' | /usr/bin/base64 -D > \"$tmp\" || exit 13\n"
         "sudo -n /bin/cp \"$tmp\" \"$dest\" && sudo -n /bin/chmod 600 \"$dest\" && "
         "sudo -n /usr/sbin/chown root:wheel \"$dest\" || exit 13\n"
-        "sudo -n /usr/bin/dscl . -passwd /Users/orchard \"$new\" || exit 15\n"
+        "sudo -n /usr/bin/dscl . -passwd \"/Users/$(id -un)\" \"$new\" || exit 15\n"
         "if ! sudo -n /bin/mv -f \"$dest\" /private/etc/kcpassword; then\n"
-        "  [ \"$old_ok\" = 1 ] && sudo -n /usr/bin/dscl . -passwd /Users/orchard \"$old\" && exit 14\n"
+        "  [ \"$old_ok\" = 1 ] && sudo -n /usr/bin/dscl . -passwd \"/Users/$(id -un)\" \"$old\" && exit 14\n"
         "  exit 15\nfi\n"
         // Keep the login keychain unlockable with the new password (no prompt for the old one).
         "if [ \"$old_ok\" = 1 ]; then /usr/bin/security set-keychain-password -o \"$old\" -p \"$new\" "

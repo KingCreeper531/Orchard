@@ -9,25 +9,29 @@ namespace orchard::core {
 
 // Portable, machine-agnostic Orchard path resolver.
 // Priority:
-//   1. %ORCHARD_ROOT% environment variable (if set)
-//   2. %LOCALAPPDATA%\Orchard\root.txt (user-selected storage folder in Orchard Manager)
+//   1. %ORCHARD_ROOT% environment variable (if set; %WSM_ROOT%, its name before the rename, too)
+//   2. %LOCALAPPDATA%\Orchard\root.txt (user-selected storage folder in Orchard Manager;
+//      %LOCALAPPDATA%\WSM\root.txt, written before the rename, too)
 //   3. Directory containing the executable if it contains a `runtime` or `ui` sibling
-//   4. %LOCALAPPDATA%\Orchard (universal default on any Windows 10/11 PC)
+//   4. %LOCALAPPDATA%\Orchard (universal default on any Windows 10/11 PC; %LOCALAPPDATA%\WSM
+//      when only that one exists)
 inline std::string resolve_orchard_root() {
     namespace fs = std::filesystem;
 
     // 1. Environment variable override
     char env_buf[MAX_PATH] = {};
-    DWORD n = GetEnvironmentVariableA("ORCHARD_ROOT", env_buf, MAX_PATH);
-    if (n > 0 && n < MAX_PATH) {
-        return std::string(env_buf, n);
+    for (const char* name : {"ORCHARD_ROOT", "WSM_ROOT"}) {
+        DWORD n = GetEnvironmentVariableA(name, env_buf, MAX_PATH);
+        if (n > 0 && n < MAX_PATH) return std::string(env_buf, n);
     }
 
     // 2. Persistent user-chosen storage path (%LOCALAPPDATA%\Orchard\root.txt)
     char local_app[MAX_PATH] = {};
     if (SUCCEEDED(SHGetFolderPathA(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, local_app))) {
-        fs::path cfg = fs::path(local_app) / "Orchard" / "root.txt";
-        if (fs::exists(cfg)) {
+        for (const char* dir : {"Orchard", "WSM"}) {
+            fs::path cfg = fs::path(local_app) / dir / "root.txt";
+            std::error_code ec;
+            if (!fs::exists(cfg, ec)) continue;
             std::ifstream f(cfg);
             std::string line;
             if (std::getline(f, line) && !line.empty()) {
@@ -52,7 +56,9 @@ inline std::string resolve_orchard_root() {
 
     // 4. Universal fallback: %LOCALAPPDATA%\Orchard
     if (local_app[0] != '\0') {
-        return (fs::path(local_app) / "Orchard").string();
+        std::error_code ec;
+        const fs::path now = fs::path(local_app) / "Orchard", before = fs::path(local_app) / "WSM";
+        return (!fs::exists(now, ec) && fs::is_directory(before / "runtime", ec) ? before : now).string();
     }
     return "C:\\Orchard";
 }

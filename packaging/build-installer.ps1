@@ -7,7 +7,8 @@
 # Needs Inno Setup 6 (winget install JRSoftware.InnoSetup). The installer has Orchard's AppId, so it
 # installs over (upgrades) an existing Orchard, keeping macOS, apps and settings.
 param(
-    [string]$FromInstall = (Join-Path $env:LOCALAPPDATA 'Programs\Orchard'),
+    [string]$FromInstall = $(if (Test-Path (Join-Path $env:LOCALAPPDATA 'Programs\Orchard')) { Join-Path $env:LOCALAPPDATA 'Programs\Orchard' }
+        else { Join-Path $env:LOCALAPPDATA 'Programs\WSM' }),   # its folder before the rename
     [string]$BinDir = "",
     [string]$MesaDir = "",
     [string]$Iscc = ""

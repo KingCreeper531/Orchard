@@ -266,13 +266,16 @@ int main(int argc, char** argv) {
         wchar_t local_buf[MAX_PATH]{}, temp_buf[MAX_PATH]{};
         const DWORD local_len = GetEnvironmentVariableW(L"LOCALAPPDATA", local_buf, MAX_PATH);
         const DWORD temp_len = GetTempPathW(MAX_PATH, temp_buf);
-        const fs::path local = local_len && local_len < MAX_PATH ? fs::path(local_buf) / L"Orchard" : fs::path();
         const fs::path temp = temp_len && temp_len < MAX_PATH ? fs::path(temp_buf) : fs::path();
         auto read_bytes = [](const fs::path& p) {
             std::ifstream f(p, std::ios::binary);
             return std::string(std::istreambuf_iterator<char>(f), {});
         };
-        if (!local.empty()) {
+        // %LOCALAPPDATA%\Orchard, and %LOCALAPPDATA%\WSM from before the rename.
+        for (const wchar_t* name : {L"Orchard", L"WSM"}) {
+            if (!local_len || local_len >= MAX_PATH) break;
+            ec.clear();
+            const fs::path local = fs::path(local_buf) / name;
             // The protected copy of this runtime's SSH key (ssh_private_key.hpp), found by its contents.
             const auto key = read_bytes(root / "runtime" / "config" / "guest" / "id_ed25519");
             for (fs::directory_iterator it(local / L"ssh", ec), end; !key.empty() && !ec && it != end; it.increment(ec))

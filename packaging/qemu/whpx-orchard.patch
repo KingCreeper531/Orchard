@@ -1,5 +1,5 @@
 # WSM's local QEMU changes (WHPX on Windows 10/11, AMD). Not for upstream.
-# Apply to reims-vgpu's vendor/qemu at 4571bc5fecb039e8cfd6837e077810fbe074e11b:  git apply whpx-wsm.patch
+# Apply to reims-vgpu's vendor/qemu at 4571bc5fecb039e8cfd6837e077810fbe074e11b:  git apply whpx-orchard.patch
 diff --git a/target/i386/whpx/whpx-all.c b/target/i386/whpx/whpx-all.c
 index 5aa46bc..1cd898f 100644
 --- a/target/i386/whpx/whpx-all.c

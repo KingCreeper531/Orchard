@@ -248,7 +248,7 @@ void remove_app_shortcuts(const std::string& app_name, const std::string& bundle
         if (programs.empty() || desktop.empty()) return;
         for (unsigned int variant = 0; variant < 100; ++variant) {
             const auto file = shortcut_name(app_name, variant);
-            for (const auto& p : {programs / file, desktop / file, programs / L"Orchard Apps" / file}) {
+            for (const auto& p : {programs / file, desktop / file, programs / L"WSM Apps" / file}) {
                 std::error_code ec;
                 if (std::filesystem::exists(p, ec) && !ec && is_our_link(p, bundle_id)) std::filesystem::remove(p, ec);
             }
@@ -303,6 +303,87 @@ int remove_launcher_shortcuts_in(const std::vector<std::filesystem::path>& dirs,
     return removed;
 }
 
+int migrate_wsm_shortcuts_in(const std::vector<std::filesystem::path>& dirs, const std::filesystem::path& root,
+                             const std::vector<std::filesystem::path>& old_roots) {
+    namespace fs = std::filesystem;
+    static const std::pair<const wchar_t*, const wchar_t*> renamed[] = {
+        {L"wsmlaunch.exe", L"orchardlaunch.exe"}, {L"WsmManager.exe", L"OrchardManager.exe"},
+        {L"wsm.exe", L"orchard.exe"}, {L"wsmd.exe", L"orchardd.exe"}};
+    auto lower = [](std::wstring s) { for (auto& c : s) c = static_cast<wchar_t>(towlower(c)); return s; };
+    auto exists = [](const std::wstring& p) { std::error_code ec; return !p.empty() && fs::exists(p, ec); };
+    // A path inside an old installation folder, moved into this one; an old program name renamed.
+    auto moved = [&](const std::wstring& p) -> std::wstring {
+        std::wstring out = p;
+        const std::wstring lp = lower(p);
+        for (const auto& old : old_roots) {
+            const std::wstring prefix = lower(old.wstring()) + L"\\";
+            if (old.empty() || lp.compare(0, prefix.size(), prefix) != 0) continue;
+            out = root.wstring() + p.substr(prefix.size() - 1);
+            break;
+        }
+        const fs::path f(out);
+        if (lower(f.parent_path().wstring()) == lower((root / L"bin").wstring()))
+            for (const auto& [from, to] : renamed)
+                if (_wcsicmp(f.filename().c_str(), from) == 0) out = (f.parent_path() / to).wstring();
+        return out;
+    };
+    int changed = 0;
+    on_sta([&] {
+        for (const auto& dir : dirs) {
+            std::error_code ec;
+            for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+                const auto& lnk = it->path();
+                if (_wcsicmp(lnk.extension().c_str(), L".lnk") != 0) continue;
+                Microsoft::WRL::ComPtr<IShellLinkW> link;
+                Microsoft::WRL::ComPtr<IPersistFile> persist;
+                wchar_t target[MAX_PATH]{}, work[MAX_PATH]{}, icon[MAX_PATH]{};
+                int icon_index = 0;
+                if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link))) ||
+                    FAILED(link.As(&persist)) || FAILED(persist->Load(lnk.c_str(), STGM_READWRITE)) ||
+                    FAILED(link->GetPath(target, MAX_PATH, nullptr, SLGP_RAWPATH))) continue;
+                if (exists(target)) continue;
+                const std::wstring new_target = moved(target);
+                if (new_target == target || !exists(new_target)) continue;
+                link->SetPath(new_target.c_str());
+                if (SUCCEEDED(link->GetWorkingDirectory(work, MAX_PATH)) && work[0] && !exists(work))
+                    link->SetWorkingDirectory(moved(work).c_str());
+                if (SUCCEEDED(link->GetIconLocation(icon, MAX_PATH, &icon_index)) && icon[0] && !exists(icon) &&
+                    exists(moved(icon)))
+                    link->SetIconLocation(moved(icon).c_str(), icon_index);
+                if (SUCCEEDED(persist->Save(nullptr, TRUE))) ++changed;
+            }
+        }
+    });
+    return changed;
+}
+
+void migrate_from_wsm(const std::filesystem::path& root) {
+    const auto programs = known_folder(FOLDERID_Programs), desktop = known_folder(FOLDERID_Desktop);
+    const auto roaming = known_folder(FOLDERID_RoamingAppData), user_programs = known_folder(FOLDERID_UserProgramFiles);
+    std::vector<std::filesystem::path> dirs;
+    if (!programs.empty()) { dirs.push_back(programs); dirs.push_back(programs / L"WSM Apps"); }
+    if (!desktop.empty()) dirs.push_back(desktop);
+    if (!roaming.empty()) dirs.push_back(roaming / L"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
+    std::vector<std::filesystem::path> old_roots;
+    if (!user_programs.empty()) old_roots.push_back(user_programs / L"WSM");   // %LOCALAPPDATA%\Programs\WSM
+    if (migrate_wsm_shortcuts_in(dirs, root, old_roots) > 0)
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    // Setup's copy of the manager under its old name, for the updater of a build from before the
+    // rename to restart; gone once nothing runs it.
+    std::error_code ec;
+    if (std::filesystem::exists(root / L"bin" / L"OrchardManager.exe", ec))
+        std::filesystem::remove(root / L"bin" / L"WsmManager.exe", ec);
+
+    // The start-at-sign-in entry under its old name, while it starts an old launcher.
+    const wchar_t* run_key = L"Software\Microsoft\Windows\CurrentVersion\Run";
+    wchar_t value[4096]{}; DWORD size = sizeof(value);
+    if (RegGetValueW(HKEY_CURRENT_USER, run_key, L"WSM", RRF_RT_REG_SZ, nullptr, value, &size) == ERROR_SUCCESS) {
+        std::wstring v = value;
+        for (auto& c : v) c = static_cast<wchar_t>(towlower(c));
+        if (v.find(L"wsmlaunch.exe") != std::wstring::npos) RegDeleteKeyValueW(HKEY_CURRENT_USER, run_key, L"WSM");
+    }
+}
+
 void remove_windows_shell_integration() {
     const std::wstring launcher = launcher_exe_path();
     // Without our own path, a bare "orchardlaunch.exe" would match every Orchard installation's entries.
@@ -317,12 +398,12 @@ void remove_windows_shell_integration() {
 
     const auto programs = known_folder(FOLDERID_Programs), desktop = known_folder(FOLDERID_Desktop);
     std::vector<std::filesystem::path> dirs;
-    if (!programs.empty()) { dirs.push_back(programs); dirs.push_back(programs / L"Orchard Apps"); }
+    if (!programs.empty()) { dirs.push_back(programs); dirs.push_back(programs / L"WSM Apps"); }
     if (!desktop.empty()) dirs.push_back(desktop);
     remove_launcher_shortcuts_in(dirs, launcher);
     std::error_code ec;
-    if (!programs.empty() && std::filesystem::is_empty(programs / L"Orchard Apps", ec) && !ec)
-        std::filesystem::remove(programs / L"Orchard Apps", ec);
+    if (!programs.empty() && std::filesystem::is_empty(programs / L"WSM Apps", ec) && !ec)
+        std::filesystem::remove(programs / L"WSM Apps", ec);
 
     // Same list as register_windows_shell_associations; only a ProgID that still opens this
     // installation's launcher is ours to remove, and an extension only while it points at it.

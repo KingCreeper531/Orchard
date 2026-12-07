@@ -32,7 +32,7 @@ constexpr const wchar_t* kHost = L"api.github.com";
 #ifndef ORCHARD_RELEASE_REPO
 #define ORCHARD_RELEASE_REPO "KingCreeper531/Orchard"
 #endif
-// The installer's release asset: Orchard-Setup-<version>.exe (packaginguild-installer.ps1).
+// The installer's release asset: Orchard-Setup-<version>.exe (packaging/build-installer.ps1).
 constexpr const char* kInstallerPrefix = "Orchard-Setup-";
 #ifndef ORCHARD_WINGET_ID
 #define ORCHARD_WINGET_ID ""
@@ -734,8 +734,10 @@ bool Updater::install(std::string& error) {
             return false;
         }
         const fs::path app = bin.parent_path();
-        cmd = L"\"" + system_cmd() + L"\" /c \"\"" + setup.wstring() + L"\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /UPGRADE=1 /DIR=\"" +
-              app.wstring() + L"\" & start \"\" \"" + manager + L"\"\"";
+        // /MOVE=1: an installation still in the folder from before the rename (Programs\WSM) moves
+        // to Programs\Orchard, and setup starts Orchard there; otherwise it is started here.
+        cmd = L"\"" + system_cmd() + L"\" /c \"\"" + setup.wstring() + L"\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /UPGRADE=1 /MOVE=1 /DIR=\"" +
+              app.wstring() + L"\" & if exist \"" + manager + L"\" start \"\" \"" + manager + L"\"\"";
     }
     if (!launch_detached(cmd)) {
         std::lock_guard<std::mutex> l(mu_);

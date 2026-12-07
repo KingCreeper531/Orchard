@@ -12,7 +12,8 @@
 # QEMU is running rather than kill it, which could damage the macOS disk.
 param(
     [string]$BinDir = "",
-    [string]$Install = (Join-Path $env:LOCALAPPDATA 'Programs\Orchard'),
+    [string]$Install = $(if (Test-Path (Join-Path $env:LOCALAPPDATA 'Programs\Orchard')) { Join-Path $env:LOCALAPPDATA 'Programs\Orchard' }
+        else { Join-Path $env:LOCALAPPDATA 'Programs\WSM' }),   # its folder before the rename
     [switch]$Restore
 )
 

@@ -18,7 +18,7 @@ inline std::string qemu_option_path(std::string value) {
 }
 inline std::string payload_extra_args(const std::string& directory) {
     return "-drive " + qemu_extra_arg("if=none,id=orchardpayload,driver=vvfat,dir=" + qemu_option_path(directory) +
-        ",fat-type=16,label=ORCHARDPAYLOAD,read-only=on") +
+        ",fat-type=16,label=ORCHARDDATA,read-only=on") +
         " -device usb-storage,bus=xhci.0,drive=orchardpayload,removable=on";
 }
 }

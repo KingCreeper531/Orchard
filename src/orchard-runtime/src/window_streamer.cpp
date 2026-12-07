@@ -11,6 +11,7 @@
 #include "orchard/window_pixels.hpp"
 #include "orchard/input_batches.hpp"
 #include "orchard/window_focus.hpp"
+#include "orchard/guest_user.hpp"
 #include "orchard/ssh_port.hpp"
 #include "orchard/host_probe.hpp"
 
@@ -87,8 +88,12 @@ function out(s) { so.writeData($(s + "\n").dataUsingEncoding($.NSUTF8StringEncod
 // The runtime's desktop is one flat colour behind the app windows (crop edges, blank-capture
 // detection). The picture it replaces is remembered for the Mac desktop (desktop_chrome).
 try {
-  var dir = "/Users/orchard/Library/Application Support/Orchard", png = dir + "/backdrop.png";
-  var fm = $.NSFileManager.defaultManager;
+  var home = ObjC.unwrap($.NSHomeDirectory()), dir = home + "/Library/Application Support/Orchard", png = dir + "/backdrop.png";
+  var fm = $.NSFileManager.defaultManager, old = home + "/Library/Application Support/WSM";
+  // Named WSM before the rename: its remembered wallpaper moves along.
+  if (fm.fileExistsAtPath(old) && !fm.fileExistsAtPath(dir)) fm.moveItemAtPathToPathError(old, dir, null);
+  // Ours under any name or home (an account renamed from wsm keeps /Users/wsm as a link).
+  function ours(p) { return /\/Library\/Application Support\/(Orchard|WSM)\/backdrop\.png$/.test(p); }
   fm.createDirectoryAtPathWithIntermediateDirectoriesAttributesError(dir, true, $(), null);
   if (!fm.fileExistsAtPath(png)) {
     var rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(
@@ -100,7 +105,7 @@ try {
   var u = $.NSURL.fileURLWithPath(png), ws = $.NSWorkspace.sharedWorkspace, sc = $.NSScreen.mainScreen;
   var cur = ws.desktopImageURLForScreen(sc);
   var cp = (cur && !cur.isNil()) ? ObjC.unwrap(cur.path) : "";
-  try { if (cp && cp != png) $(cp).writeToFileAtomicallyEncodingError(dir + "/wallpaper-orig.txt", true, $.NSUTF8StringEncoding, null); } catch (e) {}
+  try { if (cp && !ours(cp)) $(cp).writeToFileAtomicallyEncodingError(dir + "/wallpaper-orig.txt", true, $.NSUTF8StringEncoding, null); } catch (e) {}
   if (cp != png) ws.setDesktopImageURLForScreenOptionsError(u, sc, $(), null);
 } catch (e) {}
 var f = $.NSScreen.mainScreen.frame;
@@ -298,7 +303,7 @@ WindowStreamer::~WindowStreamer() {
 std::string WindowStreamer::ssh_base() const {
     return ssh_tool_command("ssh") + " -i " + quote_arg(ssh_private_key_path(root_)) +
            " -p " + std::to_string(runtime_ssh_port(root_)) + " -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR"
-           " -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 orchard@127.0.0.1 ";
+           " -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 " + guest_ssh_target(root_) + " ";
 }
 
 int WindowStreamer::guest_exec(const std::string& command, std::string* out, uint32_t timeout_ms,
@@ -368,11 +373,11 @@ int WindowStreamer::scp(const std::string& from, const std::string& to, uint32_t
 }
 
 bool WindowStreamer::copy_to_guest(const std::string& local, const std::string& remote_rel) const {
-    return scp(local, "orchard@127.0.0.1:" + remote_rel, 120 * 60 * 1000) == 0;   // a 12 GB Xcode archive on a slow disk
+    return scp(local, guest_ssh_target(root_) + ":" + remote_rel, 120 * 60 * 1000) == 0;   // a 12 GB Xcode archive on a slow disk
 }
 
 bool WindowStreamer::copy_from_guest(const std::string& remote, const std::string& local) const {
-    return scp("orchard@127.0.0.1:" + remote, local, 120000) == 0;
+    return scp(guest_ssh_target(root_) + ":" + remote, local, 120000) == 0;
 }
 
 void WindowStreamer::kick() {
@@ -910,6 +915,7 @@ void WindowStreamer::watch_loop() {
                                 if (desktop_on_.load()) desktop_dock();   // trim hid the Dock again
                                 prewarm_apps();
                                 mount_share();
+                                prepare_account_rename();
                                 // After the first app launch has had the disk to itself.
                                 std::thread([this] {
                                     for (int i = 0; i < 60 && running_.load(); ++i) Sleep(1000);
@@ -1023,6 +1029,17 @@ void WindowStreamer::setup_assistant_loop() {
             Sleep(2500);
         } else Sleep(1000);
     }
+}
+
+void WindowStreamer::prepare_account_rename() {
+    if (runtime_guest_user(root_) == kGuestUser) return;
+    std::string out;
+    if (guest_exec("id -un", &out, 15000) != 0) return;
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r' || out.back() == ' ')) out.pop_back();
+    if (out == kGuestUser) { save_runtime_guest_user(root_, kGuestUser); return; }   // renamed at this start
+    if (out != kLegacyGuestUser) return;
+    if (copy_to_guest(root_ + "\\src\\orchard-guest\\provision\\orchard-rename-account.sh", "Library/Caches/Orchard/orchard-rename-account.sh"))
+        guest_exec("sudo -n /bin/sh ~/Library/Caches/Orchard/orchard-rename-account.sh --arm", &out, 30000);
 }
 
 void WindowStreamer::post_setup_cleanup() {
@@ -2289,6 +2306,7 @@ void WindowStreamer::apply_desktop(bool on) {
 // next connect anyway. Without a remembered picture: Sonoma.heic (Tahoe's own is a video).
 static const char* kDesktopChromeScript = R"ZSH(
 W="$HOME/Library/Application Support/Orchard"; B="$W/backdrop.png"; O="$W/wallpaper-orig.txt"
+V="$HOME/Library/Application Support/WSM"; [[ -d $V && ! -e $W ]] && mv "$V" "$W"   # its name before the rename
 setwp() { osascript -l JavaScript -e 'function run(a){ObjC.import("AppKit");var ws=$.NSWorkspace.sharedWorkspace,u=$.NSURL.fileURLWithPath(a[0]),s=$.NSScreen.screens;for(var i=0;i<s.count;i++)ws.setDesktopImageURLForScreenOptionsError(u,s.objectAtIndex(i),$(),null)}' "$1" >/dev/null 2>&1; }
 curwp() { osascript -l JavaScript -e 'ObjC.import("AppKit");var u=$.NSWorkspace.sharedWorkspace.desktopImageURLForScreen($.NSScreen.mainScreen);(u&&!u.isNil())?ObjC.unwrap(u.path):""' 2>/dev/null; }
 if [[ $1 == on ]]; then
@@ -2305,7 +2323,7 @@ else
   defaults write com.apple.dock autohide -bool true
   defaults write com.apple.dock autohide-delay -float 86400
   killall Dock Finder 2>/dev/null
-  C=$(curwp); [[ -n $C && $C != $B ]] && mkdir -p "$W" && print -r -- "$C" > "$O"
+  C=$(curwp); [[ -n $C && $C != */Application\ Support/(Orchard|WSM)/backdrop.png ]] && mkdir -p "$W" && print -r -- "$C" > "$O"
   [[ -f $B ]] && setwp "$B"
 fi
 true

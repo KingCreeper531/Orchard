@@ -179,9 +179,11 @@ std::string build_input_key_event_cmd(const std::vector<std::pair<std::string, b
 
 QmpUnixClient::QmpUnixClient(std::string socket_path) : socket_path_(std::move(socket_path)) {
     if (socket_path_.empty()) {
-        // ORCHARD_QMP_SOCKET (dev aid): drive another VM, e.g. a test copy, with the same tools.
+        // ORCHARD_QMP_SOCKET (dev aid; WSM_QMP_SOCKET before the rename): drive another VM, e.g. a
+        // test copy, with the same tools.
         char env[MAX_PATH] = {};
         DWORD n = GetEnvironmentVariableA("ORCHARD_QMP_SOCKET", env, MAX_PATH);
+        if (n == 0 || n >= MAX_PATH) n = GetEnvironmentVariableA("WSM_QMP_SOCKET", env, MAX_PATH);
         socket_path_ = (n > 0 && n < MAX_PATH) ? std::string(env, n)
                                                : resolve_orchard_root() + "\\runtime\\reims-ctl\\vms\\wsm-default\\qmp.sock";
     }

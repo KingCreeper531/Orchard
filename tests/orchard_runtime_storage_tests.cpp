@@ -1,3 +1,4 @@
+#include "orchard/guest_user.hpp"   // first: it brings winsock2 before windows.h
 #include "orchard/runtime_storage.hpp"
 #include "orchard/reims_registry.hpp"
 #include "orchard/runtime_host.hpp"
@@ -302,6 +303,74 @@ int checks() {
 }
 }
 
+// From before the rename: shortcuts to wsmlaunch.exe in Programs\WSM open the moved, renamed
+// launcher with their icon; others stay. And the macOS account each Mac signs in to.
+Microsoft::WRL::ComPtr<IShellLinkW> open_link(const fs::path& lnk) {
+    Microsoft::WRL::ComPtr<IShellLinkW> link;
+    Microsoft::WRL::ComPtr<IPersistFile> persist;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link))) ||
+        FAILED(link.As(&persist)) || FAILED(persist->Load(lnk.c_str(), STGM_READ))) return nullptr;
+    return link;
+}
+bool write_old_link(const fs::path& lnk, const fs::path& target, const fs::path& icon) {
+    Microsoft::WRL::ComPtr<IShellLinkW> link;
+    Microsoft::WRL::ComPtr<IPersistFile> persist;
+    return SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link))) &&
+           SUCCEEDED(link->SetPath(target.c_str())) && SUCCEEDED(link->SetArguments(L"\"com.example.sketch\"")) &&
+           SUCCEEDED(link->SetWorkingDirectory(target.parent_path().c_str())) &&
+           SUCCEEDED(link->SetIconLocation(icon.c_str(), 0)) && SUCCEEDED(link.As(&persist)) &&
+           SUCCEEDED(persist->Save(lnk.c_str(), TRUE));
+}
+int wsm_migration(const fs::path& base) {
+    const auto old_root = base / "Programs" / "WSM", root = base / "Programs" / "Orchard", links = base / "old-links";
+    fs::create_directories(root / "bin");
+    fs::create_directories(root / "runtime" / "icons");
+    fs::create_directories(links);
+    std::ofstream(root / "bin" / "orchardlaunch.exe") << "x";
+    std::ofstream(root / "bin" / "OrchardManager.exe") << "x";
+    std::ofstream(root / "runtime" / "icons" / "sketch.ico") << "x";
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    CHECK(write_old_link(links / "Sketch.lnk", old_root / "bin" / "wsmlaunch.exe", old_root / "runtime" / "icons" / "sketch.ico"));
+    // In this folder already, under the old program name (an update that didn't move it).
+    CHECK(write_old_link(links / "Manager.lnk", root / "bin" / "WsmManager.exe", root / "bin" / "WsmManager.exe"));
+    CHECK(write_foreign_link(links / "Notepad.lnk"));
+    CoUninitialize();
+    CHECK(migrate_wsm_shortcuts_in({links, base / "missing"}, root, {old_root}) == 2);
+    CHECK(migrate_wsm_shortcuts_in({links}, root, {old_root}) == 0);   // once
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    wchar_t target[MAX_PATH]{}, args[256]{}, work[MAX_PATH]{}, icon[MAX_PATH]{};
+    int index = -1;
+    auto sketch = open_link(links / "Sketch.lnk");
+    CHECK(sketch && SUCCEEDED(sketch->GetPath(target, MAX_PATH, nullptr, SLGP_RAWPATH)) &&
+          SUCCEEDED(sketch->GetArguments(args, 256)) && SUCCEEDED(sketch->GetWorkingDirectory(work, MAX_PATH)) &&
+          SUCCEEDED(sketch->GetIconLocation(icon, MAX_PATH, &index)));
+    CHECK(_wcsicmp(target, (root / "bin" / "orchardlaunch.exe").c_str()) == 0);
+    CHECK(std::wstring(args) == L"\"com.example.sketch\"" && _wcsicmp(work, (root / "bin").c_str()) == 0);
+    CHECK(_wcsicmp(icon, (root / "runtime" / "icons" / "sketch.ico").c_str()) == 0 && index == 0);
+    auto manager = open_link(links / "Manager.lnk");
+    CHECK(manager && SUCCEEDED(manager->GetPath(target, MAX_PATH, nullptr, SLGP_RAWPATH)));
+    CHECK(_wcsicmp(target, (root / "bin" / "OrchardManager.exe").c_str()) == 0);
+    auto notepad = open_link(links / "Notepad.lnk");
+    CHECK(notepad && SUCCEEDED(notepad->GetPath(target, MAX_PATH, nullptr, SLGP_RAWPATH)));
+    CHECK(_wcsicmp(target, L"C:\\Windows\\notepad.exe") == 0);
+    sketch.Reset(); manager.Reset(); notepad.Reset();
+    CoUninitialize();
+
+    // The account: "orchard" for a Mac this build sets up, "wsm" for one that existed before.
+    const std::string mac = (base / "mac").string();
+    CHECK(orchard::runtime::runtime_guest_user(mac) == "orchard");
+    fs::create_directories(fs::path(orchard::runtime::runtime_vm_toml_path(mac)).parent_path());
+    std::ofstream(orchard::runtime::runtime_vm_toml_path(mac)) << "ssh_port = 2222\n";
+    CHECK(orchard::runtime::runtime_guest_user(mac) == "wsm");
+    CHECK(orchard::runtime::guest_ssh_target(mac) == "wsm@127.0.0.1");
+    CHECK(orchard::runtime::save_runtime_guest_user(mac, "orchard"));
+    CHECK(orchard::runtime::runtime_guest_user(mac) == "orchard");
+    CHECK(!orchard::runtime::save_runtime_guest_user(mac, "x y; rm"));   // never a shell word
+    std::ofstream(orchard::runtime::guest_user_file(mac)) << "Bad Name\r\n";
+    CHECK(orchard::runtime::runtime_guest_user(mac) == "wsm");
+    return 0;
+}
+
 // Settings > Storage names the drive from GetFinalPathNameByHandle, which starts with "\\?\".
 int final_paths(const fs::path& base) {
     CHECK(strip_extended_path_prefix("\\\\?\\D:\\Orchard-Runtime\\vms\\disk.qcow2") == "D:\\Orchard-Runtime\\vms\\disk.qcow2");
@@ -336,6 +405,7 @@ int main() {
         if (!failed) failed = removal(base);
         if (!failed) failed = checks();
         if (!failed) failed = final_paths(base);
+        if (!failed) failed = wsm_migration(base);
     } catch (const std::exception& e) {
         std::cerr << "FAILED with an exception: " << e.what() << '\n';
         failed = 8;

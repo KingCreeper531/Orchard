@@ -811,6 +811,8 @@ int main() {
         GetModuleFileNameW(nullptr, me, MAX_PATH);
         std::string bin = std::filesystem::path(me).parent_path().string();
         std::string launcher = bin + "\\orchardlaunch.exe";
+        // Shortcuts and the start-at-sign-in entry from before the rename (wsm*.exe, Programs\WSM).
+        orchard::runtime::migrate_from_wsm(std::filesystem::path(orchard_root));
         std::string assoc_err;
         orchard::runtime::register_windows_shell_associations(launcher, assoc_err);
         configure_startup(std::filesystem::exists(auto_start_file));

@@ -15,7 +15,7 @@ devices=~/Library/Developer/CoreSimulator/Devices
 defaults write com.apple.iphonesimulator ShowChrome -bool false
 xcrun simctl list devices booted 2>/dev/null | sed -nE 's/.*\(([0-9A-F-]{36})\) \(Booted\).*/\1/p' | while read -r udid; do
     marker="$devices/$udid/data/Library/Preferences/.orchard-tuned"
-    [[ -f "$marker" ]] && continue
+    [[ -f "$marker" || -f "${marker%/*}/.wsm-tuned" ]] && continue   # .wsm-tuned: before the rename
     run() { xcrun simctl spawn "$udid" "$@" >/dev/null 2>&1; }
     run defaults write com.apple.Accessibility ReduceMotionEnabled -bool true
     run defaults write com.apple.Accessibility ReduceTransparencyEnabled -bool true

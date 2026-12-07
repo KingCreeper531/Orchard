@@ -506,8 +506,8 @@ int main() {
             FORMATETC fe{custom, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
             STGMEDIUM med{};
             med.tymed = TYMED_HGLOBAL;
-            med.hGlobal = GlobalAlloc(GMEM_MOVEABLE, 4);
-            if (auto* p = static_cast<char*>(GlobalLock(med.hGlobal))) { std::memcpy(p, "orchard", 4); GlobalUnlock(med.hGlobal); }
+            med.hGlobal = GlobalAlloc(GMEM_MOVEABLE, 8);
+            if (auto* p = static_cast<char*>(GlobalLock(med.hGlobal))) { std::memcpy(p, "orchard", 8); GlobalUnlock(med.hGlobal); }
             CHECK(SUCCEEDED(h->SetData(&fe, &med, TRUE)));
             STGMEDIUM back{};
             CHECK(SUCCEEDED(h->GetData(&fe, &back)));

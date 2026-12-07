@@ -11,7 +11,7 @@ log() { echo "orchard-setup: $*"; }
 # The Data volume: the APFS volume with the Data role on the internal disk.
 D=
 for v in /Volumes/*; do
-    case "$v" in */Installer|*/RECOVERY|*/ORCHARDPAYLOAD) continue ;; esac
+    case "$v" in */Installer|*/RECOVERY|*/ORCHARDDATA) continue ;; esac
     if diskutil info "$v" 2>/dev/null | grep -q "APFS Volume Role: *Data"; then D=$v; fi
     if [ -z "$D" ] && [ -d "$v - Data/private/var" ]; then D="$v - Data"; fi
 done
@@ -31,6 +31,9 @@ log "data volume: $D"
 
 DS="$D/private/var/db/dslocal/nodes/Default"
 U=orchard
+# A setup begun before the rename may have made the account already, as "wsm": it stays that
+# (Orchard renames it later, at a normal start) rather than a second account with the same id.
+dscl -f "$DS" localonly -read /Local/Target/Users/wsm >/dev/null 2>&1 && U=wsm
 UID_=501
 PW=$(cat "$P/password")
 
@@ -222,7 +225,7 @@ cat > "$D/Library/Orchard/first-login-watchdog.sh" <<'EOF'
 #!/bin/sh
 i=0
 while [ $i -lt 240 ]; do
-    if pgrep -x Finder >/dev/null 2>&1 && [ "$(stat -f %Su /dev/console)" = orchard ]; then break; fi
+    if pgrep -x Finder >/dev/null 2>&1 && [ "$(stat -f %Su /dev/console)" != root ]; then break; fi   # someone signed in
     for pid in $(pgrep -f SettingsUAUPlugin.bundle/Contents/Resources/IndexSettings); do
         et=$(ps -o etime= -p "$pid" | tr -d ' ')
         case "$et" in *:*:*|[2-9]:*|1[0-9]:*) kill "$pid" ;; esac   # running > 2 minutes

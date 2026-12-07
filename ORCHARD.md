@@ -16,9 +16,9 @@ history lists each change and why. In short:
 - **Name and look.** The Manager window and setup wizard are restyled after macOS (sidebar,
   toolbar search, icon grid, settings sheet; Installer-style setup). Windows-facing text says
   Orchard. New icon (`assets/brand/orchard-*.png`, drawn by `make-orchard-icon.py`).
-- **Installer.** `packaging/wsm-setup.iss` builds `Orchard-Setup-<version>.exe`. It keeps WSM's
-  AppId and install folder on purpose, so it replaces an installed WSM and keeps its macOS
-  runtime, apps and settings.
+- **Installer.** `packaging/orchard-setup.iss` builds `Orchard-Setup-<version>.exe`. It keeps WSM's
+  AppId on purpose, so it replaces an installed WSM and keeps its macOS runtime, apps and
+  settings; an installation in WSM's folder moves to `%LOCALAPPDATA%\Programs\Orchard`.
 - **Updates.** Orchard updates from its own releases (github.com/KingCreeper531/Orchard), never
   from WSM's. It installs only installers signed with Orchard's release key
   (`packaging\sign-update.ps1`).
@@ -48,12 +48,25 @@ history lists each change and why. In short:
   release); stable reads only GitHub's latest release.
 - **Restore point.** At macOS's first start after an Orchard update, a qcow2 snapshot of its disk
   and copies of its settings files are kept for 14 days; Settings > Updates can restore or remove
-  it (`src/wsm-runtime/src/update_snapshot.cpp`). Free up space removes it first.
+  it (`src/orchard-runtime/src/update_snapshot.cpp`). Free up space removes it first.
 - **Mac Desktop.** Shows the wallpaper, Dock and desktop icons while it is open.
 - **Fixes.** Settings > Storage names the drive; the Add app tile no longer blinks.
 - **Earlier work in this fork.** Mac desktop window, chosen shared folders, signed updates,
   storage on missing drives, clean uninstall, Apple-silicon app checks, API lock-down,
   experimental notifications, covered windows and drag-out (see the git log).
 
-Identifiers still named WSM (folders, executables, registry values, `WSM_ROOT`) stay that way
-so existing installations keep working.
+**Renamed from WSM.** Folders, files, programs (`orchardd`, `OrchardManager`, `orchard`,
+`orchardlaunch`), code and the macOS account are named Orchard. What a WSM or an earlier Orchard
+left behind carries over:
+
+- The install folder `Programs\WSM` moves to `Programs\Orchard` when setup runs (an update that
+  an older build's updater starts stays in place, and moves at the next one). Shortcuts to the old
+  programs, taskbar pins included, are pointed at the new ones when Orchard starts.
+- `WSM_ROOT`, `WSM_QMP_SOCKET` and `%LOCALAPPDATA%\WSM\root.txt` are still read.
+- The macOS account `wsm` becomes `orchard`, home folder included, at macOS's next start after an
+  update (`src/orchard-guest/provision/orchard-rename-account.sh`); `wsm` stays a second name of
+  the account and `/Users/wsm` a hidden link, for older builds and saved paths.
+
+Kept on purpose, because installed copies depend on them and nobody sees them: the VM's id
+`wsm-default`, the update manifest's format tag `wsm-update-v1`, taskbar ids `WSM.App.<bundle>`
+and the file types `WSM.MacDiskImage`, `WSM.MacPackage` and `WSM.MacAppBundle`.

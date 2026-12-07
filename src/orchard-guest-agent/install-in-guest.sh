@@ -43,6 +43,12 @@ sudo chmod +x /usr/local/bin/orchard-guest-agent
 echo "==> [3/3] Registering LaunchAgent (com.orchard.guestagent)..."
 cp "$SCRIPT_DIR/com.orchard.guestagent.plist" "$HOME/Library/LaunchAgents/com.orchard.guestagent.plist"
 launchctl unload "$HOME/Library/LaunchAgents/com.orchard.guestagent.plist" 2>/dev/null || true
+# Its names before the rename.
+for old in com.wsm.guestagent com.wsm.mount; do
+    launchctl unload "$HOME/Library/LaunchAgents/$old.plist" 2>/dev/null
+    rm -f "$HOME/Library/LaunchAgents/$old.plist"
+done
+sudo rm -f /usr/local/bin/wsm-guest-agent
 launchctl load -w "$HOME/Library/LaunchAgents/com.orchard.guestagent.plist"
 
 echo "==> Orchard Guest integration complete! Windows W:\ is live at /Volumes/Orchard and ~/Orchard."

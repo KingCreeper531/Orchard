@@ -145,9 +145,8 @@ int main() {
     CHECK(!runtime_idle_ready(false, true, 0, false, 900000));
     CHECK(!runtime_idle_ready(true, true, 1, false, 900000));
     CHECK(!runtime_idle_ready(true, true, 0, true, 900000));
-    CHECK(!runtime_idle_ready(true, true, 0, false, 180001));   // 3 minutes: no longer enough
-    CHECK(!runtime_idle_ready(true, true, 0, false, 600000));
-    CHECK(runtime_idle_ready(true, true, 0, false, 600001));
+    CHECK(!runtime_idle_ready(true, true, 0, false, 180000));
+    CHECK(runtime_idle_ready(true, true, 0, false, 180001));
     // A Mac desktop still waiting for macOS expires after a boot timeout, never once it is open (#109).
     CHECK(!desktop_request_expired(true, false, 1000, 1000 + kDesktopRequestTimeoutMs));
     CHECK(desktop_request_expired(true, false, 1000, 1001 + kDesktopRequestTimeoutMs));

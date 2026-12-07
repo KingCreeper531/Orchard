@@ -2439,8 +2439,26 @@ bool WindowStreamer::on_window_action(const proto::WindowActionEvent& ev) {
             std::lock_guard<std::mutex> lk(mu_);
             user_close_ms_[g.pid] = now_ms();
         }
+        {
+            // Windows asked to close this Mac window (WM_CLOSE): its X, Alt+F4, the taskbar, or
+            // another program. Which one, for the diagnostic report: seen once with nobody at the
+            // PC (Console closed, then quit 2.5 s later as a user close is).
+            SYSTEMTIME lt{}; GetLocalTime(&lt);
+            char stamp[32];
+            std::snprintf(stamp, sizeof(stamp), "%04u-%02u-%02u %02u:%02u:%02u ", lt.wYear, lt.wMonth, lt.wDay,
+                          lt.wHour, lt.wMinute, lt.wSecond);
+            const bool mouse = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) || (GetAsyncKeyState(VK_MBUTTON) & 0x8000);
+            const bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+            DWORD fg_pid = 0; GetWindowThreadProcessId(GetForegroundWindow(), &fg_pid);
+            LASTINPUTINFO li{sizeof(li)}; GetLastInputInfo(&li);
+            std::ofstream(root_ + "\\logs\\window-stream.log", std::ios::app)
+                << stamp << "Windows closed the window of " << (g.bundle.empty() ? std::string("an app") : g.bundle)
+                << " (mouse button " << (mouse ? "down" : "up") << ", Alt " << (alt ? "down" : "up")
+                << ", last input " << (GetTickCount() - li.dwTime) / 1000 << " s ago, foreground process "
+                << fg_pid << (fg_pid == GetCurrentProcessId() ? " = Orchard" : "") << ")\n";
+        }
         // Focus the window in the runtime (click its title bar), then Command+W.
-        queue_abs(g.x + g.w / 2, g.y + 8);
+        queue_abs(g.x + g.w / 2, g.y + kTitleClickInset);
         queue_events("E{\"type\":\"btn\",\"data\":{\"down\":true,\"button\":\"left\"}}");
         queue_events("E{\"type\":\"btn\",\"data\":{\"down\":false,\"button\":\"left\"}}");
         queue_events("E{\"type\":\"key\",\"data\":{\"down\":true,\"key\":{\"type\":\"qcode\",\"data\":\"meta_l\"}}}");

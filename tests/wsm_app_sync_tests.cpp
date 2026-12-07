@@ -52,7 +52,7 @@ int main() {
     const FocusBounds focus_target{100,100,500,400,0};
     CHECK(!guest_point_covered(200,108,0,{{400,200,500,400,1}}));
     CHECK(guest_point_covered(200,108,0,{{100,100,500,400,1}}));
-    CHECK((visible_title_point(focus_target, {}, 1920,1080) == std::pair<int,int>{350,108}));
+    CHECK((visible_title_point(focus_target, {}, 1920,1080) == std::pair<int,int>{350,104}));
     CHECK(!visible_title_point(focus_target, {{0,0,1920,1080,1}},1920,1080));
     const auto exposed = visible_title_point(focus_target, {{300,100,200,400,1}},1920,1080);
     CHECK(exposed && !guest_point_covered(exposed->first, exposed->second,0,{{300,100,200,400,1}}));

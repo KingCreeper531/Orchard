@@ -868,7 +868,7 @@ int main() {
                     if (first) {
                         Sleep(2000);   // Windows moves the pages to its lists in the background
                         const auto mem_after = memory_now();
-                        idle_trim_helped = trimmed && wsm::runtime::idle_trim_helped(mem_before, mem_after);
+                        idle_trim_helped = trimmed && wsm::runtime::idle_trim_helped(mem_before, mem_after, before, after);
                         std::ofstream(wsm_root + "\\logs\\runtime.log", std::ios::app)
                             << "Free memory when idle: paused macOS's working set " << before << " MB -> " << after
                             << " MB; Windows available " << (mem_before.avail_phys >> 20) << " MB -> " << (mem_after.avail_phys >> 20)
@@ -910,7 +910,10 @@ int main() {
             const bool free_memory = std::filesystem::exists(wsm_root + "\\runtime\\config\\idle-shutdown");
             const bool running = st == wsm::runtime::RtState::Running;
             const bool busy = installer.busy() || provisioner.busy() || streamer.launching();
-            const bool desktop = streamer.desktop_ready();
+            // While the window reporter reconnects, macOS's window list is empty without its apps
+            // having closed: never idle then (seen on a 16 GB PC short of memory: macOS paused under
+            // an open Console after the reporter stopped answering for 15 s).
+            const bool desktop = streamer.desktop_ready() && streamer.watching();
             const size_t windows = streamer.window_count();
             const int64_t quiet = now - streamer.last_activity_ms();
             const int64_t needed_quiet = wsm::runtime::idle_quiet_needed_ms(free_memory);

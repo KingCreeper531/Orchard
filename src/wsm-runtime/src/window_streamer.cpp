@@ -865,7 +865,13 @@ void WindowStreamer::watch_loop() {
             if (!available) {
                 if (WaitForSingleObject(p.process, 10) == WAIT_OBJECT_0) break;
                 if (window_watcher_timed_out(now_ms() - last_output, received_output)) {
-                    std::ofstream(root_ + "\\logs\\window-stream.log", std::ios::app) << "Window reporter stopped responding; reconnecting without restarting macOS\n";
+                    SYSTEMTIME lt{}; GetLocalTime(&lt);
+                    char stamp[32];
+                    std::snprintf(stamp, sizeof(stamp), "%04u-%02u-%02u %02u:%02u:%02u ", lt.wYear, lt.wMonth, lt.wDay,
+                                  lt.wHour, lt.wMinute, lt.wSecond);
+                    std::ofstream(root_ + "\\logs\\window-stream.log", std::ios::app)
+                        << stamp << "Window reporter stopped responding after " << (now_ms() - last_output) / 1000
+                        << " s; reconnecting without restarting macOS\n";
                     break;
                 }
                 continue;

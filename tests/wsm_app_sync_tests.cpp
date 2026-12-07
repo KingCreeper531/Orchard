@@ -149,7 +149,7 @@ int main() {
     CHECK(!runtime_idle_ready(true, true, 0, false, 60001, idle_quiet_needed_ms(false)));
     CHECK(std::string(idle_blocker(false, true, 0, false, 0, 60000, false)) == "not running");
     CHECK(std::string(idle_blocker(true, true, 0, false, 900000, 60000, true)) == "setup or no-autopause");
-    CHECK(std::string(idle_blocker(true, false, 0, false, 900000, 60000, false)) == "desktop not ready");
+    CHECK(std::string(idle_blocker(true, false, 0, false, 900000, 60000, false)) == "desktop not ready or window list reconnecting");
     CHECK(std::string(idle_blocker(true, true, 2, false, 900000, 60000, false)) == "Mac app window open");
     CHECK(std::string(idle_blocker(true, true, 0, true, 900000, 60000, false)) == "install, setup or app launch in progress");
     CHECK(std::string(idle_blocker(true, true, 0, false, 30000, 60000, false)) == "recent activity");
@@ -175,9 +175,12 @@ int main() {
         const IdleMemory no_page_file{8 * G, 3 * G, 8 * G, 2 * G}, tight{8 * G, G / 2, 16 * G, 6 * G};
         CHECK(idle_has_page_file(before));
         CHECK(!idle_has_page_file(no_page_file));
-        CHECK(idle_trim_helped(before, freed));
-        CHECK(!idle_trim_helped(before, before));          // nothing freed
-        CHECK(!idle_trim_helped(before, no_page_file));    // no page file to take it
+        CHECK(idle_trim_helped(before, freed, 5400, 3));
+        CHECK(!idle_trim_helped(before, before, 5400, 5300));      // nothing freed
+        CHECK(!idle_trim_helped(before, no_page_file, 5400, 3));   // no page file to take it
+        CHECK(idle_trim_helped(before, before, 1045, 12));         // pages still on their way out
+        CHECK(idle_trim_helped(before, before, 400, 380));         // start-up memory already given back
+        CHECK(!idle_trim_helped(before, before, 2000, 1000));      // half of it stayed in RAM
         CHECK(!idle_should_shut_down(7 * 60 * 1000, false, before));
         CHECK(idle_should_shut_down(7 * 60 * 1000 + 1, false, freed));   // trim useless: the old rule
         CHECK(!idle_should_shut_down(60 * 60 * 1000, true, freed));      // trim worked, memory fine

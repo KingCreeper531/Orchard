@@ -18,7 +18,7 @@ inline const char* idle_blocker(bool running, bool desktop_ready, size_t windows
                                 int64_t quiet_ms, int64_t needed_quiet_ms, bool switched_off) {
     if (!running) return "not running";
     if (switched_off) return "setup or no-autopause";
-    if (!desktop_ready) return "desktop not ready";
+    if (!desktop_ready) return "desktop not ready or window list reconnecting";
     if (windows) return "Mac app window open";
     if (busy) return "install, setup or app launch in progress";
     if (quiet_ms <= needed_quiet_ms) return "recent activity";
@@ -58,8 +58,15 @@ inline bool idle_has_page_file(const IdleMemory& m) {
     // ullTotalPageFile is the commit limit: RAM plus page files. Within 256 MB of RAM: none.
     return m.total_page_file > m.total_phys + (256ull << 20);
 }
-inline bool idle_trim_helped(const IdleMemory& before, const IdleMemory& after) {
-    return idle_has_page_file(after) && after.avail_phys >= before.avail_phys + (256ull << 20);
+// Whether a trim gave QEMU's memory back: Windows' available memory rose, or QEMU's working set
+// shrank to a quarter or less (its pages can still be on their way to the page file, not yet
+// counted as available), or it held little to start with (its start-up memory was already given
+// back: measured 1045 MB -> 12 MB with only 234 MB more available 2 s later).
+inline bool idle_trim_helped(const IdleMemory& before, const IdleMemory& after,
+                             uint64_t working_set_before_mb, uint64_t working_set_after_mb) {
+    if (!idle_has_page_file(after)) return false;
+    return after.avail_phys >= before.avail_phys + (256ull << 20) ||
+           working_set_after_mb * 4 <= working_set_before_mb || working_set_before_mb < 512;
 }
 inline bool idle_should_shut_down(int64_t paused_ms, bool trim_helped, const IdleMemory& now) {
     if (paused_ms <= 7 * 60 * 1000) return false;

@@ -2457,14 +2457,63 @@ bool WindowStreamer::on_window_action(const proto::WindowActionEvent& ev) {
                 << ", last input " << (GetTickCount() - li.dwTime) / 1000 << " s ago, foreground process "
                 << fg_pid << (fg_pid == GetCurrentProcessId() ? " = Orchard" : "") << ")\n";
         }
-        // Focus the window in the runtime (click its title bar), then Command+W.
-        queue_abs(g.x + g.w / 2, g.y + kTitleClickInset);
-        queue_events("E{\"type\":\"btn\",\"data\":{\"down\":true,\"button\":\"left\"}}");
-        queue_events("E{\"type\":\"btn\",\"data\":{\"down\":false,\"button\":\"left\"}}");
-        queue_events("E{\"type\":\"key\",\"data\":{\"down\":true,\"key\":{\"type\":\"qcode\",\"data\":\"meta_l\"}}}");
-        queue_events("E{\"type\":\"key\",\"data\":{\"down\":true,\"key\":{\"type\":\"qcode\",\"data\":\"w\"}}}");
-        queue_events("E{\"type\":\"key\",\"data\":{\"down\":false,\"key\":{\"type\":\"qcode\",\"data\":\"w\"}}}");
-        queue_events("E{\"type\":\"key\",\"data\":{\"down\":false,\"key\":{\"type\":\"qcode\",\"data\":\"meta_l\"}}}");
+        // Alt+F4: Alt is still down in the runtime (Option), and Option+Command+W closes all of
+        // the app's windows. Release what's held first.
+        release_held_input(true);
+        // How the window is brought forward before Command+W. Test builds compare them through
+        // runtime\config\close-variant: "click4" / "click8" (title click that deep), "keys" (none).
+        std::string variant;
+        { std::ifstream in(root_ + "\\runtime\\config\\close-variant"); std::getline(in, variant); }
+        while (!variant.empty() && (variant.back() == '\r' || variant.back() == ' ')) variant.pop_back();
+        const uint64_t id = ev.window_id;
+        std::thread([this, id, variant] {
+            GuestWin g;
+            if (!lookup(id, g)) return;
+            const bool click = variant != "keys";
+            const int inset = variant == "click8" ? 8 : kTitleClickInset;
+            const int64_t t0 = now_ms();
+            auto key = [this](const char* q, bool down) {
+                queue_events(std::string("E{\"type\":\"key\",\"data\":{\"down\":") + (down ? "true" : "false") +
+                             ",\"key\":{\"type\":\"qcode\",\"data\":\"" + q + "\"}}}");
+            };
+            const std::string bundle = g.bundle.empty() ? std::string("an app") : g.bundle;
+            auto log_line = [this, bundle](const std::string& what) {
+                SYSTEMTIME lt{}; GetLocalTime(&lt);
+                char stamp[32];
+                std::snprintf(stamp, sizeof(stamp), "%04u-%02u-%02u %02u:%02u:%02u ", lt.wYear, lt.wMonth, lt.wDay,
+                              lt.wHour, lt.wMinute, lt.wSecond);
+                std::ofstream(root_ + "\\logs\\window-stream.log", std::ios::app)
+                    << stamp << "Close of " << bundle << ": " << what << "\n";
+            };
+            const std::string how = click ? "title click " + std::to_string(inset) + " px deep, then Command+W"
+                                          : "Command+W without a click";
+            if (click) {
+                // Paced like a person: the press held long enough to count as a click, then time
+                // for macOS to make the app active and the window key before Command+W. Sent at
+                // once (1 ms press, keys 10 ms later), Console got Command+W and kept its window.
+                queue_abs(g.x + g.w / 2, g.y + inset);
+                Sleep(30);
+                queue_events("E{\"type\":\"btn\",\"data\":{\"down\":true,\"button\":\"left\"}}");
+                Sleep(60);
+                queue_events("E{\"type\":\"btn\",\"data\":{\"down\":false,\"button\":\"left\"}}");
+                Sleep(300);
+                if (!lookup(id, g)) { log_line(how + ": the click closed it"); return; }
+            }
+            key("meta_l", true); Sleep(30);
+            key("w", true); Sleep(40);
+            key("w", false); Sleep(30);
+            key("meta_l", false);
+            const int64_t sent = now_ms();
+            while (now_ms() - sent < 3000) {
+                Sleep(100);
+                if (!lookup(id, g)) {
+                    log_line(how + ": closed " + std::to_string(now_ms() - sent) + " ms after Command+W (" +
+                             std::to_string(now_ms() - t0) + " ms in all)");
+                    return;
+                }
+            }
+            log_line(how + ": still open 3 s after Command+W (a save sheet, or the app ignored it)");
+        }).detach();
     }
     return true;
 }

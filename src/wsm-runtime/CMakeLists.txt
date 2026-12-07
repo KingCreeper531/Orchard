@@ -81,7 +81,7 @@ target_link_libraries(wsmlaunch PRIVATE ws2_32 shell32)
 set(WSM_RES "${CMAKE_CURRENT_BINARY_DIR}/wsm.res")
 add_custom_command(OUTPUT "${WSM_RES}"
     COMMAND "${CMAKE_RC_COMPILER}" /nologo /fo "${WSM_RES}" "${CMAKE_CURRENT_SOURCE_DIR}/wsm.rc"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/wsm.rc" "${CMAKE_SOURCE_DIR}/assets/brand/wsm.ico"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/wsm.rc" "${CMAKE_SOURCE_DIR}/assets/brand/orchard.ico"
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 add_custom_target(wsm_icon_res DEPENDS "${WSM_RES}")
 foreach(t wsm wsmd WsmManager wsmlaunch)

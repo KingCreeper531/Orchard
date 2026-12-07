@@ -63,10 +63,10 @@ const VIEWS = {
         <span class="glow"></span>
         <span class="orbit"><i></i></span>
         <span class="orbit two"><i></i></span>
-        <img src="/ui/wsm.png" alt="" />
+        <img src="/ui/orchard.png" alt="" />
       </div>
       <h2>Mac apps, at home on Windows</h2>
-      <p class="lede">WSM quietly adds a macOS runtime to this PC. Install a Mac app once and it opens like any Windows app.</p>
+      <p class="lede">Orchard quietly adds a macOS runtime to this PC. Install a Mac app once and it opens like any Windows app.</p>
       <div class="features">
         <div class="feature"><div class="fi">${ICON.window}</div><b>Its own window</b><span>Each app on your desktop, never a Mac screen.</span></div>
         <div class="feature"><div class="fi">${ICON.start}</div><b>Start and taskbar</b><span>Desktop icons, Start entries, pin to the taskbar.</span></div>
@@ -116,7 +116,7 @@ const VIEWS = {
       <p class="lede">Takes about ${e.minutes || 45} minutes. Keep using your PC meanwhile; keep it plugged in and awake.</p>
       <p class="fine">By selecting Install you agree to Apple's
         <a href="https://www.apple.com/legal/sla/" target="_blank" rel="noopener">macOS Software License Agreement</a>.
-        WSM downloads macOS directly from Apple and never redistributes it.</p>`;
+        Orchard downloads macOS directly from Apple and never redistributes it.</p>`;
     document.getElementById("storage-path").textContent = `Runtime storage: ${e.storage_path || e.drive || "Default location"}`;
     if (e.drive_kind === "hdd" || e.drive_kind === "usb") {
       // macOS installs and runs from many small reads and writes: on a hard disk or USB drive
@@ -144,7 +144,7 @@ const VIEWS = {
     // Every check setup makes before downloading anything, in one list (Provisioner::checks_json):
     // a problem shows up here, not 20 GB into setup. Only "fail" blocks Install.
     const checks = Array.isArray(e.checks) ? e.checks : [
-      ...(e.emulated ? [{ id: "virtualization", level: "warn", title: "Virtualization", detail: "This PC has an ARM processor. Windows can't run Intel macOS directly on it, so WSM emulates the processor: setup takes several hours and apps run several times slower than on an Intel or AMD PC." }] : []),
+      ...(e.emulated ? [{ id: "virtualization", level: "warn", title: "Virtualization", detail: "This PC has an ARM processor. Windows can't run Intel macOS directly on it, so Orchard emulates the processor: setup takes several hours and apps run several times slower than on an Intel or AMD PC." }] : []),
       ...(whpxUnavailable ? [{ id: "virtualization", level: "fail", title: "Virtualization", detail: e.whpx_problem || "Windows Hypervisor Platform is not available. Turn it on in Windows Features and restart Windows. If it still does not work, check virtualization in BIOS/UEFI and ensure the Windows hypervisor can start." }] : []),
       ...(lowSpace ? [{ id: "space", level: "fail", title: "Free space", detail: `There isn't enough free space on ${e.drive || "this drive"}: setup needs about ${gb(e.disk_needed_bytes || 40e9)} and ${gb(e.free_bytes || 0)} is free. Free some space or choose another storage location.` }] : []),
     ];
@@ -164,7 +164,7 @@ const VIEWS = {
         const reset = document.createElement("button"); reset.className = "btn"; reset.type = "button";
         reset.textContent = "Use the default location";
         reset.onclick = async () => {
-          if (!confirm("Use WSM's default storage location? macOS then has to be set up again. Nothing on the other drive is deleted.\n\n" +
+          if (!confirm("Use Orchard's default storage location? macOS then has to be set up again. Nothing on the other drive is deleted.\n\n" +
                        "If that drive is only locked or disconnected, select Cancel, unlock or reconnect it, then select Check again.")) return;
           reset.disabled = true;
           const r = await api("/api/storage/reset", { method: "POST" });
@@ -212,8 +212,8 @@ const VIEWS = {
         <span class="burst">${bits}</span>
       </div>
       <h2>You're all set</h2>
-      <p class="lede">The macOS runtime is ready. Open any .dmg, .pkg or .zip, or drop it on WSM, and it installs with an icon on your Desktop.</p>`;
-    foot(["Open WSM", () => (location.href = "/"), true]);
+      <p class="lede">The macOS runtime is ready. Open any .dmg, .pkg or .zip, or drop it on Orchard, and it installs with an icon on your Desktop.</p>`;
+    foot(["Open Orchard", () => (location.href = "/"), true]);
   },
 };
 

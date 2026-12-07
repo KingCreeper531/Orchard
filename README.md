@@ -22,7 +22,7 @@ After setup, add an app through the WSM library or open a supported Mac installe
 
 > **Still in development — for users and media:** WSM is not yet fully stable or a finished product. Version 0.2.6 improves responsiveness with approximately 60 fps app streaming and roughly 30 ms input-to-picture response in development measurements. It adds AMD and Windows-on-ARM support paths and regular iOS Simulator support. Hardware and application compatibility still vary; physical AMD/ARM64 validation remains limited, and software emulation on ARM64 is substantially slower.
 
-[Download 0.2.6](https://github.com/mxhm11cr/WSM/releases/download/v0.2.6/WSM-Setup-0.2.6.exe) · [Getting started](#getting-started) · [Discord](https://discord.gg/xYSAg4SfAJ) · [Features](#features) · [Screenshots](#screenshots) · [Performance](#performance) · [How it works](#how-it-works) · [FAQ](#faq)
+[Getting started](#getting-started) · [Discord](https://discord.gg/xYSAg4SfAJ) · [Features](#features) · [Screenshots](#screenshots) · [Performance](#performance) · [How it works](#how-it-works) · [FAQ](#faq)
 
 ## See it running
 
@@ -106,7 +106,7 @@ The AMD/ARM support changes were developer-tested on an Intel PC; real AMD and A
 
 ### Installation
 
-1. Download [WSM-Setup-0.2.6.exe](https://github.com/mxhm11cr/WSM/releases/download/v0.2.6/WSM-Setup-0.2.6.exe).
+1. Download the latest Orchard installer from [Orchard's releases](https://github.com/KingCreeper531/Orchard/releases/latest). (WSM's own installers share Orchard's install slot and would replace it.)
 2. Run the installer and choose where to install WSM.
 3. Open WSM and follow the setup wizard to prepare the macOS runtime.
 4. Add a supported app or choose a built-in app from the library, then launch it from WSM or its shortcut.

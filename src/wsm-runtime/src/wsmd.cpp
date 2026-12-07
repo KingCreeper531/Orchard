@@ -1360,7 +1360,7 @@ int main() {
             std::string state = wsm::runtime::rt_state_name(rt.state);
             if (rt.state == wsm::runtime::RtState::Running && !streamer.desktop_ready()) state = "waiting_for_guest";
             if (rt.state == wsm::runtime::RtState::Running && streamer.setup_active() && streamer.setup_needs_attention()) state = "setup_attention";
-            // Windows' free memory: under ~1 GB, Windows pages macOS's memory out and Mac apps crawl.
+            // Windows' free memory: under ~1 GB, Windows may page macOS's memory out and Mac apps slow down.
             MEMORYSTATUSEX host_mem{}; host_mem.dwLength = sizeof(host_mem);
             const uint64_t host_free_mib = GlobalMemoryStatusEx(&host_mem) ? host_mem.ullAvailPhys / (1024 * 1024) : 0;
             body << "{\"state\":\"" << state << "\",\"working_set_mb\":" << rt.working_set_mb

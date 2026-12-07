@@ -8,6 +8,14 @@ inline bool runtime_idle_ready(bool running, bool desktop_ready, size_t windows,
                                int64_t quiet_ms) {
     return running && desktop_ready && windows == 0 && !busy && quiet_ms > 180000;
 }
+// The 3-minute idle count before a pause. The background check for new Mac apps runs every 20 s
+// and takes seconds (longer on a PC short of memory): it holds the count without restarting it,
+// or a pause came minutes late (measured: 8+ minutes after the last app closed instead of 6).
+enum class IdleStep { Reset, Hold, Count };
+inline IdleStep idle_step(bool idle_apart_from_app_scan, bool app_scan_busy) {
+    if (!idle_apart_from_app_scan) return IdleStep::Reset;
+    return app_scan_busy ? IdleStep::Hold : IdleStep::Count;
+}
 // A Mac desktop (#109) asked for while macOS sleeps or boots opens once it is up, but not after
 // longer than a boot ever takes (emulated runtimes: several minutes): a forgotten request made it
 // pop up, hiding every app window, whenever an app next woke macOS, hours later.

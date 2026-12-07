@@ -899,14 +899,16 @@ int main() {
             // (a launch or install step in flight counts as activity). A file switches it off.
             bool idle = wsm::runtime::runtime_idle_ready(st == wsm::runtime::RtState::Running,
                         streamer.desktop_ready(), streamer.window_count(),
-                        installer.busy() || provisioner.busy() || app_scan_busy.load() || streamer.launching(),
+                        installer.busy() || provisioner.busy() || streamer.launching(),
                         now - streamer.last_activity_ms()) &&
                         std::filesystem::exists(wsm_root + "\\runtime\\config\\runtime-ready.json") &&
                         !std::filesystem::exists(wsm_root + "\\runtime\\config\\setup-running") &&
                         !std::filesystem::exists(wsm_root + "\\runtime\\config\\no-autopause") &&
                         ![&] { std::lock_guard<std::mutex> l(provision.mutex); return provision.running; }();
-            if (!idle) { idle_since = 0; continue; }
+            const auto step = wsm::runtime::idle_step(idle, app_scan_busy.load());
+            if (step == wsm::runtime::IdleStep::Reset) { idle_since = 0; continue; }
             if (idle_since == 0) idle_since = now;
+            if (step == wsm::runtime::IdleStep::Hold) continue;   // pause after the app check
             if (now - idle_since > 3 * 60 * 1000) {
                 idle_since = 0;
                 const std::string pending = wsm_root + "\\runtime\\config\\compact-pending";

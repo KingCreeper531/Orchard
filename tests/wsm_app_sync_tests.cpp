@@ -142,6 +142,11 @@ int main() {
     CHECK(!runtime_idle_ready(true, true, 0, true, 900000));
     CHECK(!runtime_idle_ready(true, true, 0, false, 180000));
     CHECK(runtime_idle_ready(true, true, 0, false, 180001));
+    // The background app check holds the idle count; anything else not idle restarts it.
+    CHECK(idle_step(false, false) == IdleStep::Reset);
+    CHECK(idle_step(false, true) == IdleStep::Reset);
+    CHECK(idle_step(true, true) == IdleStep::Hold);
+    CHECK(idle_step(true, false) == IdleStep::Count);
     {
         // "Free memory when idle": trim a paused runtime; shut it down only when that didn't help.
         const uint64_t G = 1ull << 30;

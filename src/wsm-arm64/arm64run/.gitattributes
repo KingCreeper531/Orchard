@@ -1,0 +1,2 @@
+# Built and run inside macOS: keep Unix line endings.
+* text eol=lf

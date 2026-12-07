@@ -1,0 +1,18 @@
+Pointer authentication without EL2/EL3 traps.
+
+arm64run runs user programs only: there is no hypervisor or secure monitor that would want
+pointer authentication instructions trapped. Unicorn's CPU starts in Secure state with
+SCR_EL3.API clear, so PACGA (a keyed hash, used by libobjc) raised an undefined-instruction
+exception. With the trap check gone, PACGA hashes with the (zero) key; the other PAC
+instructions still do nothing while SCTLR_EL1 leaves the keys off.
+
+--- a/qemu/target/arm/pauth_helper.c
++++ b/qemu/target/arm/pauth_helper.c
+@@ -370,5 +370,7 @@
+ static void pauth_check_trap(CPUARMState *env, int el, uintptr_t ra)
+ {
++    /* arm64run: no EL2/EL3 to trap to. */
++    return;
+     if (el < 2 && arm_feature(env, ARM_FEATURE_EL2)) {
+         uint64_t hcr = arm_hcr_el2_eff(env);
+         bool trap = !(hcr & HCR_API);

@@ -66,6 +66,16 @@ inline bool idle_should_shut_down(int64_t paused_ms, bool trim_helped, const Idl
     if (!trim_helped) return true;
     return now.avail_page_file < (1536ull << 20);
 }
+// "Free memory when idle", once per start of macOS: booting fills all of its memory (5.4 GB of
+// 5 GB plus overhead on a 16 GB test PC), which macOS then leaves alone. Give it back once macOS
+// has been up for 90 s and nothing was sent to it for 30 s, app windows open or not: what it does
+// use comes back in as it touches it (measured: 1.6 GB after 3 minutes with no app, Console
+// opened in 1.7 s). Only while it still holds over half its memory: else there's little to gain.
+inline bool start_trim_due(bool free_memory, bool running, bool desktop_ready, bool done,
+                           int64_t up_ms, int64_t quiet_ms, uint64_t working_set_mb, uint64_t memory_mib) {
+    return free_memory && running && desktop_ready && !done && up_ms > 90000 && quiet_ms > 30000 &&
+           working_set_mb > memory_mib / 2;
+}
 inline bool maintenance_can_shutdown(uint64_t started, uint64_t current, bool desktop_ready,
                                      size_t windows, bool busy) {
     return started == current && desktop_ready && windows == 0 && !busy;

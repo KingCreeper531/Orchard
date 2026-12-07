@@ -154,6 +154,15 @@ int main() {
     CHECK(std::string(idle_blocker(true, true, 0, true, 900000, 60000, false)) == "install, setup or app launch in progress");
     CHECK(std::string(idle_blocker(true, true, 0, false, 30000, 60000, false)) == "recent activity");
     CHECK(std::string(idle_blocker(true, true, 0, false, 60001, 60000, false)).empty());
+    // Once per start, with the setting on: give back what booting filled, 90 s up and 30 s quiet.
+    CHECK(start_trim_due(true, true, true, false, 90001, 30001, 5400, 5120));
+    CHECK(!start_trim_due(false, true, true, false, 90001, 30001, 5400, 5120));   // setting off
+    CHECK(!start_trim_due(true, false, true, false, 90001, 30001, 5400, 5120));   // not running
+    CHECK(!start_trim_due(true, true, false, false, 90001, 30001, 5400, 5120));   // desktop not up
+    CHECK(!start_trim_due(true, true, true, true, 90001, 30001, 5400, 5120));     // done this start
+    CHECK(!start_trim_due(true, true, true, false, 90000, 30001, 5400, 5120));    // up too briefly
+    CHECK(!start_trim_due(true, true, true, false, 90001, 30000, 5400, 5120));    // just used
+    CHECK(!start_trim_due(true, true, true, false, 90001, 30001, 2560, 5120));    // little to gain
     // The background app check holds the idle count; anything else not idle restarts it.
     CHECK(idle_step(false, false) == IdleStep::Reset);
     CHECK(idle_step(false, true) == IdleStep::Reset);

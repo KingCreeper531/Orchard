@@ -54,7 +54,7 @@ public:
     std::string qmp_socket() const { return vm_dir_ + "\\qmp.sock"; }
     // Paused runtime only: asks Windows to take QEMU's memory back (EmptyWorkingSet). macOS's
     // pages go to the page file and come back as it resumes, in seconds rather than a cold boot.
-    bool trim_memory(uint64_t* before_mb = nullptr, uint64_t* after_mb = nullptr);
+    bool trim_memory(uint64_t* before_mb = nullptr, uint64_t* after_mb = nullptr, bool paused_only = true);
 
 private:
     int reims(const std::string& args, std::string* out = nullptr) const;

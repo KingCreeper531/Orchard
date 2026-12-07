@@ -833,6 +833,9 @@ int main() {
         int64_t idle_paused_at = 0;   // when the idle rule below paused the runtime
         int64_t idle_trimmed_at = 0;  // when its memory was last given back to Windows
         bool idle_trim_helped = false;   // the first trim raised Windows' available memory
+        uint32_t ready_pid = 0;          // the QEMU whose desktop became ready at ready_at
+        int64_t ready_at = 0;
+        uint32_t start_trimmed_pid = 0;  // the QEMU whose start-up memory was given back
         auto memory_now = [] {
             MEMORYSTATUSEX ms{}; ms.dwLength = sizeof(ms);
             GlobalMemoryStatusEx(&ms);
@@ -840,7 +843,8 @@ int main() {
         };
         for (;;) {
             Sleep(5000);
-            auto st = runtime.status().state;
+            const auto rs = runtime.status();
+            auto st = rs.state;
             // Settings > "Free memory when idle": a pause alone keeps macOS's memory in use. With
             // the setting on, Windows takes the paused QEMU's memory back 20 s after the pause and
             // every 5 minutes while it stays paused (EmptyWorkingSet: the pages go to the standby
@@ -925,6 +929,26 @@ int main() {
                 else s << "idle " << (idle_since ? (now - idle_since) / 1000 : 0) << " s of " << wsm::runtime::idle_wait_ms(free_memory) / 1000
                        << (step == wsm::runtime::IdleStep::Hold ? ", app check running" : "");
                 std::lock_guard<std::mutex> l(g_idle_mu); g_idle_status = s.str();
+            }
+            {
+                // Once per start of macOS, with the setting on: give back what booting filled.
+                if (rs.pid != ready_pid) { ready_pid = rs.pid; ready_at = 0; }
+                if (running && desktop && !ready_at) ready_at = now;
+                if (wsm::runtime::start_trim_due(free_memory && !switched_off && !busy, running, desktop,
+                        start_trimmed_pid == rs.pid, ready_at ? now - ready_at : 0, quiet,
+                        rs.working_set_mb, static_cast<uint64_t>(runtime_size().second))) {
+                    start_trimmed_pid = rs.pid;
+                    uint64_t before = 0, after = 0;
+                    const auto mem_before = memory_now();
+                    const bool trimmed = runtime.trim_memory(&before, &after, false);
+                    Sleep(2000);   // Windows moves the pages to its lists in the background
+                    const auto mem_after = memory_now();
+                    std::ofstream(wsm_root + "\\logs\\runtime.log", std::ios::app)
+                        << "Free memory when idle: gave back what macOS's start filled ("
+                        << (trimmed ? "" : "not done, ") << windows << " app windows open): working set " << before
+                        << " MB -> " << after << " MB; Windows available " << (mem_before.avail_phys >> 20)
+                        << " MB -> " << (mem_after.avail_phys >> 20) << " MB\n";
+                }
             }
             if (step == wsm::runtime::IdleStep::Reset) { idle_since = 0; continue; }
             if (idle_since == 0) idle_since = now;

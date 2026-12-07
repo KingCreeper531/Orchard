@@ -1,19 +1,30 @@
-# WSM ARM64 Application Translation Backend
+# ARM64 (Apple silicon) Mac apps in WSM
 
-WSM distinguishes clearly between execution modes:
+WSM runs macOS for Intel (x86-64) in QEMU, accelerated by the Windows Hypervisor Platform.
+Mac apps run in it as follows:
 
-1. **Native x86-64 Execution (Preferred)**: Universal Mach-O binaries (`FAT_MAGIC`) and x86-64 binaries execute natively inside the WHPX-accelerated x86-64 XNU guest with zero CPU translation overhead.
-2. **ARM64-to-x86-64 Application Translation (Pinned Upstreams)**:
-   - **`rebar`** (`upstream\rebar` in the checkout, pinned commit `4b233da`): Lightweight C/Objective-C ARM64 interpreter + x86-64 JIT + Mach-O loader + host framework bridge (`rebar-wrap` supports transparent LaunchAgent wrapping of ARM64-only `.app` bundles).
-   - **`maclator`** (`upstream\maclator` in the checkout, pinned commit `2d2f5b3`): Rust-based ARM64 interpreter + x86-64 JIT + persistent AOT cache + arm64e dyld shared cache loader + ANGLE/Metal GPU bridge (verified upstream on ARM64 Chromium 157 and VS Code).
-3. **Full-System ARM64 Emulation (Optional)**: `reims-vgpu` also supports ARM64 macOS guests via Ambrosia UEFI firmware under QEMU TCG (slow on x86-64 hosts, intended only for compatibility testing; native virtualization on future Windows ARM64 hosts).
+- **x86-64 and universal apps** (Mach-O `MH_MAGIC_64` for x86-64, or `FAT_MAGIC` / `FAT_MAGIC_64`
+  with an x86-64 slice) run natively, without translation.
+- **arm64-only apps can't run.** Intel macOS has no arm64 code at all: no Rosetta in reverse and
+  no arm64 slices of its system libraries. WSM ships no translator for them.
+- **macOS for Apple silicon can't run either.** It starts only on Apple's hardware or under
+  Apple's Virtualization framework on an Apple silicon Mac. reims-ctl's arm64 profile
+  (`vmapple`) needs an arm64 host with HVF or KVM; on Windows x86-64 its QEMU is built for
+  x86-64 guests alone (see `packaging/patches/reims-ctl-windows-arm64-tcg.patch`, which adds
+  the opposite case: x86-64 macOS emulated by TCG on Windows on arm64).
 
-## Status in WSM: not wired in
+## Third-party translators: licenses only
 
-Nothing in the shipped code path runs `rebar` or `maclator`: no WSM component builds, installs or
-launches them; apps are opened with plain `/usr/bin/open` (`gui_open_command`) or NSWorkspace
-(guest agent). Only their licenses are packaged. **ARM64-only Mac apps therefore can't run in WSM**, and WSM says so instead of
-implying they will work (upstream issue #62):
+`NOTICE`, `THIRD_PARTY_NOTICES.md` and the packaging scripts name two third-party ARM64 user-mode
+translators, `rebar` and `maclator`, and the release packages their licenses. Neither is part of
+this checkout (there is no `upstream` folder), no WSM component builds, installs or launches
+either, and their abilities haven't been verified here.
+
+## What WSM does instead
+
+Apps are opened with plain `/usr/bin/open` (`gui_open_command`) or NSWorkspace (guest agent).
+WSM says up front that an arm64-only app can't run instead of implying it will (upstream
+issue #62):
 
 - `src/wsm-runtime/src/app_compat.cpp` reads Mach-O headers (`MH_MAGIC_64`, `FAT_MAGIC`,
   `FAT_MAGIC_64`) and Info.plist (`LSMinimumSystemVersion`, XML or binary) and decides whether an

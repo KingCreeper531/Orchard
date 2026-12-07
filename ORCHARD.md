@@ -34,6 +34,21 @@ history lists each change and why. In short:
   Metal translator also needs. Mac apps, Metal ones included, work, slower than on a newer card.
   If the translator refuses it, macOS falls back to VMware SVGA graphics (no Metal) rather than
   not starting. A 0.3.1-beta1 install on VMware SVGA moves onto software Metal at its next start.
+- **Settings > Graphics.** Shows whether macOS draws on the graphics card, with software Metal or
+  with basic graphics, and lets the user choose (`runtime\config\graphics-mode`; applied at the
+  next start, a choice the PC can't do counts as Automatic). Choosing Software Metal again retries
+  it after a refusal. "Leave room for Windows" limits software Metal to half the processor threads
+  (`LP_NUM_THREADS`).
+- **Free memory when idle, without the cold start.** A paused macOS gives its memory back to
+  Windows (EmptyWorkingSet on QEMU) instead of being shut down; the next app wakes it. macOS
+  still shuts down when that can't help (no page file) or Windows stays short of memory.
+- **Lighter defaults on small PCs.** New setups on PCs with 10 GB or less turn on "Free memory
+  when idle", and with software Metal "Leave room for Windows".
+- **Beta updates.** Settings > Updates > Beta versions offers pre-releases too (the highest signed
+  release); stable reads only GitHub's latest release.
+- **Restore point.** At macOS's first start after an Orchard update, a qcow2 snapshot of its disk
+  and copies of its settings files are kept for 14 days; Settings > Updates can restore or remove
+  it (`src/wsm-runtime/src/update_snapshot.cpp`). Free up space removes it first.
 - **Mac Desktop.** Shows the wallpaper, Dock and desktop icons while it is open.
 - **Fixes.** Settings > Storage names the drive; the Add app tile no longer blinks.
 - **Earlier work in this fork.** Mac desktop window, chosen shared folders, signed updates,

@@ -5,7 +5,9 @@
 
 **Installing:** run `Orchard-Setup-<version>.exe`. Windows may say it "protected your PC" because the installer isn't code-signed: choose **More info**, then **Run anyway**. Orchard then sets up macOS, downloading it from Apple (about 40 GB of free space and an hour or so). Your PC needs virtualization turned on; setup checks and can switch on Windows Hypervisor Platform for you. Orchard checks this page for updates once a day and installs only releases signed with Orchard's release key.
 
-**Older graphics cards:** a card without Vulkan 1.3 (such as an NVIDIA GTX 660) still works: Orchard draws macOS's graphics on the processor instead, so everything is slower than on a newer card.
+**Older graphics cards:** a card without Vulkan 1.3 (such as an NVIDIA GTX 660) still works: Orchard draws macOS's graphics on the processor instead, so everything is slower than on a newer card. Settings > Graphics shows which one macOS uses and lets you switch.
+
+**Updates:** Settings > Updates installs new versions; turn on **Beta versions** to get test versions first. After each update Orchard keeps a restore point of macOS for 14 days, in case the update breaks something.
 
 **Apple Account:** create it at [account.apple.com](https://account.apple.com) or on an iPhone, then sign in inside Orchard. Apple often refuses to create new accounts on a virtual Mac. iMessage and FaceTime need real Apple hardware and usually don't work. Most Mac apps don't need an Apple Account: download their `.dmg` or `.pkg` and add it with **Add app**.
 

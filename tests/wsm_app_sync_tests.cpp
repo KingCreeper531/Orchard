@@ -142,6 +142,22 @@ int main() {
     CHECK(!runtime_idle_ready(true, true, 0, true, 900000));
     CHECK(!runtime_idle_ready(true, true, 0, false, 180000));
     CHECK(runtime_idle_ready(true, true, 0, false, 180001));
+    {
+        // "Free memory when idle": trim a paused runtime; shut it down only when that didn't help.
+        const uint64_t G = 1ull << 30;
+        const IdleMemory before{8 * G, 1 * G, 16 * G, 6 * G}, freed{8 * G, 3 * G, 16 * G, 6 * G};
+        const IdleMemory no_page_file{8 * G, 3 * G, 8 * G, 2 * G}, tight{8 * G, G / 2, 16 * G, 6 * G};
+        CHECK(idle_has_page_file(before));
+        CHECK(!idle_has_page_file(no_page_file));
+        CHECK(idle_trim_helped(before, freed));
+        CHECK(!idle_trim_helped(before, before));          // nothing freed
+        CHECK(!idle_trim_helped(before, no_page_file));    // no page file to take it
+        CHECK(!idle_should_shut_down(7 * 60 * 1000, false, before));
+        CHECK(idle_should_shut_down(7 * 60 * 1000 + 1, false, freed));   // trim useless: the old rule
+        CHECK(!idle_should_shut_down(60 * 60 * 1000, true, freed));      // trim worked, memory fine
+        CHECK(idle_should_shut_down(8 * 60 * 1000, true, tight));        // trim worked, still short
+        CHECK(idle_should_shut_down(8 * 60 * 1000, true, IdleMemory{8 * G, 3 * G, 16 * G, G}));   // commit short
+    }
     // A Mac desktop still waiting for macOS expires after a boot timeout, never once it is open (#109).
     CHECK(!desktop_request_expired(true, false, 1000, 1000 + kDesktopRequestTimeoutMs));
     CHECK(desktop_request_expired(true, false, 1000, 1001 + kDesktopRequestTimeoutMs));

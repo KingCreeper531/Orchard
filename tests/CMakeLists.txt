@@ -58,6 +58,11 @@ target_compile_definitions(wsm_update_verify_tests PRIVATE
     WSM_SIGN_SCRIPT="${PROJECT_SOURCE_DIR}/packaging/sign-update.ps1")
 add_test(NAME wsm_update_verify_tests COMMAND wsm_update_verify_tests)
 
+# Update channels: which release stable and beta offer (fixture JSON, no network).
+add_executable(wsm_update_channel_tests wsm_update_channel_tests.cpp)
+target_link_libraries(wsm_update_channel_tests PRIVATE wsm-appman)
+add_test(NAME wsm_update_channel_tests COMMAND wsm_update_channel_tests)
+
 # Who may use wsmd's HTTP API: Host, Origin, Sec-Fetch-Site and the per-run API key.
 add_executable(wsm_api_auth_tests wsm_api_auth_tests.cpp)
 target_link_libraries(wsm_api_auth_tests PRIVATE wsm-appman)
@@ -96,3 +101,10 @@ add_test(NAME wsm_drag_out_tests COMMAND wsm_drag_out_tests)
 add_executable(wsm_software_metal_tests wsm_software_metal_tests.cpp)
 target_include_directories(wsm_software_metal_tests PRIVATE ../src/wsm-runtime/include)
 add_test(NAME wsm_software_metal_tests COMMAND wsm_software_metal_tests)
+
+# The restore point taken before an update: a qcow2 snapshot on a small scratch disk, made and
+# applied with the installed qemu-img (SKIP without one), and the files saved next to it.
+add_executable(wsm_update_snapshot_tests wsm_update_snapshot_tests.cpp)
+target_link_libraries(wsm_update_snapshot_tests PRIVATE wsm-appman)
+target_compile_definitions(wsm_update_snapshot_tests PRIVATE WSM_TEST_SCRATCH="${CMAKE_CURRENT_BINARY_DIR}/update_snapshot_scratch")
+add_test(NAME wsm_update_snapshot_tests COMMAND wsm_update_snapshot_tests)

@@ -1,5 +1,6 @@
 #include "wsm/child_processes.hpp"
 #include "wsm/provisioner.hpp"
+#include "wsm/version.hpp"
 #include "wsm/host_probe.hpp"
 #include "wsm/qmp_unix.hpp"
 #include "wsm/setup_assistant.hpp"
@@ -1527,9 +1528,24 @@ bool Provisioner::step_finish() {
         const uint64_t host_mib = GlobalMemoryStatusEx(&memory) ? memory.ullTotalPhys / (1024 * 1024) : 16384;
         if (host_mib >= 24 * 1024 && read_all(vm_dir_ + "\\vm.toml").find("memory_mib = 8192") != std::string::npos)
             reims("set wsm-default --memory " + std::to_string(setup_memory_mib(host_mib)) + "M");
+        // PCs with 10 GB or less: lighter defaults, once per install (later Settings choices stay).
+        // "Free memory when idle" on (a paused macOS gives its memory back to Windows), and on
+        // software Metal "Leave room for Windows" (lavapipe on half the processor threads). The
+        // guest keeps 4 GB, macOS's minimum.
+        fs::create_directories(root_ + "\\runtime\\config");
+        const std::string once = root_ + "\\runtime\\config\\low-memory-defaults";
+        if (host_mib <= 10 * 1024 && !fs::exists(once)) {
+            std::ofstream(root_ + "\\runtime\\config\\idle-shutdown") << "on\n";
+            if (software_metal_) std::ofstream(software_metal_limit_file(root_)) << "on\n";
+            std::ofstream(once) << host_mib << " MB\n";
+            log("this PC has " + std::to_string(host_mib) + " MB of memory: Free memory when idle on" +
+                (software_metal_ ? ", software Metal limited to half the processor threads" : ""));
+        }
     }
     fs::create_directories(root_ + "\\runtime\\config");
     std::ofstream(root_ + "\\runtime\\config\\runtime-ready.json") << "{\"runtime\":\"full\",\"vm\":\"wsm-default\"}\n";
+    // A new install: its first boot is no update, so no restore point (RuntimeHost::keep_update_snapshot).
+    std::ofstream(root_ + "\\runtime\\config\\last-run-version") << wsm::kWsmVersion << "\n";
     std::error_code ec;
     fs::remove(vm_dir_ + "\\wsm-installing", ec);
     set(ProvState::Ready, 100, "macOS is ready");
@@ -1583,10 +1599,11 @@ void Provisioner::run() {
             return;
         }
         compat_graphics_ = vulkan_below_floor(gpu);
-        // software-metal-refused: the translator refused lavapipe on this PC before (delete the file
-        // to try software Metal again).
+        // software-metal-refused: the translator refused lavapipe on this PC before (Settings >
+        // Graphics > Software Metal tries it again). Settings > Graphics > Basic: setup uses it too.
         software_metal_ = compat_graphics_ && software_metal_available(root_) &&
-                          !fs::exists(root_ + "\\runtime\\config\\software-metal-refused");
+                          !fs::exists(software_metal_refused_file(root_)) &&
+                          read_graphics_mode(root_) != GraphicsMode::Basic;
         if (software_metal_) {
             log("software Metal: " + gpu.name + " is below Vulkan 1.3; macOS's Metal runs on the processor (Mesa lavapipe)");
             // A runtime defined before (an earlier try, or 0.3.1-beta1's VMware SVGA) is moved onto it.

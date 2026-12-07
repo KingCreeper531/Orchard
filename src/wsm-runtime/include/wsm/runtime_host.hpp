@@ -52,12 +52,16 @@ public:
     // Saves new values; they apply at the runtime's next start.
     bool set_resources(int cpus, uint64_t memory_mib, std::string& err);
     std::string qmp_socket() const { return vm_dir_ + "\\qmp.sock"; }
+    // Paused runtime only: asks Windows to take QEMU's memory back (EmptyWorkingSet). macOS's
+    // pages go to the page file and come back as it resumes, in seconds rather than a cold boot.
+    bool trim_memory(uint64_t* before_mb = nullptr, uint64_t* after_mb = nullptr);
 
 private:
     int reims(const std::string& args, std::string* out = nullptr) const;
     void apply_profile();          // once per runtime: WSM's QEMU options (VNC frames, zero detection)
     bool apply_graphics(const std::string& toml);          // software Metal on cards below Vulkan 1.3
     bool fall_back_to_svga(const std::string& start_output); // ... and VMware SVGA if it is refused
+    void keep_update_snapshot();   // restore point at the first boot after an Orchard update
     // Moves the SSH forward to a free port when another program holds the configured one.
     void ensure_free_ssh_port();
     uint32_t pid() const;

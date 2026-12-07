@@ -18,6 +18,28 @@ inline bool desktop_request_expired(bool wanted, bool open, int64_t asked_ms, in
 inline bool compact_requested(std::string_view marker) {
     return marker == "asked\n" || marker == "asked\r\n" || marker == "asked";
 }
+// Settings > "Free memory when idle", for a runtime the idle rule paused paused_ms ago:
+// whether its memory has helped Windows by being trimmed, or it has to shut down after all.
+//  - The trim works when Windows can page QEMU out: a page file exists and the first trim raised
+//    Windows' available memory. Without one (or if nothing was freed) the trim is useless, and
+//    the old rule applies: shut down 7 minutes after the pause (10 after macOS went idle).
+//  - With a working trim, shut down only if Windows is short of memory all the same: under a tenth
+//    of its RAM available, or under 1.5 GB of commit left (paged-out memory still counts there).
+struct IdleMemory {
+    uint64_t total_phys = 0, avail_phys = 0, total_page_file = 0, avail_page_file = 0;
+};
+inline bool idle_has_page_file(const IdleMemory& m) {
+    // ullTotalPageFile is the commit limit: RAM plus page files. Within 256 MB of RAM: none.
+    return m.total_page_file > m.total_phys + (256ull << 20);
+}
+inline bool idle_trim_helped(const IdleMemory& before, const IdleMemory& after) {
+    return idle_has_page_file(after) && after.avail_phys >= before.avail_phys + (256ull << 20);
+}
+inline bool idle_should_shut_down(int64_t paused_ms, bool trim_helped, const IdleMemory& now) {
+    if (paused_ms <= 7 * 60 * 1000) return false;
+    if (!trim_helped) return true;
+    return now.avail_phys < now.total_phys / 10 || now.avail_page_file < (1536ull << 20);
+}
 inline bool maintenance_can_shutdown(uint64_t started, uint64_t current, bool desktop_ready,
                                      size_t windows, bool busy) {
     return started == current && desktop_ready && windows == 0 && !busy;

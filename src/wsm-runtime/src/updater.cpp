@@ -274,7 +274,23 @@ int compare_versions(const std::string& a, const std::string& b) {
         return dash != std::string::npos && (plus == std::string::npos || dash < plus);
     };
     if (pre(a) != pre(b)) return pre(a) ? -1 : 1;
-    return 0;
+    if (!pre(a)) return 0;
+    // Both pre-releases of the same version: "beta1" < "beta3" (no number counts as 0), so the
+    // beta channel offers the next beta. Different labels ("dev" and "rc1") have no order.
+    auto label = [](const std::string& v, long& number) {
+        const size_t end = std::min(v.find('+'), v.size());
+        size_t i = v.find('-') + 1;
+        std::string name;
+        for (; i < end && std::isalpha(static_cast<unsigned char>(v[i])); ++i)
+            name += static_cast<char>(std::tolower(static_cast<unsigned char>(v[i])));
+        while (i < end && (v[i] == '.' || v[i] == '-' || v[i] == '_')) ++i;   // "beta.2", "beta-2"
+        number = 0;
+        for (; i < end && v[i] >= '0' && v[i] <= '9'; ++i) number = number * 10 + (v[i] - '0');
+        return name;
+    };
+    long m = 0, n = 0;
+    if (label(a, m) != label(b, n) || m == n) return 0;
+    return m < n ? -1 : 1;
 }
 
 std::string update_signed_message(const std::string& asset_name, const std::string& sha256_hex) {
@@ -394,11 +410,92 @@ bool release_source_valid(const std::string& repo) {
 
 std::string release_source() { return release_source_valid(kReleaseRepo) ? kReleaseRepo : ""; }
 
+ReleaseInfo parse_release(const std::string& body, bool exact_installer) {
+    ReleaseInfo r;
+    std::string tag = json_string_after(body, "tag_name");
+    while (!tag.empty() && (tag[0] == 'v' || tag[0] == 'V')) tag.erase(0, 1);
+    r.version = tag;
+    // GitHub writes "draft" before the release notes, so the first one is the release's own.
+    const size_t draft_at = body.find("\"draft\"");
+    if (draft_at != std::string::npos) {
+        size_t p = body.find(':', draft_at + 7);
+        while (p != std::string::npos && ++p < body.size() && std::isspace(static_cast<unsigned char>(body[p]))) {}
+        r.draft = p != std::string::npos && body.compare(p, 4, "true") == 0;
+    }
+    // The Windows installer asset: Orchard-Setup-<version>.exe.
+    const std::string wanted = kInstallerPrefix + tag + ".exe";
+    for (size_t from = 0;;) {
+        size_t at = 0;
+        const std::string url = json_string_after(body, "browser_download_url", from, &at);
+        if (url.empty()) break;
+        from = at + 1;
+        const std::string name = url.substr(url.find_last_of('/') + 1);
+        if (name.rfind(kInstallerPrefix, 0) != 0 || name.size() < 5 || name.substr(name.size() - 4) != ".exe") continue;
+        // The signature covers the name the tag gives (see install()), so on the beta channel,
+        // where any release may win, an installer under another name would never verify.
+        if (exact_installer && name != wanted) continue;
+        if (url.rfind("https://github.com/", 0) != 0) continue;
+        r.installer_url = url;
+        // Fields of the same asset come before browser_download_url.
+        const size_t asset_start = body.rfind("\"url\"", at);
+        const size_t size_at = body.rfind("\"size\":", at);
+        if (size_at != std::string::npos && (asset_start == std::string::npos || size_at > asset_start))
+            r.installer_size = std::strtoull(body.c_str() + size_at + 7, nullptr, 10);
+        size_t digest_at = 0;
+        const std::string digest = json_string_after(body, "digest", asset_start == std::string::npos ? 0 : asset_start, &digest_at);
+        if (digest_at < at && digest.rfind("sha256:", 0) == 0) r.installer_sha256 = digest.substr(7);
+        break;
+    }
+    // Its detached signature, "<installer>.sig" in the same release.
+    if (!r.installer_url.empty())
+        for (size_t from = 0;;) {
+            size_t at = 0;
+            const std::string url = json_string_after(body, "browser_download_url", from, &at);
+            if (url.empty()) break;
+            from = at + 1;
+            if (url == r.installer_url + ".sig" && url.rfind("https://github.com/", 0) == 0) { r.installer_sig_url = url; break; }
+        }
+    return r;
+}
+
+bool pick_beta_release(const std::string& releases_json, ReleaseInfo& out) {
+    bool found = false;
+    // /releases is an array of release objects. Cut out each top-level object, skipping braces
+    // and quotes inside strings: release notes are free text and may contain either.
+    int depth = 0;
+    bool in_string = false, escaped = false;
+    size_t start = 0;
+    for (size_t i = 0; i < releases_json.size(); ++i) {
+        const char c = releases_json[i];
+        if (in_string) {
+            if (escaped) escaped = false;
+            else if (c == '\\') escaped = true;
+            else if (c == '"') in_string = false;
+            continue;
+        }
+        if (c == '"') in_string = true;
+        else if (c == '{') { if (depth++ == 0) start = i; }
+        else if (c == '}' && depth > 0 && --depth == 0) {
+            const ReleaseInfo r = parse_release(releases_json.substr(start, i - start + 1), true);
+            // A beta build insists on the signature even before downloading: without it the
+            // install would only fail later, after macOS was shut down for it.
+            if (r.draft || r.version.empty() || r.installer_url.empty() || r.installer_sig_url.empty()) continue;
+            if (!found || compare_versions(r.version, out.version) > 0) { out = r; found = true; }
+        }
+    }
+    return found;
+}
+
+bool update_offered(const ReleaseInfo& release, const std::string& current) {
+    return !release.version.empty() && compare_versions(release.version, current) > 0 && !release.installer_url.empty();
+}
+
 Updater::Updater(std::string wsm_root) : root_(std::move(wsm_root)) {
     st_.current = kWsmVersion;
     st_.enabled = !release_source().empty();
     std::error_code ec;
     st_.automatic = fs::exists(root_ + "\\runtime\\config\\auto-update", ec);
+    st_.beta = fs::exists(root_ + "\\runtime\\config\\update-beta", ec);
     std::ifstream last(root_ + "\\runtime\\config\\update-checked");
     last >> st_.checked_at;
 }
@@ -418,6 +515,7 @@ std::string Updater::state_json() const {
     o << "{\"current\":\"" << jesc(s.current) << "\",\"latest\":\"" << jesc(s.latest) << "\",\"available\":"
       << (s.available ? "true" : "false") << ",\"checking\":" << (s.checking ? "true" : "false")
       << ",\"installing\":" << (s.installing ? "true" : "false") << ",\"automatic\":" << (s.automatic ? "true" : "false")
+      << ",\"beta\":" << (s.beta ? "true" : "false")
       << ",\"winget\":" << (s.winget ? "true" : "false") << ",\"checked_at\":" << s.checked_at
       << ",\"error\":\"" << jesc(s.error) << "\",\"enabled\":" << (s.enabled ? "true" : "false")
       << ",\"source\":\"" << jesc(kReleaseRepo) << "\"}";
@@ -433,6 +531,39 @@ void Updater::set_automatic(bool on) {
     st_.automatic = on;
 }
 
+bool Updater::beta_channel() const {
+    std::lock_guard<std::mutex> l(mu_);
+    return st_.beta;
+}
+
+bool Updater::set_beta_channel(bool on, std::string& error) {
+    std::error_code ec;
+    const std::string dir = root_ + "\\runtime\\config", marker = dir + "\\update-beta";
+    if (on) {
+        fs::create_directories(dir, ec);
+        std::ofstream f(marker);
+        f << "on\n";
+        f.close();
+        if (!f) { error = "Orchard couldn't save the update channel."; return false; }
+    } else if (!fs::remove(marker, ec) && ec) {
+        error = "Orchard couldn't save the update channel.";
+        return false;
+    }
+    std::lock_guard<std::mutex> l(mu_);
+    if (st_.beta == on) return true;
+    st_.beta = on;
+    // What the other channel found doesn't apply here: a beta offered there must not be installed
+    // (automatically or not) after going back to stable. checked_at 0 makes tick() check again
+    // soon even if nobody asks.
+    st_.latest.clear();
+    st_.available = false;
+    st_.installer_url.clear(); st_.installer_size = 0; st_.installer_sha256.clear(); st_.installer_sig_url.clear();
+    st_.winget = false;
+    st_.error.clear();
+    st_.checked_at = 0;
+    return true;
+}
+
 bool Updater::detect_winget() const {
     if (!*kWingetId) return false;
     std::string out;
@@ -445,66 +576,51 @@ void Updater::check_async() {
     if (busy_.exchange(true)) return;
     if (worker_.joinable()) worker_.join();
     { std::lock_guard<std::mutex> l(mu_); st_.checking = true; st_.error.clear(); }
-    worker_ = std::thread([this] { check_now(); busy_ = false; });
+    // A check whose channel was switched while it ran is dropped and made again for the new one.
+    worker_ = std::thread([this] { while (!check_now()) {} busy_ = false; });
 }
 
-void Updater::check_now() {
-    std::string body, error;
-    const bool got = https_get(std::wstring(L"https://") + kHost + L"/repos/" + widen(release_source()) + L"/releases/latest",
-                               &body, L"", 4u << 20, error);
+bool Updater::check_now() {
     UpdateState next;
     {
         std::lock_guard<std::mutex> l(mu_);
         next = st_;
     }
+    const bool beta = next.beta;
+    std::string body, error;
+    // Stable: /releases/latest, which never names a pre-release. Beta: the newest releases, to
+    // choose from (pick_beta_release).
+    const bool got = https_get(std::wstring(L"https://") + kHost + L"/repos/" + widen(release_source()) +
+                                   (beta ? L"/releases?per_page=20" : L"/releases/latest"),
+                               &body, L"", 4u << 20, error);
     next.checking = false;
     next.checked_at = unix_now();
-    std::ofstream(root_ + "\\runtime\\config\\update-checked") << next.checked_at << "\n";
     if (!got) {
         next.error = error;
     } else {
-        std::string tag = json_string_after(body, "tag_name");
-        while (!tag.empty() && (tag[0] == 'v' || tag[0] == 'V')) tag.erase(0, 1);
-        next.latest = tag;
+        ReleaseInfo rel;
+        if (beta) pick_beta_release(body, rel);
+        else rel = parse_release(body);
+        next.latest = rel.version;
         next.error.clear();
-        // The Windows installer asset: Orchard-Setup-<version>.exe.
-        next.installer_url.clear(); next.installer_size = 0; next.installer_sha256.clear(); next.installer_sig_url.clear();
-        for (size_t from = 0;;) {
-            size_t at = 0;
-            const std::string url = json_string_after(body, "browser_download_url", from, &at);
-            if (url.empty()) break;
-            from = at + 1;
-            const std::string name = url.substr(url.find_last_of('/') + 1);
-            if (name.rfind(kInstallerPrefix, 0) != 0 || name.size() < 5 || name.substr(name.size() - 4) != ".exe") continue;
-            if (url.rfind("https://github.com/", 0) != 0) continue;
-            next.installer_url = url;
-            // Fields of the same asset come before browser_download_url.
-            const size_t asset_start = body.rfind("\"url\"", at);
-            const size_t size_at = body.rfind("\"size\":", at);
-            if (size_at != std::string::npos && (asset_start == std::string::npos || size_at > asset_start))
-                next.installer_size = std::strtoull(body.c_str() + size_at + 7, nullptr, 10);
-            size_t digest_at = 0;
-            const std::string digest = json_string_after(body, "digest", asset_start == std::string::npos ? 0 : asset_start, &digest_at);
-            if (digest_at < at && digest.rfind("sha256:", 0) == 0) next.installer_sha256 = digest.substr(7);
-            break;
-        }
-        // Its detached signature, "<installer>.sig" in the same release.
-        if (!next.installer_url.empty())
-            for (size_t from = 0;;) {
-                size_t at = 0;
-                const std::string url = json_string_after(body, "browser_download_url", from, &at);
-                if (url.empty()) break;
-                from = at + 1;
-                if (url == next.installer_url + ".sig" && url.rfind("https://github.com/", 0) == 0) { next.installer_sig_url = url; break; }
-            }
-        next.available = !tag.empty() && compare_versions(tag, next.current) > 0 && !next.installer_url.empty();
+        next.installer_url = rel.installer_url;
+        next.installer_size = rel.installer_size;
+        next.installer_sha256 = rel.installer_sha256;
+        next.installer_sig_url = rel.installer_sig_url;
+        next.available = update_offered(rel, next.current);
         // winget installs what its manifest names, out of reach of these checks: a build that pins
-        // a key or publisher always downloads and checks the installer itself.
+        // a key or publisher always downloads and checks the installer itself. winget's manifest
+        // is a stable release, so the beta channel never goes through it.
         const UpdateTrust trust = update_trust();
-        if (next.available && trust.public_key_b64.empty() && trust.publisher.empty()) next.winget = detect_winget();
+        next.winget = false;
+        if (next.available && !beta && trust.public_key_b64.empty() && trust.publisher.empty()) next.winget = detect_winget();
     }
     std::lock_guard<std::mutex> l(mu_);
+    if (st_.beta != beta) return false;   // set_beta_channel() ran meanwhile: this answer is for the other channel
+    std::ofstream(root_ + "\\runtime\\config\\update-checked") << next.checked_at << "\n";
+    next.automatic = st_.automatic;   // switched in Settings while the check ran
     st_ = next;
+    return true;
 }
 
 void Updater::tick(bool runtime_stopped) {

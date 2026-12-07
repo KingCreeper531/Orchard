@@ -17,6 +17,8 @@
 #include "wsm/drag_out.hpp"
 #include "wsm/share_settings.hpp"
 #include "wsm/runtime_host.hpp"
+#include "wsm/software_metal.hpp"
+#include "wsm/update_snapshot.hpp"
 #include "wsm/window_streamer.hpp"
 #include "wsm/notification_bridge.hpp"
 #include "wsm/app_installer.hpp"
@@ -790,17 +792,54 @@ int main() {
             runtime.ensure_running(e);
         int64_t idle_since = 0;
         int64_t idle_paused_at = 0;   // when the idle rule below paused the runtime
+        int64_t idle_trimmed_at = 0;  // when its memory was last given back to Windows
+        bool idle_trim_helped = false;   // the first trim raised Windows' available memory
+        auto memory_now = [] {
+            MEMORYSTATUSEX ms{}; ms.dwLength = sizeof(ms);
+            GlobalMemoryStatusEx(&ms);
+            return wsm::runtime::IdleMemory{ms.ullTotalPhys, ms.ullAvailPhys, ms.ullTotalPageFile, ms.ullAvailPageFile};
+        };
         for (;;) {
             Sleep(5000);
             auto st = runtime.status().state;
-            // Settings > "Free memory when idle": a pause keeps macOS's memory reserved; on PCs
-            // with little RAM the user can have WSM shut macOS down instead, 10 minutes after it
-            // went idle (an app then opens with a cold start).
-            if (st != wsm::runtime::RtState::Paused) idle_paused_at = 0;
+            // Settings > "Free memory when idle": a pause alone keeps macOS's memory in use. With
+            // the setting on, Windows takes the paused QEMU's memory back 20 s after the pause and
+            // every 5 minutes while it stays paused (EmptyWorkingSet: the pages go to the standby
+            // list and the page file). The next app then resumes macOS rather than booting it;
+            // how fast depends on how much of its memory Windows had to write out (measured on a
+            // 32 GB PC with memory to spare: Console shown 2.8 s after the click, against ~30 s
+            // for a cold boot; on a PC short of RAM, reading pages back from disk takes longer).
+            // QEMU can't save the machine to disk (its Metal device and WHPX block migration), so
+            // this is the fast resume. macOS still shuts down 10 minutes after it went idle when
+            // the trim can't help (no page file, nothing freed) or Windows stays short of memory
+            // (runtime_idle.hpp).
+            if (st != wsm::runtime::RtState::Paused) { idle_paused_at = 0; idle_trimmed_at = 0; idle_trim_helped = false; }
             else if (idle_paused_at && std::filesystem::exists(wsm_root + "\\runtime\\config\\idle-shutdown")) {
                 const int64_t tnow = static_cast<int64_t>(GetTickCount64());
-                if (tnow - idle_paused_at > 7 * 60 * 1000 && !installer.busy() && !provisioner.busy() &&
+                if (tnow - idle_paused_at > 20 * 1000 && (!idle_trimmed_at || tnow - idle_trimmed_at > 5 * 60 * 1000)) {
+                    uint64_t before = 0, after = 0;
+                    const bool first = !idle_trimmed_at;
+                    idle_trimmed_at = tnow;
+                    const auto mem_before = memory_now();
+                    const bool trimmed = runtime.trim_memory(&before, &after);
+                    if (first) {
+                        Sleep(2000);   // Windows moves the pages to its lists in the background
+                        const auto mem_after = memory_now();
+                        idle_trim_helped = trimmed && wsm::runtime::idle_trim_helped(mem_before, mem_after);
+                        std::ofstream(wsm_root + "\\logs\\runtime.log", std::ios::app)
+                            << "Free memory when idle: paused macOS's working set " << before << " MB -> " << after
+                            << " MB; Windows available " << (mem_before.avail_phys >> 20) << " MB -> " << (mem_after.avail_phys >> 20)
+                            << " MB" << (wsm::runtime::idle_has_page_file(mem_after) ? "" : " (no page file)")
+                            << (idle_trim_helped ? "" : "; trimming doesn't help here, shutting down after 10 minutes idle instead") << "\n";
+                    }
+                }
+                const auto mem = memory_now();
+                if (wsm::runtime::idle_should_shut_down(tnow - idle_paused_at, idle_trim_helped, mem) &&
+                    !installer.busy() && !provisioner.busy() &&
                     !std::filesystem::exists(wsm_root + "\\runtime\\config\\setup-running")) {
+                    std::ofstream(wsm_root + "\\logs\\runtime.log", std::ios::app)
+                        << "Free memory when idle: shutting paused macOS down (" << (mem.avail_phys >> 20)
+                        << " MB available, " << (mem.avail_page_file >> 20) << " MB commit left)\n";
                     idle_paused_at = 0;
                     streamer.set_desktop(false);
                     runtime.resume(e);
@@ -1450,6 +1489,55 @@ int main() {
             if (value == "on") { std::filesystem::create_directories(wsm_root + "\\runtime\\config", iec); std::ofstream(marker) << "on\n"; }
             else if (value == "off") std::filesystem::remove(marker, iec);
             resp = value == "on" || value == "off" ? http_response(200, "OK", "{\"ok\":true}") : http_response(400, "Bad Request", "{\"ok\":false}");
+        } else if (method == "GET" && path == "/api/settings/graphics") {
+            // Settings > Graphics: the choice, what vm.toml has macOS on now, and what this PC can do.
+            const auto gpu = wsm::core::probe_primary_gpu();
+            const bool card_ok = gpu.vulkan_supported &&
+                (gpu.vulkan_api_major > 1 || (gpu.vulkan_api_major == 1 && gpu.vulkan_api_minor >= 3));
+            const std::string toml = read_file_text(runtime.vm_dir() + "\\vm.toml");
+            const unsigned host_threads = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+            resp = http_response(200, "OK", std::string("{\"mode\":\"") + wsm::runtime::graphics_mode_name(wsm::runtime::read_graphics_mode(wsm_root)) +
+                "\",\"current\":" + (toml.empty() ? std::string("null") : "\"" + std::string(wsm::runtime::graphics_name(wsm::runtime::toml_graphics(toml))) + "\"") +
+                ",\"card\":\"" + json_escape_str(gpu.name) + "\",\"vulkan\":\"" +
+                (gpu.vulkan_supported ? std::to_string(gpu.vulkan_api_major) + "." + std::to_string(gpu.vulkan_api_minor) : std::string()) +
+                "\",\"card_ok\":" + (card_ok ? "true" : "false") +
+                ",\"software_available\":" + (wsm::runtime::software_metal_available(wsm_root) ? "true" : "false") +
+                ",\"software_refused\":" + (std::filesystem::exists(wsm::runtime::software_metal_refused_file(wsm_root)) ? "true" : "false") +
+                ",\"limit\":" + (std::filesystem::exists(wsm::runtime::software_metal_limit_file(wsm_root)) ? "true" : "false") +
+                ",\"limit_threads\":" + std::to_string(wsm::runtime::software_metal_thread_cap(host_threads)) +
+                ",\"host_threads\":" + std::to_string(host_threads) +
+                ",\"running\":" + (runtime.status().pid ? "true" : "false") + "}");
+        } else if (method == "POST" && path == "/api/settings/graphics") {
+            // Body: auto | card | software | basic. Applies at macOS's next start.
+            wsm::runtime::GraphicsMode m;
+            std::string gerr;
+            if (!wsm::runtime::parse_graphics_mode(extract_http_body(req), m)) gerr = "Unknown graphics mode.";
+            else if (m == wsm::runtime::GraphicsMode::Card) {
+                const auto gpu = wsm::core::probe_primary_gpu();
+                if (!(gpu.vulkan_supported && (gpu.vulkan_api_major > 1 || (gpu.vulkan_api_major == 1 && gpu.vulkan_api_minor >= 3))))
+                    gerr = (gpu.name.empty() ? std::string("This PC's graphics card") : gpu.name) + " doesn't have Vulkan 1.3, which Orchard's graphics on the card need.";
+            } else if (m == wsm::runtime::GraphicsMode::Software && !wsm::runtime::software_metal_available(wsm_root))
+                gerr = "This installation doesn't have the software Metal files. Reinstall Orchard to get them.";
+            if (gerr.empty() && !wsm::runtime::write_graphics_mode(wsm_root, m)) gerr = "Orchard couldn't save the setting.";
+            if (gerr.empty()) {
+                // Choosing software Metal (or Auto) again gives it another try after a refusal.
+                if (m == wsm::runtime::GraphicsMode::Software || m == wsm::runtime::GraphicsMode::Auto) {
+                    std::error_code gec;
+                    std::filesystem::remove(wsm::runtime::software_metal_refused_file(wsm_root), gec);
+                }
+                resp = http_response(200, "OK", std::string("{\"ok\":true,\"restart_needed\":") + (runtime.status().pid ? "true" : "false") + "}");
+            } else {
+                resp = http_response(400, "Bad Request", "{\"ok\":false,\"error\":\"" + json_escape_str(gerr) + "\"}");
+            }
+        } else if (method == "POST" && path == "/api/settings/software-metal-limit") {
+            const std::string value = extract_http_body(req);
+            std::error_code lec;
+            const std::string marker = wsm::runtime::software_metal_limit_file(wsm_root);
+            if (value == "on") { std::filesystem::create_directories(wsm_root + "\\runtime\\config", lec); std::ofstream(marker) << "on\n"; }
+            else if (value == "off") std::filesystem::remove(marker, lec);
+            resp = value == "on" || value == "off"
+                ? http_response(200, "OK", std::string("{\"ok\":true,\"restart_needed\":") + (runtime.status().pid ? "true" : "false") + "}")
+                : http_response(400, "Bad Request", "{\"ok\":false}");
         } else if (method == "GET" && path == "/api/settings/resources") {
             int cpus = 4; uint64_t mib = 5120;
             runtime.resources(cpus, mib);
@@ -1492,6 +1580,45 @@ int main() {
             const std::string value = extract_http_body(req);
             if (value != "on" && value != "off") resp = http_response(400, "Bad Request", "{\"ok\":false}");
             else { updater.set_automatic(value == "on"); resp = http_response(200, "OK", "{\"ok\":true}"); }
+        } else if (method == "POST" && path == "/api/update/channel") {
+            // Settings > Updates > Beta versions: "beta" or "stable"; checks again for the new channel.
+            const std::string value = extract_http_body(req);
+            std::string cerr;
+            if (value != "beta" && value != "stable") resp = http_response(400, "Bad Request", "{\"ok\":false}");
+            else if (!updater.set_beta_channel(value == "beta", cerr))
+                resp = http_response(500, "Internal Server Error", "{\"ok\":false,\"error\":\"" + json_escape_str(cerr) + "\"}");
+            else {
+                if (updater.state().enabled) updater.check_async();
+                resp = http_response(200, "OK", "{\"ok\":true}");
+            }
+        } else if (method == "GET" && path == "/api/update/restore-point") {
+            // The restore point taken at the first start after the last Orchard update, if any.
+            const auto snap = wsm::runtime::update_snapshot_info(wsm_root);
+            resp = http_response(200, "OK", std::string("{\"exists\":") + (snap.exists ? "true" : "false") +
+                ",\"from_version\":\"" + json_escape_str(snap.from_version) + "\",\"to_version\":\"" + json_escape_str(snap.to_version) +
+                "\",\"created_unix\":" + std::to_string(snap.created_unix) + "}");
+        } else if (method == "POST" && (path == "/api/update/restore-point/restore" || path == "/api/update/restore-point/remove")) {
+            // Restore puts macOS's disk and settings back as they were before the update (everything
+            // done in macOS since is lost; Orchard itself stays at its version). Remove frees the
+            // space it holds. Both need macOS shut down, which this does first.
+            const bool restore = path == "/api/update/restore-point/restore";
+            std::string rerr;
+            if (provisioner.busy() || installer.busy()) rerr = "Wait until setup or the app installation has finished.";
+            if (rerr.empty() && runtime.status().pid) {
+                streamer.set_desktop(false);
+                if (streamer.watching()) streamer.quick("sudo shutdown -h now", nullptr, 5000);
+                if (!runtime.shutdown(rerr) && rerr.empty()) rerr = "macOS didn't shut down.";
+            }
+            if (rerr.empty()) {
+                const bool ok = restore ? wsm::runtime::restore_update_snapshot(wsm_root, rerr)
+                                        : wsm::runtime::remove_update_snapshot(wsm_root, rerr);
+                std::ofstream(wsm_root + "\\logs\\runtime.log", std::ios::app)
+                    << "Settings > Updates: restore point " << (restore ? "restored" : "removed") << (ok ? "" : " failed: " + rerr) << "\n";
+                if (ok) rerr.clear();
+                else if (rerr.empty()) rerr = "It didn't work.";
+            }
+            resp = rerr.empty() ? http_response(200, "OK", "{\"ok\":true}")
+                                : http_response(409, "Conflict", "{\"ok\":false,\"error\":\"" + json_escape_str(rerr) + "\"}");
         } else if (method == "POST" && path == "/api/update/install") {
             // The installer replaces WSM's programs only while macOS is stopped: shut it down
             // the same way Settings > Shut down does, then hand over to the installer.

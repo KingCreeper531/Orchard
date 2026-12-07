@@ -550,7 +550,7 @@ function setSettings(open) {
   $("settings").setAttribute("aria-hidden", String(!open));
   $("scrim").hidden = !open;
   requestAnimationFrame(() => $("scrim").classList.toggle("show", open));
-  if (open) { $("close-settings").focus(); refreshAutoStart(); refreshUsbDevices(); refreshResources(); refreshUpdate(); refreshIdleShutdown(); refreshUiScale(); refreshShare(); }
+  if (open) { $("close-settings").focus(); refreshAutoStart(); refreshUsbDevices(); refreshResources(); refreshUpdate(); refreshIdleShutdown(); refreshGraphics(); refreshRestorePoint(); refreshUiScale(); refreshShare(); }
   else {
     $("runtime-password").value = ""; $("runtime-password").type = "password";
     $("show-runtime-password").textContent = "Show";
@@ -637,10 +637,11 @@ async function refreshUpdate() {
   $("update-current").textContent = u.current || "";
   const b = $("update-action"), note = $("update-note");
   const auto = $("update-auto"); auto.setAttribute("aria-pressed", String(!!u.automatic)); auto.textContent = u.automatic ? "On" : "Off";
+  const beta = $("update-beta"); beta.setAttribute("aria-pressed", String(!!u.beta)); beta.textContent = u.beta ? "On" : "Off";
   b.disabled = !!(u.checking || u.installing);
   // A build with no release source (this fork's dev builds): nothing to check or install.
   const off = u.enabled === false;
-  b.hidden = off; $("update-auto-row").hidden = off;
+  b.hidden = off; $("update-auto-row").hidden = off; $("update-beta-row").hidden = off;
   if (off) { note.textContent = "Updates are off in this development build. Install new versions of this fork yourself."; clearTimeout(updatePoll); return; }
   if (u.installing) { note.textContent = `Installing Orchard ${u.latest}… Orchard closes and opens again.`; b.textContent = "Updating"; }
   else if (u.checking) { note.textContent = "Checking for updates…"; b.textContent = "Checking"; }
@@ -662,6 +663,52 @@ $("update-action").onclick = async () => {
     await api("/api/update/check", { method: "POST" });
   }
   refreshUpdate();
+};
+$("update-beta").onclick = async () => {
+  const b = $("update-beta"); const on = b.getAttribute("aria-pressed") !== "true";
+  if (on && !confirm("Get beta versions of Orchard? They are test versions and can have problems. macOS keeps a restore point from before each update for 14 days.")) return;
+  b.disabled = true;
+  try {
+    const r = await api("/api/update/channel", { method: "POST", body: on ? "beta" : "stable" });
+    if (!r.ok) toast(r.error || "Couldn't change the update channel.", "bad");
+  } catch { toast("Couldn't change the update channel.", "bad"); }
+  b.disabled = false;
+  refreshUpdate();
+};
+
+// Settings > Updates > Restore point: taken at macOS's first start after an Orchard update.
+async function refreshRestorePoint() {
+  let r;
+  try { r = await api("/api/update/restore-point"); } catch { return; }
+  $("restore-point-row").hidden = !r.exists;
+  if (!r.exists) return;
+  const when = new Date(r.created_unix * 1000).toLocaleString();
+  $("restore-point-note").textContent = `macOS as it was on ${when}, before Orchard ${r.to_version} first started it (from ${r.from_version}). ` +
+    "Restoring discards everything done in macOS since. Orchard itself stays at its version. Kept for 14 days; it takes disk space as macOS changes.";
+  refreshRestorePoint.when = when;
+}
+$("restore-point-restore").onclick = async () => {
+  if (!confirm(`Restore macOS to ${refreshRestorePoint.when}? macOS shuts down first. Files, apps and settings changed in macOS since then are lost. This can't be undone.`)) return;
+  const b = $("restore-point-restore"); b.disabled = true; $("restore-point-remove").disabled = true;
+  toast("Restoring macOS… this can take a minute.");
+  try {
+    const r = await api("/api/update/restore-point/restore", { method: "POST" });
+    if (!r.ok) toast(r.error || "macOS couldn't be restored.", "bad");
+    else toast("macOS was restored. It starts with the next Mac app you open.");
+  } catch { toast("macOS couldn't be restored.", "bad"); }
+  b.disabled = false; $("restore-point-remove").disabled = false;
+  refreshRestorePoint();
+};
+$("restore-point-remove").onclick = async () => {
+  if (!confirm("Remove the restore point? macOS shuts down first. You can't go back to it afterwards.")) return;
+  const b = $("restore-point-remove"); b.disabled = true;
+  try {
+    const r = await api("/api/update/restore-point/remove", { method: "POST" });
+    if (!r.ok) toast(r.error || "The restore point couldn't be removed.", "bad");
+    else toast("Restore point removed.");
+  } catch { toast("The restore point couldn't be removed.", "bad"); }
+  b.disabled = false;
+  refreshRestorePoint();
 };
 $("update-auto").onclick = async () => {
   const on = $("update-auto").getAttribute("aria-pressed") !== "true";
@@ -694,7 +741,7 @@ async function refreshIdleShutdown() {
   const b = $("idle-shutdown-toggle");
   b.setAttribute("aria-pressed", String(!!r.enabled)); b.textContent = r.enabled ? "On" : "Off";
   if (r.host_mib && r.host_mib <= 16 * 1024 && !r.enabled)
-    $("idle-shutdown-note").textContent = "Recommended on this PC: shut macOS down 10 minutes after the last Mac app closes, instead of pausing it. Gives its memory back to Windows; the next app takes longer to open.";
+    $("idle-shutdown-note").textContent = "Recommended on this PC: when macOS pauses after the last Mac app closes, give its memory back to Windows. The next app wakes macOS instead of starting it again, usually much faster. If that can't help on this PC, macOS shuts down after 10 minutes instead.";
 }
 $("idle-shutdown-toggle").onclick = async () => {
   const b = $("idle-shutdown-toggle"); const on = b.getAttribute("aria-pressed") !== "true";
@@ -705,6 +752,53 @@ $("idle-shutdown-toggle").onclick = async () => {
   } catch { toast("Couldn't change the setting.", "bad"); }
   b.disabled = false;
   refreshIdleShutdown();
+};
+
+// Settings > Graphics: where macOS's graphics run, and software Metal's processor limit.
+const GRAPHICS_NAMES = { card: "the graphics card", software: "software Metal (on the processor)", basic: "basic graphics (no Metal)" };
+async function refreshGraphics() {
+  let r;
+  try { r = await api("/api/settings/graphics"); } catch { return; }
+  if (!r || r.mode === undefined) return;
+  $("graphics-row").hidden = r.current === null;
+  const sel = $("graphics-select");
+  sel.value = r.mode;
+  sel.querySelector('option[value="card"]').disabled = !r.card_ok;
+  sel.querySelector('option[value="software"]').disabled = !r.software_available;
+  const card = r.card ? `${r.card}${r.vulkan ? ` (Vulkan ${r.vulkan})` : ""}` : "This PC's graphics card";
+  let note = r.current ? `macOS uses ${GRAPHICS_NAMES[r.current]}.` : "";
+  if (!r.card_ok) note += ` ${card} is below the Vulkan 1.3 that Orchard's graphics on the card need.`;
+  if (r.software_refused) note += " Software Metal was refused on this PC, so macOS fell back to basic graphics. Choose Software Metal to try it again.";
+  const wanted = r.mode === "auto" ? null : r.mode;
+  if (wanted && wanted !== r.current) note += ` Changes to ${GRAPHICS_NAMES[wanted]} at macOS's next start.`;
+  $("graphics-note").textContent = note.trim();
+  const showLimit = r.current === "software" || r.mode === "software" || (r.mode === "auto" && !r.card_ok && r.software_available && !r.software_refused);
+  $("sm-limit-row").hidden = !showLimit || r.current === null;
+  const b = $("sm-limit-toggle");
+  b.setAttribute("aria-pressed", String(!!r.limit)); b.textContent = r.limit ? "On" : "Off";
+  $("sm-limit-note").textContent = `Software Metal draws on ${r.limit_threads} of the processor's ${r.host_threads} threads, so Windows stays responsive. Mac graphics get slower. Applies at macOS's next start.`;
+}
+$("graphics-select").onchange = async () => {
+  const sel = $("graphics-select");
+  sel.disabled = true;
+  try {
+    const r = await api("/api/settings/graphics", { method: "POST", body: sel.value });
+    if (!r.ok) toast(r.error || "Couldn't change the graphics.", "bad");
+    else if (r.restart_needed) toast("Saved. It applies the next time macOS starts (Shut down, then open a Mac app).");
+  } catch { toast("Couldn't change the graphics.", "bad"); }
+  sel.disabled = false;
+  refreshGraphics();
+};
+$("sm-limit-toggle").onclick = async () => {
+  const b = $("sm-limit-toggle"); const on = b.getAttribute("aria-pressed") !== "true";
+  b.disabled = true;
+  try {
+    const r = await api("/api/settings/software-metal-limit", { method: "POST", body: on ? "on" : "off" });
+    if (!r.ok) toast("Couldn't change the setting.", "bad");
+    else if (r.restart_needed) toast("Saved. It applies the next time macOS starts.");
+  } catch { toast("Couldn't change the setting.", "bad"); }
+  b.disabled = false;
+  refreshGraphics();
 };
 
 async function refreshAutoStart() {

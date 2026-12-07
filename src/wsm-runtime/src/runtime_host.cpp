@@ -7,12 +7,15 @@
 #include "wsm/ssh_port.hpp"
 #include "wsm/software_metal.hpp"
 #include "wsm/host_probe.hpp"
+#include "wsm/update_snapshot.hpp"
+#include "wsm/version.hpp"
 
 #include <windows.h>
 #include <psapi.h>
 
 #include <chrono>
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -165,6 +168,7 @@ bool RuntimeHost::ensure_running(std::string& err, uint64_t* took_ms) {
         fs::rename(vm_dir_ + "\\qemu.pid", vm_dir_ + "\\qemu.pid.stale-" + std::to_string(GetTickCount64()), ec);
         if (ec) { err = "Orchard couldn't preserve the stale runtime process record."; return false; }
     }
+    keep_update_snapshot();   // before apply_profile: the restore point is how the last version left it
     apply_profile();
     ensure_free_ssh_port();
     std::string out;
@@ -217,30 +221,103 @@ void RuntimeHost::ensure_free_ssh_port() {
 //    to reims-vgpu on lavapipe, where this install has the files: macOS gains Metal.
 //  - lavapipe at another install's path is pointed at this one's.
 //  - lavapipe on a PC whose card now has Vulkan 1.3 goes back to the card.
+//  - Settings > Graphics (graphics-mode) can ask for the card, software Metal or basic graphics;
+//    a choice this PC can't do is treated as Auto. "Leave room for Windows" caps lavapipe's threads.
 bool RuntimeHost::apply_graphics(const std::string& toml) {
     auto note = [this](const std::string& m) { std::ofstream(root_ + "\\logs\\runtime.log", std::ios::app) << m << "\n"; };
-    const bool svga = toml.find("graphics = \"vmware-svga\"") != std::string::npos;
-    const bool lvp = toml_uses_software_metal(toml);
-    if (svga && !std::filesystem::exists(root_ + "\\runtime\\config\\software-metal-refused") && software_metal_available(root_)) {
-        const int rc = reims("set " + vm_ + " --graphics reims-vgpu" + software_metal_set_args(root_));
-        note("Compatibility graphics -> software Metal (lavapipe): reims-ctl set -> " + std::to_string(rc));
+    const GraphicsMode mode = read_graphics_mode(root_);
+    const Graphics current = toml_graphics(toml);
+    const bool software_ok = software_metal_available(root_);
+    const bool refused = std::filesystem::exists(software_metal_refused_file(root_));
+    // The card is probed only when the answer matters: Auto on the card stays on it.
+    std::string card_name;
+    bool card_ok = false;
+    if (mode != GraphicsMode::Auto || current != Graphics::Card) {
+        const auto gpu = wsm::core::probe_primary_gpu();
+        card_name = gpu.name;
+        card_ok = gpu.vulkan_supported &&
+            (gpu.vulkan_api_major > 1 || (gpu.vulkan_api_major == 1 && gpu.vulkan_api_minor >= 3));
+    }
+    const Graphics want = wanted_graphics(mode, current, card_ok, software_ok, refused);
+    const std::string why = std::string(" (Settings > Graphics: ") + graphics_mode_name(mode) + ")";
+    if (want != current) {
+        std::string args;
+        if (want == Graphics::Basic) args = " --graphics vmware-svga" + software_metal_clear_args();
+        else if (want == Graphics::Card) args = (current == Graphics::Basic ? " --graphics reims-vgpu" : "") + software_metal_clear_args();
+        else args = (current == Graphics::Basic ? " --graphics reims-vgpu" : "") + software_metal_set_args(root_);
+        if (want == Graphics::Software && std::filesystem::exists(software_metal_limit_file(root_)))
+            args += " --env LP_NUM_THREADS=" + std::to_string(software_metal_thread_cap(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)));
+        const int rc = reims("set " + vm_ + args);
+        note(std::string("Graphics ") + graphics_name(current) + " -> " + graphics_name(want) + why +
+             (card_name.empty() ? "" : "; card: " + card_name + (card_ok ? " (Vulkan 1.3)" : " (below Vulkan 1.3)")) +
+             ": reims-ctl set -> " + std::to_string(rc));
         return true;
     }
-    if (!lvp) return false;
-    const auto gpu = wsm::core::probe_primary_gpu();
-    const bool card_ok = gpu.vulkan_supported &&
-        (gpu.vulkan_api_major > 1 || (gpu.vulkan_api_major == 1 && gpu.vulkan_api_minor >= 3));
-    if (card_ok) {
-        const int rc = reims("set " + vm_ + software_metal_clear_args());
-        note(gpu.name + " has Vulkan 1.3: software Metal off, macOS uses the graphics card: reims-ctl set -> " + std::to_string(rc));
-        return true;
+    if (want != Graphics::Software) return false;
+    std::string args;
+    if (!toml_uses_software_metal_at(toml, root_) && software_ok) args += software_metal_set_args(root_);
+    // The processor limit, kept in step with Settings.
+    const std::string threads = std::filesystem::exists(software_metal_limit_file(root_))
+        ? std::to_string(software_metal_thread_cap(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS))) : std::string();
+    if (toml_env_value(toml, "LP_NUM_THREADS") != threads) args += " --env LP_NUM_THREADS=" + threads;
+    if (args.empty()) return false;
+    const int rc = reims("set " + vm_ + args);
+    note("software Metal settings (this installation's files, processor limit " + (threads.empty() ? std::string("off") : threads) +
+         "): reims-ctl set -> " + std::to_string(rc));
+    return true;
+}
+
+// Settings > Updates > Restore point. At the first boot after Orchard's version changed (the
+// installer only runs while macOS is stopped), a qcow2 snapshot of macOS's disk plus its vm.toml
+// and firmware files is taken before the new version touches anything (update_snapshot.hpp).
+// It costs disk space as macOS changes, so it goes after 14 days. Called with mu_ held, runtime off.
+void RuntimeHost::keep_update_snapshot() {
+    namespace fs = std::filesystem;
+    auto note = [this](const std::string& m) { std::ofstream(root_ + "\\logs\\runtime.log", std::ios::app) << m << "\n"; };
+    if (!fs::exists(root_ + "\\runtime\\config\\runtime-ready.json") || fs::exists(root_ + "\\runtime\\config\\setup-running")) return;
+    const std::string mark = root_ + "\\runtime\\config\\last-run-version";
+    std::string last;
+    { std::ifstream f(mark); std::getline(f, last); }
+    while (!last.empty() && (last.back() == '\r' || last.back() == ' ')) last.pop_back();
+    const std::string now = wsm::kWsmVersion;
+    if (last != now) {
+        // No mark: an installation from before 0.3.2, which wrote none; it was some earlier version.
+        std::string err;
+        const bool ok = create_update_snapshot(root_, last.empty() ? "an earlier version" : last, now, err);
+        note(std::string("Restore point before Orchard ") + now + (ok ? " taken" : " not taken: " + err));
+        std::ofstream(mark, std::ios::trunc) << now << "\n";   // once, taken or not
+        return;
     }
-    if (!toml_uses_software_metal_at(toml, root_) && software_metal_available(root_)) {
-        const int rc = reims("set " + vm_ + software_metal_set_args(root_));
-        note("software Metal pointed at this installation's files: reims-ctl set -> " + std::to_string(rc));
-        return true;
+    // Older than 14 days: removed. Read from its own file first, so a normal boot runs no qemu-img.
+    std::ifstream meta(vm_dir_ + "\\pre-update\\snapshot.json");
+    if (!meta) return;
+    const std::string text{std::istreambuf_iterator<char>(meta), std::istreambuf_iterator<char>()};
+    meta.close();
+    const size_t at = text.find("\"created_unix\":");
+    const long long created = at == std::string::npos ? 0 : std::atoll(text.c_str() + at + 15);
+    if (created > 0 && std::time(nullptr) - created > 14LL * 24 * 3600) {
+        std::string err;
+        const bool ok = remove_update_snapshot(root_, err);
+        note(std::string("Restore point from before the last update is 14 days old: ") + (ok ? "removed" : "not removed: " + err));
     }
-    return false;
+}
+
+bool RuntimeHost::trim_memory(uint64_t* before_mb, uint64_t* after_mb) {
+    std::lock_guard<std::mutex> l(mu_);
+    std::string r;
+    // Only a paused runtime: a running one would page its memory straight back in.
+    if (!qmp("{\"execute\":\"query-status\"}", r, 2000) || r.find("\"paused\"") == std::string::npos ||
+        r.find("\"running\": true") != std::string::npos || r.find("\"running\":true") != std::string::npos) return false;
+    const uint32_t p = pid();   // verified to be this install's QEMU
+    if (!p) return false;
+    HANDLE h = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION, FALSE, p);
+    if (!h) return false;
+    PROCESS_MEMORY_COUNTERS pmc{};
+    if (before_mb && GetProcessMemoryInfo(h, &pmc, sizeof(pmc))) *before_mb = pmc.WorkingSetSize >> 20;
+    const bool ok = EmptyWorkingSet(h) != 0;
+    if (after_mb && GetProcessMemoryInfo(h, &pmc, sizeof(pmc))) *after_mb = pmc.WorkingSetSize >> 20;
+    CloseHandle(h);
+    return ok;
 }
 
 // The Metal translator refused lavapipe at start (an old Vulkan loader that skips the layer, say):
@@ -253,7 +330,10 @@ bool RuntimeHost::fall_back_to_svga(const std::string& start_output) {
     }
     if (!toml_uses_software_metal(toml) || !metal_device_refused(start_output)) return false;
     // Remembered, so later starts don't move it back onto lavapipe (each move rebuilds OpenCore).
-    std::ofstream(root_ + "\\runtime\\config\\software-metal-refused") << start_output.substr(0, 400) << "\n";
+    std::ofstream(software_metal_refused_file(root_)) << start_output.substr(0, 400) << "\n";
+    // A Settings choice of software Metal goes back to Auto, which the marker keeps on basic
+    // graphics; else every start would try lavapipe again. Settings shows it was refused.
+    if (read_graphics_mode(root_) == GraphicsMode::Software) write_graphics_mode(root_, GraphicsMode::Auto);
     const int rc = reims("set " + vm_ + " --graphics vmware-svga" + software_metal_clear_args());
     std::ofstream(root_ + "\\logs\\runtime.log", std::ios::app)
         << "The Metal translator refused the software driver; compatibility graphics (VMware SVGA) instead: reims-ctl set -> " << rc << "\n";
@@ -339,6 +419,13 @@ bool RuntimeHost::compact(std::string& err, uint64_t* before_bytes, uint64_t* af
     namespace fs = std::filesystem;
     std::lock_guard<std::mutex> l(mu_);
     if (pid()) { err = "The runtime must be stopped first."; return false; }
+    // Compacting drops qcow2's internal snapshots, and one would keep its old blocks allocated:
+    // the restore point from before the last update goes first (Settings says so).
+    {
+        std::string serr;
+        if (!remove_update_snapshot(root_, serr))
+            std::ofstream(root_ + "\\logs\\runtime.log", std::ios::app) << "Restore point not removed before compacting: " << serr << "\n";
+    }
     const std::string bin = root_ + "\\runtime\\reims-ctl\\qemu\\current\\bin\\qemu-img.exe";
     const std::string disk = vm_dir_ + "\\disk.qcow2", tmp = vm_dir_ + "\\disk.compact.qcow2", old = vm_dir_ + "\\disk.old.qcow2";
     std::error_code ec;

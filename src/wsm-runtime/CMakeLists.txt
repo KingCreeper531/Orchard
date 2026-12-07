@@ -19,6 +19,7 @@ add_library(wsm-appman STATIC
     src/webdav_server.cpp
     src/share_settings.cpp
     src/updater.cpp
+    src/update_snapshot.cpp
 )
 target_include_directories(wsm-appman PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"

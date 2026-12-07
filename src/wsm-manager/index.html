@@ -111,8 +111,21 @@
             </select>
           </div>
           <div class="row">
-            <div><div class="row-title">Free memory when idle</div><div class="row-sub" id="idle-shutdown-note">Shut macOS down 10 minutes after the last Mac app closes, instead of pausing it. Gives its memory back to Windows; the next app takes longer to open.</div></div>
+            <div><div class="row-title">Free memory when idle</div><div class="row-sub" id="idle-shutdown-note">When macOS pauses after the last Mac app closes, give its memory back to Windows. The next app wakes macOS instead of starting it again, usually much faster. If that can't help on this PC, macOS shuts down after 10 minutes instead.</div></div>
             <button class="btn" id="idle-shutdown-toggle" type="button" aria-pressed="false">Off</button>
+          </div>
+          <div class="row" id="graphics-row" hidden>
+            <div><div class="row-title">Graphics</div><div class="row-sub" id="graphics-note">—</div></div>
+            <select id="graphics-select" aria-label="Graphics for macOS">
+              <option value="auto">Automatic</option>
+              <option value="card">Graphics card</option>
+              <option value="software">Software Metal</option>
+              <option value="basic">Basic (no Metal)</option>
+            </select>
+          </div>
+          <div class="row" id="sm-limit-row" hidden>
+            <div><div class="row-title">Leave room for Windows</div><div class="row-sub" id="sm-limit-note">Software Metal draws on half of the processor's threads, so Windows stays responsive. Mac graphics get slower.</div></div>
+            <button class="btn" id="sm-limit-toggle" type="button" aria-pressed="false">Off</button>
           </div>
           <div class="row">
             <div>
@@ -129,7 +142,7 @@
               <div class="row-title">Storage</div>
               <div class="row-sub" id="storage-note">—</div>
             </div>
-            <button class="btn" id="free-space" title="Gives unused space inside macOS back to Windows. Runs the next time no Mac app is open.">Free up space</button>
+            <button class="btn" id="free-space" title="Gives unused space inside macOS back to Windows. Runs the next time no Mac app is open. Removes the restore point from before the last update.">Free up space</button>
           </div>
           <div class="row">
             <div>
@@ -227,6 +240,20 @@
               <div class="row-sub">Only while macOS is shut down. Your runtime, apps and settings are kept.</div>
             </div>
             <button class="btn" id="update-auto" type="button" aria-pressed="false">Off</button>
+          </div>
+          <div class="row" id="update-beta-row">
+            <div>
+              <div class="row-title">Beta versions</div>
+              <div class="row-sub">Get test versions of Orchard before they are released. They can have problems. Turning this off waits for the next stable version; it never installs an older one.</div>
+            </div>
+            <button class="btn" id="update-beta" type="button" aria-pressed="false">Off</button>
+          </div>
+          <div class="row" id="restore-point-row" hidden>
+            <div>
+              <div class="row-title">Restore point</div>
+              <div class="row-sub" id="restore-point-note">—</div>
+            </div>
+            <div><button class="btn" id="restore-point-restore" type="button">Restore</button> <button class="btn" id="restore-point-remove" type="button">Remove</button></div>
           </div>
         </div>
       </section>

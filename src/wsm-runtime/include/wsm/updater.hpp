@@ -28,7 +28,37 @@ namespace wsm::runtime {
 
 // -1, 0 or 1 like strcmp, for dotted versions such as "0.2.4" or "v0.10.1" (non-digits ignored).
 // A pre-release ("0.2.7-dev", "0.3.0-beta") is older than the same version without one.
+// Pre-releases of one version with the same label are ordered by their number ("0.3.2-beta1" <
+// "0.3.2-beta3"), so a beta tester is offered the next beta; different labels ("dev", "rc1")
+// stay equal.
 int compare_versions(const std::string& a, const std::string& b);
+
+// ---- update channels
+//
+// Stable (the default) reads GitHub's /releases/latest, which never names a pre-release. Beta
+// (opted into in Settings, kept as runtime\config\update-beta) reads the newest releases and takes
+// the highest version among them, pre-release or not, so a beta tester still gets 0.3.2 once it is
+// newer than 0.3.2-beta3. Either way an update is only offered when it is newer than what is
+// installed, so going back from beta to stable never installs an older version.
+
+// One release's installer, as read from GitHub's release JSON.
+struct ReleaseInfo {
+    std::string version;            // the tag without a leading "v"
+    std::string installer_url;      // its Orchard-Setup-*.exe, empty when it has none
+    uint64_t installer_size = 0;
+    std::string installer_sha256;   // lowercase hex, empty when GitHub has none
+    std::string installer_sig_url;  // its "<installer>.sig" asset, empty when the release has none
+    bool draft = false;
+};
+// The fields of one release object (the answer of /releases/latest, or one entry of /releases).
+// `exact_installer`: the installer must be named Orchard-Setup-<version>.exe; otherwise the first
+// Orchard-Setup-*.exe counts, as the stable channel has always done.
+ReleaseInfo parse_release(const std::string& release_json, bool exact_installer = false);
+// The beta channel's pick from a /releases answer: the highest version that is not a draft and has
+// both Orchard-Setup-<version>.exe and its .sig. False when no release qualifies.
+bool pick_beta_release(const std::string& releases_json, ReleaseInfo& out);
+// Whether `release` is an update for a build at `current`: strictly newer and with an installer.
+bool update_offered(const ReleaseInfo& release, const std::string& current);
 
 // ---- update signatures
 //
@@ -75,7 +105,8 @@ struct UpdateState {
     bool checking = false;
     bool installing = false;
     bool automatic = false;      // install by itself when an update is found and macOS is stopped
-    bool winget = false;         // this installation is managed by winget
+    bool beta = false;           // beta channel: pre-releases count too (see "update channels")
+    bool winget = false;        // this installation is managed by winget
     std::string error;
     int64_t checked_at = 0;      // seconds since 1970, 0 = never
 };
@@ -89,6 +120,10 @@ public:
     std::string state_json() const;
     void check_async();                       // no-op while a check runs
     void set_automatic(bool on);
+    bool beta_channel() const;
+    // Switches channel and forgets what the other channel found, so an update offered there is
+    // never installed from here. Doesn't check by itself (the caller follows with check_async()).
+    bool set_beta_channel(bool on, std::string& error);
     // Starts the update in a process of its own (it outlives wsmd, which the installer closes).
     // The runtime must already be stopped.
     bool install(std::string& error);
@@ -97,7 +132,7 @@ public:
     void tick(bool runtime_stopped);
 
 private:
-    void check_now();
+    bool check_now();   // false when the channel changed meanwhile and the answer was dropped
     bool detect_winget() const;
 
     std::string root_;

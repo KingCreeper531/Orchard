@@ -1,4 +1,6 @@
-; Build with ISCC /DStageDir="..." /DMyAppVersion="0.2.7-dev" WSM-Setup.iss
+; Orchard, built from WSM (github.com/mxhm11cr/WSM, Apache License 2.0). Same AppId and folder as WSM, so it
+; replaces (upgrades) an installed WSM and keeps its macOS runtime, apps and settings.
+; Build with ISCC /DStageDir="..." /DMyAppVersion="0.2.7-dev" wsm-setup.iss
 #ifndef MyAppVersion
   #define MyAppVersion "0.2.7-dev"
 #endif
@@ -13,17 +15,20 @@
   #define StageDir SourcePath + "..\dist\WSM-" + MyAppVersion + "-win64"
 #endif
 #ifndef OutputName
-  #define OutputName "WSM-Setup-" + MyAppVersion
+  #define OutputName "Orchard-Setup-" + MyAppVersion
 #endif
 
 [Setup]
 AppId={#AppIdValue}
-AppName=WSM
+AppName=Orchard
+AppVerName=Orchard {#MyAppVersion}
+VersionInfoDescription=Orchard Setup
+VersionInfoProductName=Orchard
 AppVersion={#MyAppVersion}
 VersionInfoVersion={#MyFileVersion}
-AppPublisher=mxhm11cr
+AppPublisher=Orchard (based on WSM by mxhm11cr)
 DefaultDirName={localappdata}\Programs\WSM
-DefaultGroupName=WSM
+DefaultGroupName=Orchard
 UsePreviousAppDir=yes
 DisableProgramGroupPage=yes
 DisableReadyPage=no
@@ -47,11 +52,15 @@ Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs c
 #ifndef UpgradeSmokeTest
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
+[InstallDelete]
+; WSM's own shortcuts: Orchard's replace them.
+Type: files; Name: "{autoprograms}\WSM.lnk"
+Type: files; Name: "{autodesktop}\WSM.lnk"
 [Icons]
-Name: "{autoprograms}\WSM"; Filename: "{app}\bin\WsmManager.exe"; WorkingDir: "{app}\bin"
-Name: "{autodesktop}\WSM"; Filename: "{app}\bin\WsmManager.exe"; WorkingDir: "{app}\bin"; Tasks: desktopicon
+Name: "{autoprograms}\Orchard"; Filename: "{app}\bin\WsmManager.exe"; WorkingDir: "{app}\bin"
+Name: "{autodesktop}\Orchard"; Filename: "{app}\bin\WsmManager.exe"; WorkingDir: "{app}\bin"; Tasks: desktopicon
 [Run]
-Filename: "{app}\bin\WsmManager.exe"; Description: "Launch WSM"; Flags: nowait postinstall skipifsilent unchecked
+Filename: "{app}\bin\WsmManager.exe"; Description: "Open Orchard"; Flags: nowait postinstall skipifsilent unchecked
 #endif
 
 [Code]
@@ -92,7 +101,7 @@ begin
   if CurPageID <> wpReady then exit;
   if (RegisteredDirectory <> '') and
      (NormalPath(RegisteredDirectory) <> NormalPath(ExpandConstant('{app}'))) then begin
-    SuppressibleMsgBox('WSM is already installed at ' + RegisteredDirectory + '.' + #13#10 +
+    SuppressibleMsgBox('Orchard (or WSM) is already installed at ' + RegisteredDirectory + '.' + #13#10 +
       'Update that installation to keep using its macOS runtime and avoid running conflicting copies.',
       mbError, MB_OK, IDOK);
     Result := False;
@@ -102,10 +111,10 @@ begin
     if WizardSilent then
       Result := ExpandConstant('{param:UPGRADE|0}') = '1'
     else
-      Result := MsgBox('An existing WSM installation was found.' + #13#10#13#10 +
+      Result := MsgBox('An existing installation of Orchard or WSM was found.' + #13#10#13#10 +
         'Update or repair it by replacing its program files?' + #13#10#13#10 +
         'Your macOS runtime, installed Mac apps, passwords and settings will be kept.' + #13#10 +
-        'WSM Manager and its background service will close during the update. Stop the macOS runtime in WSM Settings first.',
+        'Orchard and its background service will close during the update. Stop the macOS runtime in Settings first.',
         mbConfirmation, MB_YESNO or MB_DEFBUTTON1) = IDYES;
     if Result then ConfirmedDirectory := NormalPath(ExpandConstant('{app}'));
   end;
@@ -201,15 +210,15 @@ begin
     exit;
   end;
   if RuntimeRunning then begin
-    Result := 'The macOS runtime or its installation is still running. Save your Mac documents, stop macOS in WSM Settings and close setup, then try again. Nothing has been replaced.';
+    Result := 'The macOS runtime or its installation is still running. Save your Mac documents, stop macOS in Orchard Settings and close setup, then try again. Nothing has been replaced.';
     exit;
   end;
   if not CloseInstalledPrograms then begin
-    Result := 'Close WSM Manager and its background service, then try again. Nothing has been replaced.';
+    Result := 'Close Orchard and its background service, then try again. Nothing has been replaced.';
     exit;
   end;
   if not ProgramsClosed then
-    Result := 'WSM is still closing. Please try again in a moment. Nothing has been replaced.';
+    Result := 'Orchard is still closing. Please try again in a moment. Nothing has been replaced.';
 end;
 
 function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo,
@@ -217,7 +226,7 @@ function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoType
 begin
   Result := MemoDirInfo;
   if ExistingInstallation then
-    Result := 'Update/repair existing WSM program files.' + NewLine +
+    Result := 'Update/repair the existing program files (Orchard replaces WSM).' + NewLine +
       'Keep the macOS runtime, Mac apps and settings.' + NewLine + NewLine + Result;
   Result := Result + NewLine + MemoGroupInfo + NewLine + MemoTasksInfo;
 end;
@@ -244,8 +253,8 @@ begin
   Result := False;
   // Stopping QEMU is a power cut for macOS: a silent uninstall does it, otherwise only when asked.
   if RuntimeRunning and not UninstallSilent then
-    if MsgBox('macOS is still running from this WSM installation.' + #13#10#13#10 +
-      'Best: select No, save your work in Mac apps, shut macOS down in WSM, then uninstall again.' + #13#10#13#10 +
+    if MsgBox('macOS is still running from this Orchard installation.' + #13#10#13#10 +
+      'Best: select No, save your work in Mac apps, shut macOS down in Orchard, then uninstall again.' + #13#10#13#10 +
       'Stop macOS now and continue? Unsaved work in Mac apps is lost.',
       mbConfirmation, MB_YESNO or MB_DEFBUTTON2) <> IDYES then exit;
   // Silent uninstalls (winget) keep the data unless /REMOVEDATA is given.
@@ -253,13 +262,13 @@ begin
     RemoveAllData := UninstallParam('/REMOVEDATA')
   else begin
     Choice := MsgBox('Keep your macOS runtime, Mac apps and settings?' + #13#10#13#10 +
-      'Yes: keep them. Reinstalling WSM into the same folder continues where you left off. They take 20 GB or more.' + #13#10#13#10 +
+      'Yes: keep them. Reinstalling Orchard into the same folder continues where you left off. They take 20 GB or more.' + #13#10#13#10 +
       'No: delete everything: the macOS disk and the Mac apps and files in it, downloaded installers, settings and logs, ' +
-      'including WSM''s folders on another drive chosen with "Choose storage location".' + #13#10#13#10 +
+      'including Orchard''s folders on another drive chosen with "Choose storage location".' + #13#10#13#10 +
       'Cancel: don''t uninstall.', mbConfirmation, MB_YESNOCANCEL or MB_DEFBUTTON1);
     if Choice = IDCANCEL then exit;
     RemoveAllData := Choice = IDNO;
-    if RemoveAllData and (MsgBox('Permanently delete the macOS runtime and all WSM data? This can''t be undone.',
+    if RemoveAllData and (MsgBox('Permanently delete the macOS runtime and all Orchard data? This can''t be undone.',
         mbConfirmation, MB_YESNO or MB_DEFBUTTON2) <> IDYES) then exit;
   end;
   Result := True;
@@ -288,13 +297,13 @@ begin
     RemoveDir(ExpandConstant('{app}'));
     if UninstallSilent then exit;
     if CleanupFailed then
-      MsgBox('WSM was uninstalled, but some of its files, shortcuts or settings couldn''t be removed.' + #13#10 +
+      MsgBox('Orchard was uninstalled, but some of its files, shortcuts or settings couldn''t be removed.' + #13#10 +
         'What is left is listed in ' + ExpandConstant('{%TEMP}') + '\WSM-uninstall.txt (if it exists) and described in ' +
-        'docs/UNINSTALL.md in WSM''s GitHub repository.', mbInformation, MB_OK)
+        'docs/UNINSTALL.md in the source.', mbInformation, MB_OK)
     else if not RemoveAllData then
-      MsgBox('WSM was uninstalled. Your macOS runtime, Mac apps and settings were kept in ' + ExpandConstant('{app}') +
+      MsgBox('Orchard was uninstalled. Your macOS runtime, Mac apps and settings were kept in ' + ExpandConstant('{app}') +
         ' (and in the storage location you chose, if you chose one).' + #13#10#13#10 +
-        'Reinstall WSM into the same folder to use them again, or delete them as described in docs/UNINSTALL.md ' +
-        'in WSM''s GitHub repository.', mbInformation, MB_OK);
+        'Reinstall Orchard into the same folder to use them again, or delete them as described in docs/UNINSTALL.md ' +
+        'in the source.', mbInformation, MB_OK);
   end;
 end;

@@ -1,3 +1,11 @@
+<p align="center"><img src="assets/brand/orchard-256.png" width="128" alt="Orchard icon"></p>
+<h1 align="center">Orchard</h1>
+<p align="center"><strong>Mac apps on Windows</strong></p>
+
+> **Orchard is a modified version of [WSM](https://github.com/mxhm11cr/WSM)**, used under the Apache License 2.0. See [ORCHARD.md](ORCHARD.md) for what changed. Please don't report Orchard problems to WSM's issue tracker. The rest of this README is WSM's and describes WSM.
+
+---
+
 <p align="center"><img src="assets/branding/wsm-icon.png" width="128" alt="WSM icon"></p>
 <h1 align="center">WSM</h1>
 <p align="center"><strong>Windows Subsystem for macOS</strong><br>Like WSL — but for macOS apps.</p>
@@ -8,8 +16,6 @@ WSM brings macOS applications to your Windows desktop. Inspired by the convenien
 After setup, add an app through the WSM library or open a supported Mac installer from File Explorer. WSM integrates app windows with the Windows taskbar, offers Start menu and desktop shortcuts, and provides shared clipboard and Windows drive access. The runtime can pause when idle and resume when needed.
 
 > **Still in development — for users and media:** WSM is not yet fully stable or a finished product. Version 0.2.6 improves responsiveness with approximately 60 fps app streaming and roughly 30 ms input-to-picture response in development measurements. It adds AMD and Windows-on-ARM support paths and regular iOS Simulator support. Hardware and application compatibility still vary; physical AMD/ARM64 validation remains limited, and software emulation on ARM64 is substantially slower.
-
-Please search existing [issues](https://github.com/mxhm11cr/WSM/issues) before opening a new one. Add useful details and diagnostics to an existing report when it matches your problem, rather than posting duplicates or repeated requests for updates. This project is still at the beginning: we need time to investigate, test and improve it. Thank you for giving us room to work and helping with clear, respectful reports.
 
 [Download 0.2.6](https://github.com/mxhm11cr/WSM/releases/download/v0.2.6/WSM-Setup-0.2.6.exe) · [Getting started](#getting-started) · [Discord](https://discord.gg/xYSAg4SfAJ) · [Features](#features) · [Screenshots](#screenshots) · [Performance](#performance) · [How it works](#how-it-works) · [FAQ](#faq)
 

@@ -1,4 +1,4 @@
-﻿# Builds dist\WSM-Setup-<version>.exe from this checkout's WSM programs (.\build.ps1) and the
+﻿# Builds dist\Orchard-Setup-<version>.exe from this checkout's programs (.\build.ps1) and the
 # runtime parts of an installed WSM, without building QEMU, reims-ctl or the GPU files.
 #
 #   .\packaging\build-installer.ps1                      runtime parts from %LOCALAPPDATA%\Programs\WSM
@@ -39,7 +39,7 @@ $stage = Join-Path $root "dist\WSM-$version-win64"
 
 & $Iscc "/DStageDir=$stage" "/DMyAppVersion=$version" "/DMyFileVersion=$fileVersion" (Join-Path $PSScriptRoot 'wsm-setup.iss')
 if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed ($LASTEXITCODE)" }
-$exe = Join-Path $root "dist\WSM-Setup-$version.exe"
+$exe = Join-Path $root "dist\Orchard-Setup-$version.exe"
 $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
-"$hash  WSM-Setup-$version.exe" | Set-Content -LiteralPath "$exe.sha256" -Encoding ascii
+"$hash  Orchard-Setup-$version.exe" | Set-Content -LiteralPath "$exe.sha256" -Encoding ascii
 Write-Host ("==> {0} ({1:N0} MB)`n    SHA-256 {2}" -f $exe, ((Get-Item $exe).Length / 1MB), $hash)

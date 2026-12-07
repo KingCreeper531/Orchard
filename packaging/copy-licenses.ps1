@@ -7,7 +7,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $required = @(
-    'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md',
+    'LICENSE', 'NOTICE', 'ORCHARD.md', 'THIRD_PARTY_NOTICES.md',   # ORCHARD.md: what Orchard changed from WSM
     'LICENSES/third-party/GPL-2.0.txt', 'LICENSES/third-party/GPL-3.0.txt',
     'LICENSES/third-party/LGPL-3.0.txt', 'LICENSES/third-party/QEMU-COPYING.txt',
     'LICENSES/third-party/QEMU-LICENSE.txt', 'LICENSES/third-party/reims-vgpu-NOTICE.txt',

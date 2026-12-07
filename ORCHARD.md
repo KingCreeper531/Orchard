@@ -1,0 +1,31 @@
+# Orchard
+
+Orchard runs Mac apps on Windows. It is a modified version of **WSM, Windows Subsystem for
+macOS** (https://github.com/mxhm11cr/WSM, by mxhm11cr and WSM contributors), used under the
+Apache License 2.0. WSM's `LICENSE` and `NOTICE` apply to this code and are kept unchanged;
+third-party components keep their own licences (see `THIRD_PARTY_NOTICES.md` and `LICENSES/`).
+
+Orchard is not affiliated with, endorsed by or sponsored by WSM's authors or by Apple. macOS
+is a trademark of Apple Inc.
+
+## What Orchard changes
+
+Every file changed since WSM commit `92e4b99` (where this fork started) is modified; the git
+history lists each change and why. In short:
+
+- **Name and look.** The Manager window and setup wizard are restyled after macOS (sidebar,
+  toolbar search, icon grid, settings sheet; Installer-style setup). Windows-facing text says
+  Orchard. New icon (`assets/brand/orchard-*.png`, drawn by `make-orchard-icon.py`).
+- **Installer.** `packaging/wsm-setup.iss` builds `Orchard-Setup-<version>.exe`. It keeps WSM's
+  AppId and install folder on purpose, so it replaces an installed WSM and keeps its macOS
+  runtime, apps and settings.
+- **Updates.** Updates from WSM's releases are switched off.
+- **Mac Desktop.** Shows the wallpaper, Dock and desktop icons while it is open.
+- **Fixes.** Settings > Storage names the drive; the Add app tile no longer blinks; macOS
+  pauses after 10 quiet minutes instead of 3 (paging on PCs short of memory).
+- **Earlier work in this fork.** Mac desktop window, chosen shared folders, signed updates,
+  storage on missing drives, clean uninstall, Apple-silicon app checks, API lock-down,
+  experimental notifications, covered windows and drag-out (see the git log).
+
+Identifiers still named WSM (folders, executables, registry values, `WSM_ROOT`) stay that way
+so existing installations keep working.

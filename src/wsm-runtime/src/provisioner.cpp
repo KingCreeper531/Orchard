@@ -191,7 +191,30 @@ static std::string start_failure_text(const std::string& out, const std::string&
 static std::string start_failure(const std::string& out, const std::string& fallback) {
     return start_failure_text(out, fallback) + wsm::runtime::nested_vm_note();
 }
+// Orchard's Mac graphics (reims-vgpu's Metal-on-Vulkan runtime) need Vulkan 1.3: on an older
+// driver or card QEMU exits at once ("below the runtime's floor") and setup stops at 42 %.
+static bool vulkan_below_floor(const wsm::core::GpuAdapterInfo& g) {
+    return g.vulkan_supported && (g.vulkan_api_major < 1 || (g.vulkan_api_major == 1 && g.vulkan_api_minor < 3));
+}
+static std::string vulkan_floor_message(const std::string& gpu_name, const std::string& version) {
+    return (gpu_name.empty() ? std::string("This PC's graphics card") : gpu_name) +
+           (version.empty() ? std::string("") : " supports Vulkan " + version + ", but") +
+           (version.empty() ? std::string(" is too old:") : "") +
+           " Orchard's Mac graphics need Vulkan 1.3. Update the graphics driver first (from NVIDIA, AMD or Intel). "
+           "If it still isn't enough, the card is too old for Orchard: it works with NVIDIA GeForce GTX 900 series "
+           "or newer, AMD Radeon RX 400 series or newer, or recent Intel graphics.";
+}
 static std::string start_failure_text(const std::string& out, const std::string& fallback) {
+    if (out.find("below the runtime's floor") != std::string::npos || out.find("rt-refused-no-device") != std::string::npos) {
+        // "...refused it (NVIDIA GeForce GTX 660 Ti: the device is below the runtime's floor..."
+        std::string name;
+        const size_t a = out.find("refused it (");
+        if (a != std::string::npos) {
+            const size_t b = out.find(':', a + 12);
+            if (b != std::string::npos && b - (a + 12) < 120) name = out.substr(a + 12, b - (a + 12));
+        }
+        return vulkan_floor_message(name, "");
+    }
     if (out.find("Unable to find a Vulkan driver") != std::string::npos || out.find("rt-refused-vulkan") != std::string::npos ||
         out.find("vkCreateInstance failed") != std::string::npos) {
         // WSM's runtime is an x64 program there, which loads x64 Vulkan drivers only: Microsoft's
@@ -1522,6 +1545,10 @@ void Provisioner::run() {
             fail(start_failure("Unable to find a Vulkan driver", ""));
             return;
         }
+        if (vulkan_below_floor(gpu)) {
+            fail(vulkan_floor_message(gpu.name, std::to_string(gpu.vulkan_api_major) + "." + std::to_string(gpu.vulkan_api_minor)));
+            return;
+        }
     }
     MEMORYSTATUSEX memory{}; memory.dwLength = sizeof(memory);
     if (!vm_running() && GlobalMemoryStatusEx(&memory)) {
@@ -1611,6 +1638,9 @@ std::string Provisioner::checks_json(const ProvPlan& p) const {
     else checks.push_back({"virtualization", "ok", "Virtualization", "Windows Hypervisor Platform is ready"});
     const auto gpu = wsm::core::probe_primary_gpu();
     if (!gpu.vulkan_supported) checks.push_back({"graphics", "fail", "Graphics", start_failure_text("Unable to find a Vulkan driver", "")});
+    else if (vulkan_below_floor(gpu))
+        checks.push_back({"graphics", "fail", "Graphics", vulkan_floor_message(gpu.name, std::to_string(gpu.vulkan_api_major) + "." +
+                          std::to_string(gpu.vulkan_api_minor))});
     else checks.push_back({"graphics", "ok", "Graphics", gpu.name + " (Vulkan " + std::to_string(gpu.vulkan_api_major) + "." +
                            std::to_string(gpu.vulkan_api_minor) + ")"});
     if (!ssh_tools_available()) checks.push_back({"openssh", "fail", "OpenSSH Client", ssh_tools_missing_message()});

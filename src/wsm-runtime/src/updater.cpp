@@ -119,13 +119,13 @@ bool https_get(const std::wstring& url, std::string* body, const std::wstring& f
                 if (!file.empty()) { out.close(); ok = ok && static_cast<bool>(out); }
                 if (!ok && error.empty()) error = "The download was interrupted.";
             } else {
-                error = status == 404 ? "No WSM release was found." : "GitHub answered with HTTP " + std::to_string(status) + ".";
+                error = status == 404 ? "No Orchard release was found." : "GitHub answered with HTTP " + std::to_string(status) + ".";
             }
         } else {
-            error = "WSM couldn't reach GitHub. Check the internet connection.";
+            error = "Orchard couldn't reach GitHub. Check the internet connection.";
         }
     } else {
-        error = "WSM couldn't reach GitHub.";
+        error = "Orchard couldn't reach GitHub.";
     }
     if (request) WinHttpCloseHandle(request);
     if (connect) WinHttpCloseHandle(connect);
@@ -305,7 +305,7 @@ bool verify_update_signature(const std::string& asset_name, const std::string& s
     else if (BCryptVerifySignature(handle, nullptr, digest, sizeof(digest), const_cast<PUCHAR>(sig.data()),
                                    static_cast<ULONG>(sig.size()), 0) != 0) {
         ok = false;
-        error = "The update isn't signed with WSM's update key.";
+        error = "The update isn't signed with Orchard's update key.";
     }
     if (handle) BCryptDestroyKey(handle);
     if (alg) BCryptCloseAlgorithmProvider(alg, 0);
@@ -519,7 +519,7 @@ void Updater::tick(bool runtime_stopped) {
 bool Updater::install(std::string& error) {
     UpdateState s = state();
     if (!s.enabled) { error = kUpdatesOffMessage; return false; }
-    if (!s.available) { error = "WSM is up to date."; return false; }
+    if (!s.available) { error = "Orchard is up to date."; return false; }
     if (s.installing) { error = "The update is already being installed."; return false; }
     { std::lock_guard<std::mutex> l(mu_); st_.installing = true; st_.error.clear(); }
     wchar_t exe[MAX_PATH] = {};

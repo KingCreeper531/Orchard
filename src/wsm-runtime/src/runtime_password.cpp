@@ -113,7 +113,7 @@ bool reconcile_runtime_password_with_runner(const std::string& root, std::string
     std::error_code ec;
     if (rc == 0) {
         if (!MoveFileExA(pending.c_str(), path_for(root, "password").c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            error = "WSM couldn't save the runtime password. Check that the WSM folder is writable."; return false;
+            error = "Orchard couldn't save the runtime password. Check that the Orchard folder is writable."; return false;
         }
         return true;
     }
@@ -172,12 +172,12 @@ bool change_runtime_password_with_runner(const std::string& root, const std::str
             error = rc == 12 ? "The runtime account can't make changes right now. Restart the runtime and try again."
                              : "The password could not be changed. Start the runtime and try again.";
         } else {
-            error = "The connection to the runtime was interrupted. WSM will check which password macOS accepted the next time you open or change it.";
+            error = "The connection to the runtime was interrupted. Orchard will check which password macOS accepted the next time you open or change it.";
         }
         return false;
     }
     if (!MoveFileExA(pending.c_str(), path_for(root, "password").c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        error = "macOS accepted the new password, but WSM could not save it. It will be saved the next time you open Settings.";
+        error = "macOS accepted the new password, but Orchard could not save it. It will be saved the next time you open Settings.";
         return false;
     }
     return true;

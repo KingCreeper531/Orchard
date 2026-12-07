@@ -665,7 +665,7 @@ void DragOutController::drag_job(uint64_t gen, uint64_t window, int64_t baseline
                 request_baseline_locked();
             }
         }
-        log(std::string("drag-out: ") + (!started ? "not started (button up or pointer back on WSM)" : dropped ? "dropped " : "cancelled ") +
+        log(std::string("drag-out: ") + (!started ? "not started (button up or pointer back on Orchard)" : dropped ? "dropped " : "cancelled ") +
             (started ? std::to_string(n) + " file(s)" : ""));
     };
     if (!hooks_.host_drag(window, std::move(paths), std::move(start), std::move(done))) log("drag-out: Windows drag not queued");

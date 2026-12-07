@@ -161,7 +161,7 @@ bool RuntimeHost::ensure_running(std::string& err, uint64_t* took_ms) {
         }
         std::error_code ec;
         fs::rename(vm_dir_ + "\\qemu.pid", vm_dir_ + "\\qemu.pid.stale-" + std::to_string(GetTickCount64()), ec);
-        if (ec) { err = "WSM couldn't preserve the stale runtime process record."; return false; }
+        if (ec) { err = "Orchard couldn't preserve the stale runtime process record."; return false; }
     }
     apply_profile();
     ensure_free_ssh_port();
@@ -191,7 +191,7 @@ bool RuntimeHost::set_resources(int cpus, uint64_t memory_mib, std::string& err)
     if (fs::exists(root_ + "\\runtime\\config\\setup-running")) { err = "macOS is still being set up."; return false; }
     std::lock_guard<std::mutex> l(mu_);
     if (reims("set " + vm_ + " --cpus " + std::to_string(cpus) + " --memory " + std::to_string(memory_mib) + "M") != 0) {
-        err = "WSM couldn't save the runtime's resources."; return false;
+        err = "Orchard couldn't save the runtime's resources."; return false;
     }
     return true;
 }

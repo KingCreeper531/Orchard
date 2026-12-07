@@ -993,7 +993,7 @@ struct RootlessCompositor::Impl {
             }
             int w = display.right > display.left ? display.right - display.left : 800;
             int h = display.bottom > display.top ? display.bottom - display.top : 600;
-            std::wstring wtitle = utf8_to_wide(title.empty() ? "macOS Application (WSM)" : title);
+            std::wstring wtitle = utf8_to_wide(title.empty() ? "macOS Application (Orchard)" : title);
 
             HWND hwnd = CreateWindowExW(
                 ex_style, L"WsmRootlessWindowClass", wtitle.c_str(), style,
@@ -1258,7 +1258,7 @@ RootlessCompositor::PerfMetrics RootlessCompositor::benchmark_present(uint32_t w
     desc.pid = GetCurrentProcessId();
     desc.bounds = {40, 40, static_cast<int32_t>(width), static_cast<int32_t>(height)};
     desc.visible = 1;
-    create_or_update_window(desc, "WSM DirectComposition Benchmark");
+    create_or_update_window(desc, "Orchard DirectComposition Benchmark");
     Sleep(150);
 
     std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 4u, 0xCC);

@@ -197,10 +197,10 @@ static std::string start_failure_text(const std::string& out, const std::string&
         // WSM's runtime is an x64 program there, which loads x64 Vulkan drivers only: Microsoft's
         // compatibility pack brings one over Direct3D 12.
         if (wsm::core::host_is_arm64())
-            return "WSM's macOS graphics need Vulkan, which this ARM PC doesn't offer to x64 programs yet. Install "
+            return "Orchard's macOS graphics need Vulkan, which this ARM PC doesn't offer to x64 programs yet. Install "
                    "\"OpenCL, OpenGL, and Vulkan Compatibility Pack\" from the Microsoft Store and the latest graphics "
                    "driver for this PC, restart Windows and try again.";
-        return "This PC's graphics driver has no Vulkan support, which WSM's macOS graphics need. Install the latest "
+        return "This PC's graphics driver has no Vulkan support, which Orchard's macOS graphics need. Install the latest "
                "driver for your graphics card from Intel, AMD or NVIDIA (not \"Microsoft Basic Display Adapter\"), "
                "restart Windows and try again.";
     }
@@ -301,7 +301,7 @@ bool Provisioner::recover_paused_setup_vm() {
     }
     log("setup runtime stopped (" + state + "); restarting the existing disk, attempt " + std::to_string(setup_crash_restarts_));
     if (reims("stop " + vm_ + " --force") != 0 || reims("start " + vm_) != 0)
-        fail("WSM couldn't restart the stopped macOS runtime. Your installer and disk are preserved.");
+        fail("Orchard couldn't restart the stopped macOS runtime. Your installer and disk are preserved.");
     return true;
 }
 
@@ -324,7 +324,7 @@ bool Provisioner::out_of_space(uint64_t reserve_bytes) {
     char gb[32]; snprintf(gb, sizeof(gb), "%.1f", static_cast<double>(free_now) / 1e9);
     char need[32]; snprintf(need, sizeof(need), "%.0f", static_cast<double>(reserve_bytes) / 1e9);
     fail("The drive " + drive + " is almost full (" + gb + " GB free). Free at least " + need +
-         " GB, then open WSM to continue setup. Everything downloaded so far is kept.");
+         " GB, then open Orchard to continue setup. Everything downloaded so far is kept.");
     return true;
 }
 
@@ -509,7 +509,7 @@ bool Provisioner::step_create_runtime() {
                    " --ssh-port " + std::to_string(ssh_port > 0 ? ssh_port : kDefaultSshPort) + " --network false --audio false", &create_output);
     if (rc != 0) {
         if (create_output.find("a VM named wsm-default already exists") != std::string::npos)
-            fail("A WSM runtime with this name is already registered elsewhere. Save a diagnostic report so the existing runtime can be located safely.");
+            fail("An Orchard runtime with this name is already registered elsewhere. Save a diagnostic report so the existing runtime can be located safely.");
         else
             fail("macOS couldn't be prepared. Save a diagnostic report to check what went wrong, then try again.");
         return false;
@@ -590,7 +590,7 @@ bool Provisioner::step_boot_recovery(bool* setup_detected) {
     if (!open_recovery_terminal()) {
         // An already-installed macOS can finish booting while Recovery Terminal retries run.
         if (detect_installed_macos("post-terminal")) return true;
-        fail("WSM couldn't take control of the macOS installer.");
+        fail("Orchard couldn't take control of the macOS installer.");
         return false;
     }
     return true;
@@ -625,23 +625,23 @@ bool Provisioner::step_install() {
         "T=; for d in $(diskutil list internal physical | grep '^/dev/disk' | cut -d' ' -f1); do "
         "diskutil list $d | grep -qE 'OPENCORE|Installer|RECOVERY' || T=$d; done; "
         "[ -n \"$T\" ] && diskutil eraseDisk APFS 'Macintosh HD' GPT $T; fi")) {
-        fail("WSM couldn't send the disk preparation command. Save a diagnostic report."); return false;
+        fail("Orchard couldn't send the disk preparation command. Save a diagnostic report."); return false;
     }
     if (verdict(180 * slow_, "disk preparation", nullptr) != Verdict::Green) { fail("The disk for macOS couldn't be prepared."); return false; }
 
     // Resolve the verified target: a mounted, writable volume (never a bare directory on the
     // read-only Recovery root, which is what made the old script fail with //Install.XXXX).
-    if (!guest_shell(pick_target)) { fail("WSM couldn't check the prepared disk. Save a diagnostic report."); return false; }
+    if (!guest_shell(pick_target)) { fail("Orchard couldn't check the prepared disk. Save a diagnostic report."); return false; }
     if (verdict(60 * slow_, "disk selection", nullptr) != Verdict::Green) { fail("The prepared disk wasn't available to the installer."); return false; }
 
     set(ProvState::CopyingInstaller, 50, "Copying the installer", "This takes a few minutes");
     auto stage_script = read_all(root_ + "\\src\\wsm-guest\\provision\\wsm-stage-installer.sh");
     stage_script.erase(std::remove(stage_script.begin(), stage_script.end(), '\r'), stage_script.end());
-    if (stage_script.empty()) { fail("The installer preparation script is missing. Repair the WSM installation."); return false; }
+    if (stage_script.empty()) { fail("The installer preparation script is missing. Repair the Orchard installation."); return false; }
     if (!guest_shell("(\n" + pick_target + " &&\n" + recovery_script_transfer(stage_script, "/tmp/wsm-stage-installer.sh") +
                 " &&\nsh /tmp/wsm-stage-installer.sh \"$V\"\n) > /tmp/wsm-copy.log 2>&1",
                 "/tmp/wsm-copy.log")) {
-        fail("WSM couldn't send the installer copy command. Save a diagnostic report."); return false;
+        fail("Orchard couldn't send the installer copy command. Save a diagnostic report."); return false;
     }
     if (verdict(7200 * slow_, "installer copy", [this](int t) {
             std::lock_guard<std::mutex> l(mu_); snap_.percent = 50 + std::min(7.0, t / 60.0);
@@ -664,7 +664,7 @@ bool Provisioner::step_install() {
                 "WSM_STAGE_COPY=1 sh /tmp/wsm-stage-installer.sh \"$V\" && A=$(cat /tmp/wsm-installer-app) && "
                 "\"$A/Contents/Resources/startosinstall\" --agreetolicense --volume \"$V\"; }; } > /tmp/wsm-install.log 2>&1",
                 "/tmp/wsm-install.log")) {
-        fail("WSM couldn't start the macOS installation command. Save a diagnostic report."); return false;
+        fail("Orchard couldn't start the macOS installation command. Save a diagnostic report."); return false;
     }
     std::ofstream(vm_dir_ + "\\wsm-installing", std::ios::binary) << "startosinstall launched\n";
     return true;
@@ -760,7 +760,7 @@ bool Provisioner::step_wait_first_boot() {
             if (!card) card_since = -1;
             else if (card_since < 0) card_since = t;
             if (card && saw_dark && t >= 8 * 60 * slow_ && t - card_since >= 90 * slow_ && quiet_since >= 0 && t - quiet_since >= 120 * slow_) {
-                log("macOS initial setup detected (unrecognised Setup Assistant screen, disk quiet); starting WSM account setup");
+                log("macOS initial setup detected (unrecognised Setup Assistant screen, disk quiet); starting Orchard account setup");
                 std::error_code ec;
                 fs::remove(vm_dir_ + "\\wsm-installing", ec);
                 return true;
@@ -771,7 +771,7 @@ bool Provisioner::step_wait_first_boot() {
             std::vector<uint8_t> confirmation; int cw = 0, ch = 0;
             if (screen_dump(confirmation, cw, ch) &&
                 recognize_setup_assistant(confirmation.data(), cw, ch).step == setup_screen.step) {
-                log("macOS initial setup detected; starting WSM account setup");
+                log("macOS initial setup detected; starting Orchard account setup");
                 std::error_code ec;
                 fs::remove(vm_dir_ + "\\wsm-installing", ec);
                 return true;
@@ -913,7 +913,7 @@ bool Provisioner::make_payload(std::string& dir, std::string& err) {
         if (rc != 0 || !fs::exists(key + ".pub", ec)) { err = "Windows' OpenSSH client (ssh-keygen) isn't available."; return false; }
     }
     // OpenSSH refuses a private key other accounts can read.
-    if (ssh_private_key_path(root_).empty()) { err = "WSM couldn't protect its private SSH key."; return false; }
+    if (ssh_private_key_path(root_).empty()) { err = "Orchard couldn't protect its private SSH key."; return false; }
     // The runtime account's password (only for auto-login; WSM itself logs in with the key).
     std::string pw = read_all(pwfile);
     while (!pw.empty() && (pw.back() == '\n' || pw.back() == '\r' || pw.back() == ' ')) pw.pop_back();
@@ -932,7 +932,7 @@ bool Provisioner::make_payload(std::string& dir, std::string& err) {
     std::ofstream(dir + "\\kcpassword", std::ios::binary).write(kc.data(), static_cast<std::streamsize>(kc.size()));
     fs::copy_file(root_ + "\\src\\wsm-guest\\provision\\wsm-offline-setup.sh", dir + "\\wsm-offline-setup.sh",
                   fs::copy_options::overwrite_existing, ec);
-    if (ec) { err = "WSM's setup files are missing. Reinstall WSM."; return false; }
+    if (ec) { err = "Orchard's setup files are missing. Reinstall Orchard."; return false; }
     return true;
 }
 
@@ -1125,7 +1125,7 @@ bool Provisioner::click_blue_button(int* clicked_step) {
 }
 
 bool Provisioner::step_first_boot_setup() {
-    set(ProvState::FirstBoot, 93, "Setting up macOS for WSM", "Creating the runtime's account");
+    set(ProvState::FirstBoot, 93, "Setting up macOS for Orchard", "Creating the runtime's account");
     if (ssh_ok(30000)) { log("first-boot setup: already reachable"); return true; }
     if (ssh_ok(10000, false)) {
         log("first-boot setup: account and key already work; resuming desktop setup without Recovery");
@@ -1139,12 +1139,12 @@ bool Provisioner::step_first_boot_setup() {
     // force-stopping here avoids a 90 s ACPI timeout before Recovery starts.
     reims("stop " + vm_ + " --force");
     if (reims("set " + vm_ + " --extra-args \"" + payload_extra_args(dir) + "\"") != 0) {
-        fail("WSM couldn't attach its setup files to Recovery. Save a diagnostic report.");
+        fail("Orchard couldn't attach its setup files to Recovery. Save a diagnostic report.");
         return false;
     }
     bool ok = boot_into_recovery();
     if (ok) {
-        set(ProvState::FirstBoot, 95, "Setting up macOS for WSM", "Account, sign-in and remote access");
+        set(ProvState::FirstBoot, 95, "Setting up macOS for Orchard", "Account, sign-in and remote access");
         auto dump = [this](std::vector<uint8_t>& p, int& w, int& h) {
             if (!screen_dump(p, w, h)) return false;
             if (read_verdict(p, w, h) == Verdict::None) {
@@ -1159,9 +1159,9 @@ bool Provisioner::step_first_boot_setup() {
                          "{ sh \"$P/wsm-offline-setup.sh\" \"$P\" > /tmp/wsm-offline.log 2>&1 || "
                          "{ tail -n 16 /tmp/wsm-offline.log; sleep 15; false; }; }") &&
              wait_verdict(this, dump, 300, nullptr) == Verdict::Green;
-        if (!ok) err = "macOS couldn't be set up for WSM.";
+        if (!ok) err = "macOS couldn't be set up for Orchard.";
     } else {
-        err = "WSM couldn't start macOS's recovery system to finish the setup.";
+        err = "Orchard couldn't start macOS's recovery system to finish the setup.";
     }
     // Shut Recovery down from the inside, so what the script wrote is on the disk (a forced
     // power-off right after it lost the new key and auto-login), then a normal start without
@@ -1196,11 +1196,11 @@ bool Provisioner::step_first_boot_setup() {
     set(ProvState::FirstBoot, 96, "Starting macOS", "First sign-in");
     // The SSH forward is present only when networking is enabled at the next boot.
     if (reims("set " + vm_ + " --network true") != 0) {
-        fail("WSM couldn't enable the macOS runtime's network for first sign-in.");
+        fail("Orchard couldn't enable the macOS runtime's network for first sign-in.");
         return false;
     }
     if (reims("set " + vm_ + " --audio true") != 0) {
-        fail("WSM couldn't enable audio for the macOS runtime.");
+        fail("Orchard couldn't enable audio for the macOS runtime.");
         return false;
     }
     if (!restart_vm()) { fail("macOS didn't start after setup."); return false; }
@@ -1408,7 +1408,7 @@ bool Provisioner::wait_for_first_sign_in() {
                 std::ofstream marker(restart_marker, std::ios::binary);
                 marker << (welcome_due ? "one graceful final-welcome restart\n" : "one graceful first-sign-in stall restart\n");
                 marker.close();
-                if (!marker) { fail("WSM couldn't save its setup recovery state. Save a diagnostic report."); return false; }
+                if (!marker) { fail("Orchard couldn't save its setup recovery state. Save a diagnostic report."); return false; }
                 restart_attempted = true;
                 welcome_since = -1;
                 ssh_stalled_since = -1;
@@ -1424,7 +1424,7 @@ bool Provisioner::wait_for_first_sign_in() {
         Sleep(5000);
     }
     save_signin_screen();
-    fail("macOS started, but WSM couldn't sign in to it.");
+    fail("macOS started, but Orchard couldn't sign in to it.");
     return false;
 }
 
@@ -1443,7 +1443,7 @@ bool Provisioner::repair_first_boot(const std::string& vm, int ssh_port, std::st
             // The main runtime, not yet marked ready (a reset or a just-installed macOS): finish
             // exactly like setup does.
             if (vm_ == "wsm-default" && !fs::exists(root_ + "\\runtime\\config\\runtime-ready.json")) step_finish();
-            else set(ProvState::Ready, 100, "macOS is set up for WSM");
+            else set(ProvState::Ready, 100, "macOS is set up for Orchard");
         }
         vm_ = "wsm-default";
         ssh_port_ = 2222;
@@ -1488,7 +1488,7 @@ bool Provisioner::begin(bool license_accepted, std::string& err) {
     char ts[40]; snprintf(ts, sizeof(ts), "%04d-%02d-%02dT%02d:%02d:%02d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
     std::ofstream(root_ + "\\runtime\\config\\license-acceptance.json")
         << "{\"license\":\"Apple macOS Software License Agreement\",\"accepted\":true,\"accepted_at\":\"" << ts
-        << "\",\"accepted_via\":\"Install in WSM setup, with the license notice and link shown above it\"}\n";
+        << "\",\"accepted_via\":\"Install in Orchard setup, with the license notice and link shown above it\"}\n";
     { std::lock_guard<std::mutex> l(mu_); snap_ = {}; }
     if (worker_.joinable()) worker_.join();
     worker_ = std::thread([this] { SetupLock lock(root_); run(); running_ = false; });
@@ -1499,7 +1499,7 @@ void Provisioner::run() {
     setup_crash_restarts_ = 0;
     set(ProvState::Preparing, 1, "Checking this PC");
     if (!ssh_tools_available()) { fail(ssh_tools_missing_message()); return; }
-    if (!fs::exists(reims_ctl_)) { fail("WSM's runtime components are missing. Reinstall WSM."); return; }
+    if (!fs::exists(reims_ctl_)) { fail("Orchard's runtime components are missing. Reinstall Orchard."); return; }
     slow_ = wsm::core::runtime_emulated() ? 4 : 1;
     if (slow_ > 1)
         log(std::string("runtime emulated by QEMU's TCG (") + (wsm::core::host_is_arm64() ? "arm64 PC" : "REIMS_ACCEL=tcg") +
@@ -1553,8 +1553,8 @@ void Provisioner::run() {
         !fs::exists(root_ + "\\runtime\\config\\runtime-ready.json") &&
         legacy_install_needs_resume(read_all(root_ + "\\logs\\provision.log"))) {
         std::ofstream marker(vm_dir_ + "\\wsm-installing", std::ios::binary);
-        marker << "resuming installer launched by an older WSM build\n"; marker.close();
-        if (!marker) { fail("WSM couldn't save the existing installation's recovery state."); return; }
+        marker << "resuming installer launched by an older Orchard build\n"; marker.close();
+        if (!marker) { fail("Orchard couldn't save the existing installation's recovery state."); return; }
         log("retry: recovered an older installation checkpoint; preserving the existing disk instead of opening Recovery again");
     }
     if (fs::exists(vm_dir_ + "\\wsm-installing") && !vm_running()) {
@@ -1606,7 +1606,7 @@ std::string Provisioner::checks_json(const ProvPlan& p) const {
     if (!p.whpx_ready) checks.push_back({"virtualization", "fail", "Virtualization", p.whpx_problem});
     else if (p.emulated)
         checks.push_back({"virtualization", "warn", "Virtualization", "This PC has an ARM processor. Windows can't run Intel "
-                          "macOS directly on it, so WSM emulates the processor: setup takes several hours and apps run several "
+                          "macOS directly on it, so Orchard emulates the processor: setup takes several hours and apps run several "
                           "times slower than on an Intel or AMD PC."});
     else checks.push_back({"virtualization", "ok", "Virtualization", "Windows Hypervisor Platform is ready"});
     const auto gpu = wsm::core::probe_primary_gpu();

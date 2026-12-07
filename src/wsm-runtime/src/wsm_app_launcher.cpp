@@ -81,7 +81,7 @@ std::string json_field(const std::string& json, const std::string& key) {
 }
 
 void error_box(const std::wstring& msg) {
-    MessageBoxW(nullptr, msg.c_str(), L"WSM", MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+    MessageBoxW(nullptr, msg.c_str(), L"Orchard", MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
 }
 
 std::wstring widen(const std::string& s) {
@@ -151,9 +151,9 @@ bool confirm_unsupported(const std::wstring& message, bool opening = false) {
     c.cbSize = sizeof(c);
     c.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
     c.dwCommonButtons = TDCBF_CANCEL_BUTTON;
-    c.pszWindowTitle = L"WSM";
+    c.pszWindowTitle = L"Orchard";
     c.pszMainIcon = TD_WARNING_ICON;
-    c.pszMainInstruction = L"This app can't run in WSM";
+    c.pszMainInstruction = L"This app can't run in Orchard";
     c.pszContent = message.c_str();
     c.pszFooter = opening ? L"It will most likely not open." : L"If you add it anyway, it's listed in your apps but won't open.";
     c.pButtons = buttons;
@@ -163,7 +163,7 @@ bool confirm_unsupported(const std::wstring& message, bool opening = false) {
     HMODULE cc = LoadLibraryW(L"comctl32.dll");
     auto tdi = cc ? reinterpret_cast<TdiFn>(GetProcAddress(cc, "TaskDialogIndirect")) : nullptr;
     if (!tdi) {
-        return MessageBoxW(nullptr, (message + (opening ? L"\n\nTry to open it anyway?" : L"\n\nAdd it anyway? It won't open.")).c_str(), L"WSM",
+        return MessageBoxW(nullptr, (message + (opening ? L"\n\nTry to open it anyway?" : L"\n\nAdd it anyway? It won't open.")).c_str(), L"Orchard",
                            MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDOK;
     }
     int pressed = IDCANCEL;
@@ -180,7 +180,7 @@ int install(const std::wstring& file) {
     const bool warned = !json_field(pf, "verdict").empty();
     if (warned && !confirm_unsupported(widen(json_field(pf, "message")))) return 0;
     std::string r = post("/api/apps/install", utf8(file));
-    if (r.empty()) { error_box(L"WSM's service didn't respond."); return 1; }
+    if (r.empty()) { error_box(L"Orchard's service didn't respond."); return 1; }
     if (r.find("\"ok\":false") != std::string::npos) { error_box(widen(json_field(r, "error"))); return 1; }
 
     InstallUi ui;
@@ -188,7 +188,7 @@ int install(const std::wstring& file) {
     c.cbSize = sizeof(c);
     c.dwFlags = TDF_SHOW_PROGRESS_BAR | TDF_CALLBACK_TIMER | TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
     c.dwCommonButtons = TDCBF_CLOSE_BUTTON;
-    c.pszWindowTitle = L"WSM";
+    c.pszWindowTitle = L"Orchard";
     std::wstring head = L"Installing " + name;
     c.pszMainInstruction = head.c_str();
     c.pszContent = L"Getting ready";
@@ -220,7 +220,7 @@ int install(const std::wstring& file) {
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     int argc = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    if (argc < 2) { error_box(L"This shortcut doesn't name an app. Remove it and add the app again in WSM."); return 2; }
+    if (argc < 2) { error_box(L"This shortcut doesn't name an app. Remove it and add the app again in Orchard."); return 2; }
     if (std::wstring(argv[1]) == L"--background") {
         WSADATA w{}; WSAStartup(MAKEWORD(2, 2), &w);
         ensure_service();
@@ -229,7 +229,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     if (std::wstring(argv[1]) == L"--install" || std::wstring(argv[1]) == L"open") {
         if (argc < 3) return 2;
         WSADATA w{}; WSAStartup(MAKEWORD(2, 2), &w);
-        if (!ensure_service()) { error_box(L"WSM's service couldn't start."); return 1; }
+        if (!ensure_service()) { error_box(L"Orchard's service couldn't start."); return 1; }
         AllowSetForegroundWindow(ASFW_ANY);
         return install(argv[2]);
     }
@@ -238,7 +238,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
 
     WSADATA wsa{};
     WSAStartup(MAKEWORD(2, 2), &wsa);
-    if (!ensure_service()) { error_box(L"The macOS runtime couldn't start. Open WSM to see what's wrong."); return 1; }
+    if (!ensure_service()) { error_box(L"The macOS runtime couldn't start. Open Orchard to see what's wrong."); return 1; }
 
     // Let the service bring the app's window to the front (the user just clicked its shortcut).
     AllowSetForegroundWindow(ASFW_ANY);
@@ -250,7 +250,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         r = post("/api/apps/launch?force=1", id);
     }
     WSACleanup();
-    if (r.empty()) { error_box(L"The macOS runtime didn't respond. Open WSM to see what's wrong."); return 1; }
+    if (r.empty()) { error_box(L"The macOS runtime didn't respond. Open Orchard to see what's wrong."); return 1; }
     if (r.find("\"ok\":false") != std::string::npos) {
         std::string e = json_field(r, "error");
         error_box(e.empty() ? L"The app couldn't be opened." : widen(e));

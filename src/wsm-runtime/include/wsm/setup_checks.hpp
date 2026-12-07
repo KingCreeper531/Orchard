@@ -15,9 +15,9 @@ struct SetupCheck { std::string id, level, title, detail; };   // level: "ok", "
 inline SetupCheck memory_check(uint64_t installed_bytes) {
     const uint64_t gb = (installed_bytes + (1ull << 29)) >> 30;
     const std::string size = std::to_string(gb) + " GB";
-    if (installed_bytes == 0) return {"memory", "info", "Memory", "WSM couldn't read how much memory this PC has. It needs at least 6 GB."};
+    if (installed_bytes == 0) return {"memory", "info", "Memory", "Orchard couldn't read how much memory this PC has. It needs at least 6 GB."};
     if (gb < 6)
-        return {"memory", "warn", "Memory", "This PC has " + size + " of memory, below WSM's minimum of 6 GB. macOS may not "
+        return {"memory", "warn", "Memory", "This PC has " + size + " of memory, below Orchard's minimum of 6 GB. macOS may not "
                 "start, or run very slowly. Close other programs during setup."};
     if (gb < 16)
         return {"memory", "info", "Memory", size + ": enough for Mac apps. The iOS Simulator needs a PC with at least 16 GB."};
@@ -29,10 +29,10 @@ inline SetupCheck processor_check(const std::string& vendor, const std::string& 
     const std::string shown = name.empty() ? vendor : name;
     if (emulated) return {"processor", "ok", "Processor", shown + " (macOS runs emulated)"};
     if (vendor == "AuthenticAMD" || vendor == "HygonGenuine")
-        return {"processor", "warn", "Processor", shown + ": WSM's support for AMD processors is new and has been tested on "
+        return {"processor", "warn", "Processor", shown + ": Orchard's support for AMD processors is new and has been tested on "
                 "few AMD PCs. If setup or macOS misbehaves, save a diagnostic report and include it when you report the problem."};
     if (vendor == "GenuineIntel") return {"processor", "ok", "Processor", shown};
-    return {"processor", "info", "Processor", shown + ": WSM hasn't been tested on this processor."};
+    return {"processor", "info", "Processor", shown + ": Orchard hasn't been tested on this processor."};
 }
 
 // file_system: as GetVolumeInformation names it ("NTFS", "exFAT", "FAT32"...).
@@ -49,7 +49,7 @@ inline std::vector<SetupCheck> drive_checks(const std::string& drive, const std:
         out.push_back({"file_system", "ok", "File system", file_system});
     if (removable)
         out.push_back({"removable", "warn", "Removable drive", where + " is a removable drive. macOS lives on it: keep it "
-                       "connected whenever WSM runs. If it's missing, WSM asks you to reconnect it."});
+                       "connected whenever Orchard runs. If it's missing, Orchard asks you to reconnect it."});
     return out;
 }
 

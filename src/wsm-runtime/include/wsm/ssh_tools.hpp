@@ -45,6 +45,6 @@ inline bool ssh_tools_available() {
     return true;
 }
 inline const char* ssh_tools_missing_message() {
-    return "OpenSSH tools (ssh, scp and ssh-keygen) were not found. WSM checks Windows System32/OpenSSH, Program Files/OpenSSH and PATH. Install Windows' OpenSSH Client or add a complete OpenSSH installation to PATH, then try again. Your macOS disk is kept.";
+    return "OpenSSH tools (ssh, scp and ssh-keygen) were not found. Orchard checks Windows System32/OpenSSH, Program Files/OpenSSH and PATH. Install Windows' OpenSSH Client or add a complete OpenSSH installation to PATH, then try again. Your macOS disk is kept.";
 }
 }

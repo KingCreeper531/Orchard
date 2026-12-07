@@ -30,7 +30,7 @@ inline std::string windows_vm_product() {
 inline std::string nested_vm_note() {
     const std::string vm = windows_vm_product();
     if (vm.empty()) return "";
-    return " Windows itself is running in a virtual machine (" + vm + "). WSM needs to run on a real PC: inside "
+    return " Windows itself is running in a virtual machine (" + vm + "). Orchard needs to run on a real PC: inside "
            "a virtual machine its macOS gets no graphics acceleration and unreliable timers, and setup cannot finish.";
 }
 

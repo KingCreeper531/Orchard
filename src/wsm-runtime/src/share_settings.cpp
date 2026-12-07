@@ -283,16 +283,16 @@ bool save_share_settings(const std::string& wsm_root, const ShareSettings& s, st
     {
         std::ofstream out(dir + "\\share-folders", std::ios::binary | std::ios::trunc);
         for (const auto& f : s.folders) out << (f.read_only ? "ro " : "rw ") << narrow(f.path) << "\r\n";
-        if (!out) { error = "WSM couldn't save the shared folders."; return false; }
+        if (!out) { error = "Orchard couldn't save the shared folders."; return false; }
     }
     if (s.mode == ShareMode::Off) {
         std::ofstream off(dir + "\\share-off");
         off << "off\n";
-        if (!off) { error = "WSM couldn't save the sharing setting."; return false; }
+        if (!off) { error = "Orchard couldn't save the sharing setting."; return false; }
     } else {
         std::ofstream mode(dir + "\\share-mode", std::ios::trunc);
         mode << mode_name(s.mode) << "\n";
-        if (!mode) { error = "WSM couldn't save the sharing setting."; return false; }
+        if (!mode) { error = "Orchard couldn't save the sharing setting."; return false; }
         mode.close();
         fs::remove(dir + "\\share-off", ec);
     }
@@ -375,13 +375,13 @@ bool share_settings_widen(const ShareSettings& prev, const ShareSettings& next) 
 
 namespace {
 // Who may be asking: the request can't tell WSM Manager from a program in macOS.
-const char* kAsker = "WSM Manager, or a program inside macOS, asks to ";
+const char* kAsker = "Orchard, or a program inside macOS, asks to ";
 
 std::string widen_question(const ShareSettings& prev, const ShareSettings& next) {
     if (next.mode == ShareMode::AllDrives && prev.mode != ShareMode::AllDrives)
         return std::string(kAsker) + "let macOS read and change everything on your Windows drives (~/Windows in macOS).\n\nAllow it?";
     if (prev.mode == ShareMode::Off && next.mode != ShareMode::Off)
-        return std::string(kAsker) + "let macOS see the folders chosen in WSM Settings > Files again.\n\nAllow it?";
+        return std::string(kAsker) + "let macOS see the folders chosen in Orchard Settings > Files again.\n\nAllow it?";
     std::string list;
     for (const auto& f : next.folders) {
         const SharedFolder* was = find_folder(prev.folders, f.path);
@@ -464,7 +464,7 @@ bool ShareController::handle(const std::string& method, const std::string& path,
     status = 200;
     auto done = [&](int st, const std::string& b) { status = st; body = b; return true; };
     auto busy_reply = [&] {
-        return done(409, "{\"ok\":false,\"busy\":true,\"error\":\"Answer WSM's question on the Windows desktop first.\"}");
+        return done(409, "{\"ok\":false,\"busy\":true,\"error\":\"Answer Orchard's question on the Windows desktop first.\"}");
     };
 
     if (method == "GET" && path == "/api/share") {
@@ -495,7 +495,7 @@ bool ShareController::handle(const std::string& method, const std::string& path,
             bool ok = validate_share_folder(picked, canonical, error);
             for (const auto& h : hidden_) {
                 const std::wstring hc = final_path_of(h);
-                if (ok && path_within(canonical, hc.empty() ? h : hc)) { ok = false; error = "WSM's own folder can't be shared."; }
+                if (ok && path_within(canonical, hc.empty() ? h : hc)) { ok = false; error = "Orchard's own folder can't be shared."; }
             }
             ShareSettings next = current_;
             if (ok) {
@@ -562,7 +562,7 @@ bool ShareController::handle(const std::string& method, const std::string& path,
         ShareSettings now = current_;
         if (!yes) err = "Not changed.";
         else if (std::string e = change(now); !e.empty()) err = e;
-        else if (!commit_locked(now, err) && err.empty()) err = "WSM couldn't save the setting.";
+        else if (!commit_locked(now, err) && err.empty()) err = "Orchard couldn't save the setting.";
         message_ = err;
         last_status_ = err.empty() ? 200 : err == "Not changed." ? 403 : 400;
         last_body_ = err.empty() ? with_ok(state_json_locked()) : fail(err);
@@ -583,7 +583,7 @@ std::wstring pick_share_folder_dialog() {
         if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&picker)))) {
             picker->SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR);
             // The request may have come from macOS: say who asks.
-            picker->SetTitle(L"WSM: choose a folder to share with macOS (asked by WSM Manager or macOS; Cancel if you didn't)");
+            picker->SetTitle(L"Orchard: choose a folder to share with macOS (asked by Orchard or macOS; Cancel if you didn't)");
             HWND owner = manager_window();
             if (owner) SetForegroundWindow(owner);
             if (SUCCEEDED(picker->Show(owner))) {
@@ -605,7 +605,7 @@ std::wstring pick_share_folder_dialog() {
 bool confirm_share_dialog(const std::string& question) {
     HWND owner = manager_window();
     if (owner) SetForegroundWindow(owner);
-    return MessageBoxW(owner, widen(question).c_str(), L"WSM: Windows files in macOS",
+    return MessageBoxW(owner, widen(question).c_str(), L"Orchard: Windows files in macOS",
                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST) == IDYES;
 }
 
@@ -617,9 +617,9 @@ void notify_not_shared(const std::vector<std::wstring>& paths) {
     const std::wstring text =
         L"These items aren't in a folder shared with macOS:" + list +
         L"\n\nFiles were copied to Downloads/WSM in macOS, so changes stay in the copy; folders can't be opened."
-        L"\n\nTo open them in place, add their folder in WSM Settings > Files.";
+        L"\n\nTo open them in place, add their folder in Orchard Settings > Files.";
     std::thread([text] {
-        MessageBoxW(manager_window(), text.c_str(), L"WSM: Windows files in macOS",
+        MessageBoxW(manager_window(), text.c_str(), L"Orchard: Windows files in macOS",
                     MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST);
     }).detach();
 }

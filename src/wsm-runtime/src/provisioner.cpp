@@ -529,7 +529,8 @@ bool Provisioner::step_create_runtime() {
     const int setup_cpus = si.dwNumberOfProcessors >= 16 ? 8 : si.dwNumberOfProcessors >= 12 ? 6 : 4;
     const int ssh_port = pick_free_ssh_port(kDefaultSshPort);
     int rc = reims("create wsm-default" + source + " --memory " + memory_arg + " --cpus " + std::to_string(setup_cpus) +
-                   " --ssh-port " + std::to_string(ssh_port > 0 ? ssh_port : kDefaultSshPort) + " --network false --audio false", &create_output);
+                   " --ssh-port " + std::to_string(ssh_port > 0 ? ssh_port : kDefaultSshPort) + " --network false --audio false" +
+                   (compat_graphics_ ? " --graphics vmware-svga" : ""), &create_output);
     if (rc != 0) {
         if (create_output.find("a VM named wsm-default already exists") != std::string::npos)
             fail("An Orchard runtime with this name is already registered elsewhere. Save a diagnostic report so the existing runtime can be located safely.");
@@ -553,8 +554,15 @@ void Provisioner::apply_install_io_profile() {
     if (fs::exists(root_ + "\\runtime\\config\\runtime-ready.json") || vm_running()) return;
     const std::string toml = read_all(vm_dir_ + "\\vm.toml");
     if (toml.find("wsmpayload") != std::string::npos || toml.find("wsm-cap.sock") != std::string::npos) return;
-    if (toml.find("cache.no-flush=on") != std::string::npos) return;
-    reims("set " + vm_ + " --extra-args \"-set drive.disk.l2-cache-size=32M -set drive.disk.cache.no-flush=on\"");
+    if (toml.find("cache.no-flush=on") != std::string::npos && (display_args().empty() || toml.find("\"-display\"") != std::string::npos)) return;
+    reims("set " + vm_ + " --extra-args \"-set drive.disk.l2-cache-size=32M -set drive.disk.cache.no-flush=on" + display_args() + "\"");
+}
+
+// VMware SVGA shows macOS in QEMU's own window (-display gtk); Orchard never shows macOS's whole
+// screen, so a later -display none (QEMU keeps the last) hides it, as REIMS_VGPU_WINDOW=0 does
+// for reims-vgpu. VNC and screendumps still see the screen.
+std::string Provisioner::display_args() const {
+    return read_all(vm_dir_ + "\\vm.toml").find("graphics = \"vmware-svga\"") != std::string::npos ? " -display none" : "";
 }
 
 bool Provisioner::step_boot_recovery(bool* setup_detected) {
@@ -1210,7 +1218,7 @@ bool Provisioner::step_first_boot_setup() {
         for (auto& c : d) if (c == '\\') c = '/';
         reims("set " + vm_ + " --extra-args \"-vnc 127.0.0.1:15,display=gfx -set drive.disk.detect-zeroes=on -set drive.disk.l2-cache-size=32M"
               " -qmp " + qemu_extra_arg("unix:" + qemu_option_path(d) + "/wsm-in.sock,server=on,wait=off") +
-              " -qmp " + qemu_extra_arg("unix:" + qemu_option_path(d) + "/wsm-cap.sock,server=on,wait=off") + "\"");
+              " -qmp " + qemu_extra_arg("unix:" + qemu_option_path(d) + "/wsm-cap.sock,server=on,wait=off") + display_args() + "\"");
     }
     std::error_code ec;
     fs::remove_all(dir, ec);   // holds the password in clear text
@@ -1545,9 +1553,18 @@ void Provisioner::run() {
             fail(start_failure("Unable to find a Vulkan driver", ""));
             return;
         }
-        if (vulkan_below_floor(gpu)) {
-            fail(vulkan_floor_message(gpu.name, std::to_string(gpu.vulkan_api_major) + "." + std::to_string(gpu.vulkan_api_minor)));
-            return;
+        compat_graphics_ = vulkan_below_floor(gpu);
+        if (compat_graphics_) {
+            log("compatibility graphics: " + gpu.name + " is below Vulkan 1.3; macOS uses VMware SVGA (no GPU acceleration)");
+            // A runtime defined before (an earlier try that stopped at 42 %) still names reims-vgpu.
+            const std::string toml = read_all(vm_dir_ + "\\vm.toml");
+            if (!toml.empty() && toml.find("graphics = \"vmware-svga\"") == std::string::npos &&
+                !fs::exists(root_ + "\\runtime\\config\\runtime-ready.json")) {
+                std::string out;
+                const int rc = reims("set " + vm_ + " --graphics vmware-svga", &out);
+                log("reims-ctl set " + vm_ + " --graphics vmware-svga -> " + std::to_string(rc));
+                if (rc != 0) { fail("Orchard couldn't switch macOS to compatibility graphics for this PC's graphics card."); return; }
+            }
         }
     }
     MEMORYSTATUSEX memory{}; memory.dwLength = sizeof(memory);
@@ -1639,8 +1656,11 @@ std::string Provisioner::checks_json(const ProvPlan& p) const {
     const auto gpu = wsm::core::probe_primary_gpu();
     if (!gpu.vulkan_supported) checks.push_back({"graphics", "fail", "Graphics", start_failure_text("Unable to find a Vulkan driver", "")});
     else if (vulkan_below_floor(gpu))
-        checks.push_back({"graphics", "fail", "Graphics", vulkan_floor_message(gpu.name, std::to_string(gpu.vulkan_api_major) + "." +
-                          std::to_string(gpu.vulkan_api_minor))});
+        checks.push_back({"graphics", "warn", "Graphics", gpu.name + " supports Vulkan " + std::to_string(gpu.vulkan_api_major) + "." +
+                          std::to_string(gpu.vulkan_api_minor) + ", below the 1.3 that Orchard's accelerated Mac graphics need. "
+                          "Orchard uses compatibility graphics instead: macOS works, but it is noticeably slower, and apps that "
+                          "need Metal graphics (games, iOS Simulator, many video and 3D apps) won't open. A newer graphics card "
+                          "(NVIDIA GTX 900 series, AMD RX 400 series or newer) gives full speed."});
     else checks.push_back({"graphics", "ok", "Graphics", gpu.name + " (Vulkan " + std::to_string(gpu.vulkan_api_major) + "." +
                            std::to_string(gpu.vulkan_api_minor) + ")"});
     if (!ssh_tools_available()) checks.push_back({"openssh", "fail", "OpenSSH Client", ssh_tools_missing_message()});

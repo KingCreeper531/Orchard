@@ -232,11 +232,16 @@ void RuntimeHost::apply_profile() {
     // held open for input and frame capture (QEMU serves one client per QMP socket).
     std::string d = vm_dir_;
     for (auto& c : d) if (c == '\\') c = '/';
+    // Compatibility graphics (VMware SVGA, set up on PCs whose card is below Vulkan 1.3) shows
+    // macOS in QEMU's own window; a later -display none hides it (QEMU keeps the last).
+    const bool svga = all.find("graphics = \"vmware-svga\"") != std::string::npos;
     if (all.find("unix:" + d + "/wsm-cap.sock") == std::string::npos ||
-        all.find("l2-cache-size=32M") == std::string::npos) {
+        all.find("l2-cache-size=32M") == std::string::npos ||
+        (svga && all.find("\"-display\"") == std::string::npos)) {
         reims("set " + vm_ + " --extra-args \"-vnc 127.0.0.1:15,display=gfx -set drive.disk.detect-zeroes=on -set drive.disk.l2-cache-size=32M"
               " -qmp " + qemu_extra_arg("unix:" + qemu_option_path(d) + "/wsm-in.sock,server=on,wait=off") +
-              " -qmp " + qemu_extra_arg("unix:" + qemu_option_path(d) + "/wsm-cap.sock,server=on,wait=off") + "\"");
+              " -qmp " + qemu_extra_arg("unix:" + qemu_option_path(d) + "/wsm-cap.sock,server=on,wait=off") +
+              (svga ? " -display none" : "") + "\"");
     }
     std::string v = profile_state();
     if (v.empty() || v == "0") {

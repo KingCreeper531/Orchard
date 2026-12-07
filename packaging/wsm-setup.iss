@@ -1,12 +1,12 @@
 ; Orchard, built from WSM (github.com/mxhm11cr/WSM, Apache License 2.0). Same AppId and folder as WSM, so it
 ; replaces (upgrades) an installed WSM and keeps its macOS runtime, apps and settings.
-; Build with ISCC /DStageDir="..." /DMyAppVersion="0.3.0" wsm-setup.iss
+; Build with ISCC /DStageDir="..." /DMyAppVersion="0.3.1-beta1" wsm-setup.iss
 #ifndef MyAppVersion
-  #define MyAppVersion "0.3.0"
+  #define MyAppVersion "0.3.1-beta1"
 #endif
 ; The numeric part (0.2.7-dev -> 0.2.7.0) for the file version fields, which take only digits.
 #ifndef MyFileVersion
-  #define MyFileVersion "0.3.0.0"
+  #define MyFileVersion "0.3.1.0"
 #endif
 #ifndef AppIdValue
   #define AppIdValue "{{FC777B63-3C0A-4B29-9E05-817D50AA8BA9}"

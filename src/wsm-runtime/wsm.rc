@@ -4,8 +4,8 @@
 // What Task Manager and file Properties show. Numbers follow kWsmVersion (version.hpp).
 // Plain values: this rc.exe call has no include path for winver.h.
 1 VERSIONINFO
-FILEVERSION 0,3,0,0
-PRODUCTVERSION 0,3,0,0
+FILEVERSION 0,3,1,0
+PRODUCTVERSION 0,3,1,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -15,8 +15,8 @@ BEGIN
         BEGIN
             VALUE "FileDescription", "Orchard"
             VALUE "ProductName", "Orchard"
-            VALUE "ProductVersion", "0.3.0"
-            VALUE "FileVersion", "0.3.0"
+            VALUE "ProductVersion", "0.3.1-beta1"
+            VALUE "FileVersion", "0.3.1-beta1"
             VALUE "LegalCopyright", "Based on WSM (github.com/mxhm11cr/WSM), Apache License 2.0"
         END
     END

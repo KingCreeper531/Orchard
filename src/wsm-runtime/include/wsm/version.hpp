@@ -4,5 +4,5 @@
 namespace wsm {
 // Orchard's version. Each release bumps it: the updater offers a GitHub release only when its
 // tag is newer (compare_versions), and WSM 0.2.x installs see Orchard as an upgrade.
-inline constexpr const char* kWsmVersion = "0.3.0";
+inline constexpr const char* kWsmVersion = "0.3.1-beta1";
 }

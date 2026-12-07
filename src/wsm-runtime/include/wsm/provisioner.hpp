@@ -88,6 +88,10 @@ private:
     bool request_guest_restart() const;
     bool skip_setup_assistant_via_ssh() const;
     void apply_install_io_profile();
+    // Compatibility graphics: this PC's graphics card is below Vulkan 1.3, which reims-vgpu needs,
+    // so macOS runs on QEMU's VMware SVGA instead (no GPU acceleration: slower, no Metal apps).
+    bool compat_graphics_ = false;
+    std::string display_args() const;   // " -display none" on VMware SVGA (QEMU's own window otherwise)
     bool wait_for_first_sign_in();
     bool click_blue_button(int* clicked_step = nullptr); // Apple's first-run "Get Started"/"Continue", if on screen
 

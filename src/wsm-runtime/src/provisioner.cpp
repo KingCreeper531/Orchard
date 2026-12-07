@@ -16,6 +16,7 @@
 #include "wsm/drive_kind.hpp"
 #include "wsm/vm_guest_detect.hpp"
 #include "wsm/setup_checks.hpp"
+#include "wsm/software_metal.hpp"
 
 #include <windows.h>
 #include <intrin.h>
@@ -530,7 +531,7 @@ bool Provisioner::step_create_runtime() {
     const int ssh_port = pick_free_ssh_port(kDefaultSshPort);
     int rc = reims("create wsm-default" + source + " --memory " + memory_arg + " --cpus " + std::to_string(setup_cpus) +
                    " --ssh-port " + std::to_string(ssh_port > 0 ? ssh_port : kDefaultSshPort) + " --network false --audio false" +
-                   (compat_graphics_ ? " --graphics vmware-svga" : ""), &create_output);
+                   (compat_graphics_ && !software_metal_ ? " --graphics vmware-svga" : ""), &create_output);
     if (rc != 0) {
         if (create_output.find("a VM named wsm-default already exists") != std::string::npos)
             fail("An Orchard runtime with this name is already registered elsewhere. Save a diagnostic report so the existing runtime can be located safely.");
@@ -539,6 +540,11 @@ bool Provisioner::step_create_runtime() {
         return false;
     }
     reims("set wsm-default --env REIMS_VGPU_WINDOW=1");
+    if (software_metal_) {
+        const int sm = reims("set wsm-default" + software_metal_set_args(root_));
+        log("reims-ctl set wsm-default (software Metal) -> " + std::to_string(sm));
+        if (sm != 0 && !fall_back_from_software_metal("reims-ctl didn't take the software Metal settings")) return false;
+    }
     // Keep the entire 128 GiB qcow2 L2 metadata table (16 MiB) in RAM during installation so
     // macOS's ~200 GB of install I/O never thrashes NTFS with metadata seeks.
     apply_install_io_profile();
@@ -565,13 +571,36 @@ std::string Provisioner::display_args() const {
     return read_all(vm_dir_ + "\\vm.toml").find("graphics = \"vmware-svga\"") != std::string::npos ? " -display none" : "";
 }
 
+// Software Metal didn't work on this PC (the translator refused lavapipe, or its settings didn't
+// take): macOS goes on with VMware SVGA, without Metal, rather than stopping setup.
+bool Provisioner::fall_back_from_software_metal(const std::string& why) {
+    log("software Metal: " + why + "; using VMware SVGA (no Metal) instead");
+    software_metal_ = false;
+    // Remembered, so the runtime doesn't move macOS back onto lavapipe after setup (runtime_host.cpp).
+    std::ofstream(root_ + "\\runtime\\config\\software-metal-refused") << why << "\n";
+    std::string out;
+    const int rc = reims("set " + vm_ + " --graphics vmware-svga" + software_metal_clear_args(), &out);
+    log("reims-ctl set " + vm_ + " --graphics vmware-svga -> " + std::to_string(rc));
+    if (rc != 0) { fail("Orchard couldn't switch macOS to compatibility graphics for this PC's graphics card."); return false; }
+    apply_install_io_profile();   // VMware SVGA's -display none
+    return true;
+}
+
 bool Provisioner::step_boot_recovery(bool* setup_detected) {
     if (setup_detected) *setup_detected = false;
     set(ProvState::BootingRecovery, 42, "Starting the macOS installer");
     apply_install_io_profile();
     if (!vm_running()) {
         std::string out;
-        if (reims("start wsm-default", &out) != 0) { fail(start_failure(out, "The macOS installer didn't start.")); return false; }
+        int rc = reims("start wsm-default", &out);
+        if (rc != 0 && compat_graphics_ && metal_device_refused(out) &&
+            toml_uses_software_metal(read_all(vm_dir_ + "\\vm.toml"))) {
+            log("the Metal translator refused lavapipe: " + out.substr(0, 400));
+            if (!fall_back_from_software_metal("the Metal translator refused the software driver")) return false;
+            out.clear();
+            rc = reims("start wsm-default", &out);
+        }
+        if (rc != 0) { fail(start_failure(out, "The macOS installer didn't start.")); return false; }
     }
     // Recovery's desktop is a mostly-dark full-screen picture; wait until it has drawn and settled.
     // On a retry of an already-installed macOS, sshd can answer while the screen is still on the
@@ -1554,7 +1583,22 @@ void Provisioner::run() {
             return;
         }
         compat_graphics_ = vulkan_below_floor(gpu);
-        if (compat_graphics_) {
+        // software-metal-refused: the translator refused lavapipe on this PC before (delete the file
+        // to try software Metal again).
+        software_metal_ = compat_graphics_ && software_metal_available(root_) &&
+                          !fs::exists(root_ + "\\runtime\\config\\software-metal-refused");
+        if (software_metal_) {
+            log("software Metal: " + gpu.name + " is below Vulkan 1.3; macOS's Metal runs on the processor (Mesa lavapipe)");
+            // A runtime defined before (an earlier try, or 0.3.1-beta1's VMware SVGA) is moved onto it.
+            const std::string toml = read_all(vm_dir_ + "\\vm.toml");
+            if (!toml.empty() && !fs::exists(root_ + "\\runtime\\config\\runtime-ready.json") &&
+                (toml.find("graphics = \"vmware-svga\"") != std::string::npos || !toml_uses_software_metal_at(toml, root_))) {
+                std::string out;
+                const int rc = reims("set " + vm_ + " --graphics reims-vgpu" + software_metal_set_args(root_), &out);
+                log("reims-ctl set " + vm_ + " --graphics reims-vgpu (software Metal) -> " + std::to_string(rc));
+                if (rc != 0 && !fall_back_from_software_metal("reims-ctl didn't take the software Metal settings")) return;
+            }
+        } else if (compat_graphics_) {
             log("compatibility graphics: " + gpu.name + " is below Vulkan 1.3; macOS uses VMware SVGA (no GPU acceleration)");
             // A runtime defined before (an earlier try that stopped at 42 %) still names reims-vgpu.
             const std::string toml = read_all(vm_dir_ + "\\vm.toml");
@@ -1655,6 +1699,12 @@ std::string Provisioner::checks_json(const ProvPlan& p) const {
     else checks.push_back({"virtualization", "ok", "Virtualization", "Windows Hypervisor Platform is ready"});
     const auto gpu = wsm::core::probe_primary_gpu();
     if (!gpu.vulkan_supported) checks.push_back({"graphics", "fail", "Graphics", start_failure_text("Unable to find a Vulkan driver", "")});
+    else if (vulkan_below_floor(gpu) && software_metal_available(root_))
+        checks.push_back({"graphics", "warn", "Graphics", gpu.name + " supports Vulkan " + std::to_string(gpu.vulkan_api_major) + "." +
+                          std::to_string(gpu.vulkan_api_minor) + ", below the 1.3 that Orchard's accelerated Mac graphics need. "
+                          "Orchard draws macOS's graphics on the processor instead (software Metal): Mac apps, Metal ones "
+                          "included, work, but everything is slower than on a newer graphics card and uses more of the processor. "
+                          "A newer card (NVIDIA GTX 900 series, AMD RX 400 series or newer) gives full speed."});
     else if (vulkan_below_floor(gpu))
         checks.push_back({"graphics", "warn", "Graphics", gpu.name + " supports Vulkan " + std::to_string(gpu.vulkan_api_major) + "." +
                           std::to_string(gpu.vulkan_api_minor) + ", below the 1.3 that Orchard's accelerated Mac graphics need. "

@@ -1,0 +1,11 @@
+{
+    "file_format_version": "1.1.2",
+    "layer": {
+        "name": "VK_LAYER_ORCHARD_qpc_timestamps",
+        "type": "GLOBAL",
+        "library_path": ".\\orchard_qpc_layer.dll",
+        "api_version": "1.4.0",
+        "implementation_version": "1",
+        "description": "Adds the QueryPerformanceCounter time domain for Orchard's Metal translator"
+    }
+}

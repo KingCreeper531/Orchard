@@ -9,6 +9,7 @@
 param(
     [string]$FromInstall = (Join-Path $env:LOCALAPPDATA 'Programs\WSM'),
     [string]$BinDir = "",
+    [string]$MesaDir = "",
     [string]$Iscc = ""
 )
 
@@ -34,6 +35,7 @@ $fileVersion = ($numbers[0..3] -join '.')
 
 $releaseArgs = @{ Version = $version; NoZip = $true; FromInstall = $FromInstall }
 if ($BinDir) { $releaseArgs.BinDir = $BinDir }
+if ($MesaDir) { $releaseArgs.MesaDir = $MesaDir }
 & (Join-Path $PSScriptRoot 'build-release.ps1') @releaseArgs
 $stage = Join-Path $root "dist\WSM-$version-win64"
 

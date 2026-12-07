@@ -1,0 +1,33 @@
+Mesa 3D (lavapipe / llvmpipe Vulkan driver)
+https://mesa3d.org  -  source: https://gitlab.freedesktop.org/mesa/mesa
+Shipped in Orchard as runtime\metal-compat\vulkan_lvp.dll and lvp_icd.x86_64.json:
+Mesa 26.3.1, the MSVC release build of mesa-dist-win (https://github.com/pal1000/mesa-dist-win),
+archive mesa3d-26.3.1-release-msvc.7z, SHA-256
+64e84cf13d67dd354640bf443ed0445e6a83afd06a5729f0750b3744d633b3f1. Unmodified.
+
+The Mesa code in this driver is licensed under the MIT license below; individual files carry
+their own copyright notices (among them VMware, Inc., Red Hat, Intel Corporation, Valve
+Corporation, Collabora Ltd. and the Mesa contributors). The driver binary also contains LLVM
+(see LLVM-LICENSE.txt) and may contain other libraries Mesa builds in (such as SPIRV-Tools and
+zstd), each under its own permissive license; see the Mesa source for the complete notices.
+
+Copyright (C) 1999-2007 Brian Paul   All Rights Reserved.
+Copyright (C) The Mesa contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the "Software"),
+to deal in the Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, sublicense,
+and/or sell copies of the Software, and to permit persons to whom the
+Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included
+in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR
+OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+OTHER DEALINGS IN THE SOFTWARE.

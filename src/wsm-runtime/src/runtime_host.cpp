@@ -5,6 +5,8 @@
 #include "wsm/process_identity.hpp"
 #include "wsm/vm_health.hpp"
 #include "wsm/ssh_port.hpp"
+#include "wsm/software_metal.hpp"
+#include "wsm/host_probe.hpp"
 
 #include <windows.h>
 #include <psapi.h>
@@ -166,7 +168,9 @@ bool RuntimeHost::ensure_running(std::string& err, uint64_t* took_ms) {
     apply_profile();
     ensure_free_ssh_port();
     std::string out;
-    if (reims("start " + vm_, &out) != 0) { err = "The macOS runtime didn't start."; return false; }
+    int rc = reims("start " + vm_, &out);
+    if (rc != 0 && fall_back_to_svga(out)) { out.clear(); rc = reims("start " + vm_, &out); }
+    if (rc != 0) { err = "The macOS runtime didn't start."; return false; }
     return done();
 }
 
@@ -208,6 +212,56 @@ void RuntimeHost::ensure_free_ssh_port() {
             << "SSH port " << current << " is used by another program; the runtime now uses " << next << "\n";
 }
 
+// The installed runtime's graphics for this PC (software_metal.hpp). Returns whether vm.toml changed.
+//  - VMware SVGA (0.3.1-beta1's compatibility graphics, set only for a card below Vulkan 1.3) moves
+//    to reims-vgpu on lavapipe, where this install has the files: macOS gains Metal.
+//  - lavapipe at another install's path is pointed at this one's.
+//  - lavapipe on a PC whose card now has Vulkan 1.3 goes back to the card.
+bool RuntimeHost::apply_graphics(const std::string& toml) {
+    auto note = [this](const std::string& m) { std::ofstream(root_ + "\\logs\\runtime.log", std::ios::app) << m << "\n"; };
+    const bool svga = toml.find("graphics = \"vmware-svga\"") != std::string::npos;
+    const bool lvp = toml_uses_software_metal(toml);
+    if (svga && !std::filesystem::exists(root_ + "\\runtime\\config\\software-metal-refused") && software_metal_available(root_)) {
+        const int rc = reims("set " + vm_ + " --graphics reims-vgpu" + software_metal_set_args(root_));
+        note("Compatibility graphics -> software Metal (lavapipe): reims-ctl set -> " + std::to_string(rc));
+        return true;
+    }
+    if (!lvp) return false;
+    const auto gpu = wsm::core::probe_primary_gpu();
+    const bool card_ok = gpu.vulkan_supported &&
+        (gpu.vulkan_api_major > 1 || (gpu.vulkan_api_major == 1 && gpu.vulkan_api_minor >= 3));
+    if (card_ok) {
+        const int rc = reims("set " + vm_ + software_metal_clear_args());
+        note(gpu.name + " has Vulkan 1.3: software Metal off, macOS uses the graphics card: reims-ctl set -> " + std::to_string(rc));
+        return true;
+    }
+    if (!toml_uses_software_metal_at(toml, root_) && software_metal_available(root_)) {
+        const int rc = reims("set " + vm_ + software_metal_set_args(root_));
+        note("software Metal pointed at this installation's files: reims-ctl set -> " + std::to_string(rc));
+        return true;
+    }
+    return false;
+}
+
+// The Metal translator refused lavapipe at start (an old Vulkan loader that skips the layer, say):
+// macOS goes on with VMware SVGA, without Metal, rather than not starting at all.
+bool RuntimeHost::fall_back_to_svga(const std::string& start_output) {
+    std::string toml;
+    {
+        std::ifstream f(vm_dir_ + "\\vm.toml");
+        toml.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    }
+    if (!toml_uses_software_metal(toml) || !metal_device_refused(start_output)) return false;
+    // Remembered, so later starts don't move it back onto lavapipe (each move rebuilds OpenCore).
+    std::ofstream(root_ + "\\runtime\\config\\software-metal-refused") << start_output.substr(0, 400) << "\n";
+    const int rc = reims("set " + vm_ + " --graphics vmware-svga" + software_metal_clear_args());
+    std::ofstream(root_ + "\\logs\\runtime.log", std::ios::app)
+        << "The Metal translator refused the software driver; compatibility graphics (VMware SVGA) instead: reims-ctl set -> " << rc << "\n";
+    if (rc != 0) return false;
+    apply_profile();   // its -display none
+    return true;
+}
+
 void RuntimeHost::apply_profile() {
     // v1: frames pushed by QEMU's VNC server (key -> pixel ~46 ms instead of ~580 ms with
     // screendumps), and zero writes stored as nothing (so the image can shrink). Before this was
@@ -226,6 +280,10 @@ void RuntimeHost::apply_profile() {
     if (std::filesystem::exists(root_ + "\\runtime\\config\\runtime-ready.json") &&
         all.find("REIMS_VGPU_WINDOW = \"0\"") == std::string::npos)
         reims("set " + vm_ + " --env REIMS_VGPU_WINDOW=0");
+    if (std::filesystem::exists(root_ + "\\runtime\\config\\runtime-ready.json") && apply_graphics(all)) {
+        std::ifstream toml(vm_dir_ + "\\vm.toml");
+        all.assign(std::istreambuf_iterator<char>(toml), std::istreambuf_iterator<char>());
+    }
     // WSM's QEMU options, checked against vm.toml itself (setup replaces the extra args, so a
     // marker file could claim options that are gone): frames pushed by QEMU's VNC server, zero
     // writes stored as nothing (so the image can shrink), and two QMP sockets of WSM's own,
@@ -237,7 +295,7 @@ void RuntimeHost::apply_profile() {
     const bool svga = all.find("graphics = \"vmware-svga\"") != std::string::npos;
     if (all.find("unix:" + d + "/wsm-cap.sock") == std::string::npos ||
         all.find("l2-cache-size=32M") == std::string::npos ||
-        (svga && all.find("\"-display\"") == std::string::npos)) {
+        svga != (all.find("\"-display\"") != std::string::npos)) {   // VMware SVGA's -display none, or one left from it
         reims("set " + vm_ + " --extra-args \"-vnc 127.0.0.1:15,display=gfx -set drive.disk.detect-zeroes=on -set drive.disk.l2-cache-size=32M"
               " -qmp " + qemu_extra_arg("unix:" + qemu_option_path(d) + "/wsm-in.sock,server=on,wait=off") +
               " -qmp " + qemu_extra_arg("unix:" + qemu_option_path(d) + "/wsm-cap.sock,server=on,wait=off") +

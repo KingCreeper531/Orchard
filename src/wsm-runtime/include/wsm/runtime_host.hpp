@@ -56,6 +56,8 @@ public:
 private:
     int reims(const std::string& args, std::string* out = nullptr) const;
     void apply_profile();          // once per runtime: WSM's QEMU options (VNC frames, zero detection)
+    bool apply_graphics(const std::string& toml);          // software Metal on cards below Vulkan 1.3
+    bool fall_back_to_svga(const std::string& start_output); // ... and VMware SVGA if it is refused
     // Moves the SSH forward to a free port when another program holds the configured one.
     void ensure_free_ssh_port();
     uint32_t pid() const;

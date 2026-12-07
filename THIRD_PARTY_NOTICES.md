@@ -17,6 +17,8 @@ are excluded from the default source-code license unless separately stated.
 | rebar | [OverlordDev/rebar](https://github.com/OverlordDev/rebar), local reference `4b233da0410c73cf2eb7539df545a3d5b33a74c7` | MIT; copyright OverlordDev. [License](LICENSES/third-party/rebar-LICENSE.txt). |
 | Microsoft WebView2 SDK / static loader | [Microsoft.Web.WebView2](https://www.nuget.org/packages/Microsoft.Web.WebView2), build dependency `1.0.4370.26` | [Microsoft license](LICENSES/third-party/WebView2-LICENSE.txt) and [notice](LICENSES/third-party/WebView2-NOTICE.txt). |
 | EDK2 firmware | [tianocore/edk2](https://github.com/tianocore/edk2) | Multiple upstream notices; packaged firmware notices are supplied as `licenses/edk2-licenses.txt`. |
+| Mesa (lavapipe Vulkan driver) | [mesa3d.org](https://mesa3d.org), Mesa 26.3.1 as built by [pal1000/mesa-dist-win](https://github.com/pal1000/mesa-dist-win) (MSVC release), shipped unmodified in `runtime/metal-compat` for graphics cards below Vulkan 1.3 | MIT; [license and details](LICENSES/third-party/Mesa-LICENSE.txt). The binary contains LLVM and may contain other permissively licensed libraries. |
+| LLVM (inside Mesa's driver) | [llvm/llvm-project](https://github.com/llvm/llvm-project), 23.1.6 | Apache-2.0 WITH LLVM-exception; [license](LICENSES/third-party/LLVM-LICENSE.txt). |
 | OpenCore | [acidanthera/OpenCorePkg](https://github.com/acidanthera/OpenCorePkg), acquired by runtime setup | Retains its upstream license and notices. It is not relicensed as WSM code. |
 
 The reference revisions identify the inspected local upstream checkouts, not

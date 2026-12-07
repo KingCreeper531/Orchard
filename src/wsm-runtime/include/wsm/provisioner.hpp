@@ -88,9 +88,13 @@ private:
     bool request_guest_restart() const;
     bool skip_setup_assistant_via_ssh() const;
     void apply_install_io_profile();
-    // Compatibility graphics: this PC's graphics card is below Vulkan 1.3, which reims-vgpu needs,
-    // so macOS runs on QEMU's VMware SVGA instead (no GPU acceleration: slower, no Metal apps).
+    // Compatibility graphics: this PC's graphics card is below Vulkan 1.3, which reims-vgpu needs.
+    // With software Metal (software_metal.hpp) macOS keeps reims-vgpu on Mesa's lavapipe: Metal
+    // drawn by the processor. Without its files, or if the translator refuses lavapipe, macOS
+    // runs on QEMU's VMware SVGA instead (no GPU acceleration: slower, no Metal apps).
     bool compat_graphics_ = false;
+    bool software_metal_ = false;
+    bool fall_back_from_software_metal(const std::string& why);
     std::string display_args() const;   // " -display none" on VMware SVGA (QEMU's own window otherwise)
     bool wait_for_first_sign_in();
     bool click_blue_button(int* clicked_step = nullptr); // Apple's first-run "Get Started"/"Continue", if on screen

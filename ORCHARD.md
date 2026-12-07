@@ -27,6 +27,13 @@ history lists each change and why. In short:
 - **Memory.** The Manager warns when Windows runs short of free memory (a likely cause of slow
   Mac apps), and recommends "Free memory when idle" on PCs with 16 GB or less.
 - **Setup.** One click switches on Windows Hypervisor Platform; tips for Apple Account sign-in.
+- **Older graphics cards (software Metal).** WSM's Mac graphics need a card with Vulkan 1.3. On
+  an older one (Vulkan 1.2, such as NVIDIA's GTX 600 and 700 series) Orchard draws macOS's
+  Metal graphics on the processor: Mesa's lavapipe driver, shipped in `runtime\metal-compat`,
+  under a small Vulkan layer of Orchard's (`src/metal-compat`) that gives it the one clock the
+  Metal translator also needs. Mac apps, Metal ones included, work, slower than on a newer card.
+  If the translator refuses it, macOS falls back to VMware SVGA graphics (no Metal) rather than
+  not starting. A 0.3.1-beta1 install on VMware SVGA moves onto software Metal at its next start.
 - **Mac Desktop.** Shows the wallpaper, Dock and desktop icons while it is open.
 - **Fixes.** Settings > Storage names the drive; the Add app tile no longer blinks.
 - **Earlier work in this fork.** Mac desktop window, chosen shared folders, signed updates,

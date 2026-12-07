@@ -15,8 +15,8 @@ BEGIN
         BEGIN
             VALUE "FileDescription", "Orchard"
             VALUE "ProductName", "Orchard"
-            VALUE "ProductVersion", "0.3.1-beta1"
-            VALUE "FileVersion", "0.3.1-beta1"
+            VALUE "ProductVersion", "0.3.1"
+            VALUE "FileVersion", "0.3.1"
             VALUE "LegalCopyright", "Based on WSM (github.com/mxhm11cr/WSM), Apache License 2.0"
         END
     END

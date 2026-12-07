@@ -92,3 +92,7 @@ add_executable(wsm_drag_out_tests wsm_drag_out_tests.cpp)
 target_link_libraries(wsm_drag_out_tests PRIVATE wsm-appman)
 target_compile_definitions(wsm_drag_out_tests PRIVATE WSM_TEST_SCRATCH="${CMAKE_CURRENT_BINARY_DIR}/drag_out_scratch")
 add_test(NAME wsm_drag_out_tests COMMAND wsm_drag_out_tests)
+
+add_executable(wsm_software_metal_tests wsm_software_metal_tests.cpp)
+target_include_directories(wsm_software_metal_tests PRIVATE ../src/wsm-runtime/include)
+add_test(NAME wsm_software_metal_tests COMMAND wsm_software_metal_tests)

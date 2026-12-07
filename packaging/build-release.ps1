@@ -12,12 +12,13 @@
 #   cache\cargo\bin\          reims-ctl.exe + reims-util.exe (runtime owner, OpenCore builder)
 #   runtime\reims-ctl\qemu\current\   QEMU with reims-vgpu, x86-64 only, debug info stripped
 #   runtime\reims-ctl\prebuilt\       the GPU option ROM and macOS GPU kexts
+#   runtime\metal-compat\             software Metal for cards below Vulkan 1.3 (Mesa lavapipe + Orchard's layer)
 #   licenses\
 #
 # -FromInstall <WSM folder> takes the runtime parts (reims-ctl, QEMU, GPU files, QEMU patch notes)
 # from an installed WSM instead of a full build tree, so WSM programs built with build.ps1 can be
 # packaged without building QEMU. Only those folders are read; never macOS, apps or settings.
-param([string]$Version = "", [switch]$NoZip, [string]$BinDir = "", [string]$QemuDir = "", [string]$FromInstall = "")
+param([string]$Version = "", [switch]$NoZip, [string]$BinDir = "", [string]$QemuDir = "", [string]$FromInstall = "", [string]$MesaDir = "")
 
 $ErrorActionPreference = 'Stop'
 $root  = Split-Path -Parent $PSScriptRoot
@@ -112,6 +113,25 @@ foreach ($marker in 'whpx_forward_startup_ipis', 'continuing without nested virt
 if (Test-Path $strip) {
     Get-ChildItem "$stage\runtime\reims-ctl\qemu\current\bin\*.exe" | ForEach-Object { & $strip --strip-debug $_.FullName }
 } else { Write-Warning "llvm-strip not found: QEMU ships with debug info (~170 MB more)" }
+
+# 3b. Software Metal (cards below Vulkan 1.3): Mesa's lavapipe driver, unmodified, from -MesaDir
+#     (the x64 folder of mesa-dist-win's MSVC release; default: the installation's copy), and
+#     Orchard's QPC time-domain layer from this build.
+if (-not $MesaDir -and $FromInstall) { $MesaDir = Join-Path $runtimeRoot 'runtime\metal-compat' }
+if (-not $MesaDir) { throw 'Pass -MesaDir: the folder with vulkan_lvp.dll and lvp_icd.x86_64.json' }
+$mc = "$stage\runtime\metal-compat"
+New-Item -ItemType Directory -Force -Path $mc | Out-Null
+foreach ($f in 'vulkan_lvp.dll', 'lvp_icd.x86_64.json') {
+    $p = Join-Path $MesaDir $f
+    if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { throw "missing software Metal file $f in $MesaDir" }
+    Copy-Item -LiteralPath $p $mc -Force
+}
+if ((Get-Content -Raw (Join-Path $mc 'lvp_icd.x86_64.json')) -notmatch 'vulkan_lvp\.dll') { throw 'lvp_icd.x86_64.json does not name vulkan_lvp.dll' }
+foreach ($f in 'orchard_qpc_layer.dll', 'VkLayer_orchard_qpc.json') {
+    $p = Join-Path $BinDir $f
+    if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { throw "missing $f in $BinDir - build first" }
+    Copy-Item -LiteralPath $p $mc -Force
+}
 
 # 4. Licences (QEMU is GPL-2.0: its source is the reims-vgpu checkout's QEMU tree).
 & (Join-Path $PSScriptRoot 'copy-licenses.ps1') -Root $root -Stage $stage -QemuDir $qemu

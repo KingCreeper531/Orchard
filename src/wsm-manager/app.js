@@ -245,7 +245,26 @@ function renderApps() {
     add.onclick = addApp;
   }
   shelf.appendChild(add);
+  applySearch();
 }
+
+// Toolbar search: hides tiles whose name doesn't match. Re-applied after every render, since the
+// shelf is rebuilt on each poll.
+function applySearch() {
+  const q = $("search").value.trim().toLowerCase();
+  let shown = 0;
+  $("shelf").querySelectorAll(".tile").forEach((t) => {
+    const name = (t.querySelector(".tile-name")?.textContent || "").toLowerCase();
+    const match = !q || (!t.classList.contains("add-tile") && name.includes(q));
+    t.classList.toggle("filtered-out", !match);
+    if (match) shown++;
+  });
+  $("no-results").hidden = !q || shown > 0;
+}
+$("search").addEventListener("input", applySearch);
+$("search").addEventListener("keydown", (e) => { if (e.key === "Escape") { $("search").value = ""; applySearch(); } });
+$("nav-system").onclick = () => $("system-apps").showModal();
+$("nav-apps").onclick = () => { $("search").value = ""; applySearch(); $("shelf").scrollTo({ top: 0 }); };
 
 function renderSystemApps(shelf) {
   let folder = shelf.querySelector(".system-folder");
@@ -291,7 +310,7 @@ function renderSystemApps(shelf) {
 
 // Known not to run (#62): say why, and let the user try anyway (detection can be wrong).
 function confirmOpenAnyway(app, message) {
-  return confirm(`${message || `${app.name} can't run in WSM's macOS.`}\n\nTry to open it anyway? It will most likely not open.`);
+  return confirm(`${message || `${app.name} can't run in Orchard's macOS.`}\n\nTry to open it anyway? It will most likely not open.`);
 }
 
 async function openApp(app, force = false) {
@@ -308,7 +327,7 @@ async function openApp(app, force = false) {
     }
     if (r.ok === false) toast(r.error || `${app.name} couldn't open.`, "bad");
     else if (r.hint) toast(r.hint);
-  } catch { toast("WSM's background service isn't responding. Close and reopen WSM.", "bad"); }
+  } catch { toast("Orchard's background service isn't responding. Close and reopen Orchard.", "bad"); }
   // Keep bouncing until its window shows up (or give up after a while).
   const t0 = Date.now();
   let checked = false;
@@ -366,7 +385,7 @@ async function addBuiltin(b) {
   if (state.install && state.install.running) { toast("Another app is being added. One moment."); return; }
   let r;
   try { r = await api("/api/apps/add-builtin", { method: "POST", body: b.path }); }
-  catch { toast("WSM's background service isn't responding. Close and reopen WSM.", "bad"); return; }
+  catch { toast("Orchard's background service isn't responding. Close and reopen Orchard.", "bad"); return; }
   if (!r.ok) { toast(r.error || `Couldn't add ${b.name}.`, "bad"); return; }
   state.install = { running: true, job: r.job, percent: 5, stage: "Getting ready", file: b.path.split("/").pop() };
   renderApps();
@@ -383,7 +402,7 @@ async function installFile(path) {
   } catch {}
   let r;
   try { r = await api("/api/apps/install", { method: "POST", body: path }); }
-  catch { toast("WSM's background service isn't responding. Close and reopen WSM.", "bad"); return; }
+  catch { toast("Orchard's background service isn't responding. Close and reopen Orchard.", "bad"); return; }
   if (!r.ok) { toast(r.error || `Couldn't install ${name}.`, "bad"); return; }
   state.install = { running: true, job: r.job, percent: 2, stage: "Getting ready", file: name };
   renderApps();
@@ -463,7 +482,7 @@ document.addEventListener("drop", (e) => {
   const files = e.dataTransfer?.files;
   if (files?.length && window.chrome?.webview?.postMessageWithAdditionalObjects)
     window.chrome.webview.postMessageWithAdditionalObjects("install", files);
-  else if (files?.length) toast("Drop files on the WSM window to install them.");
+  else if (files?.length) toast("Drop files on the Orchard window to install them.");
 });
 
 // ---------- context menu ----------
@@ -593,9 +612,9 @@ async function refreshUpdate() {
   const off = u.enabled === false;
   b.hidden = off; $("update-auto-row").hidden = off;
   if (off) { note.textContent = "Updates are off in this development build. Install new versions of this fork yourself."; clearTimeout(updatePoll); return; }
-  if (u.installing) { note.textContent = `Installing WSM ${u.latest}… WSM closes and opens again.`; b.textContent = "Updating"; }
+  if (u.installing) { note.textContent = `Installing Orchard ${u.latest}… Orchard closes and opens again.`; b.textContent = "Updating"; }
   else if (u.checking) { note.textContent = "Checking for updates…"; b.textContent = "Checking"; }
-  else if (u.available) { note.textContent = `WSM ${u.latest} is available.` + (u.winget ? " It installs through winget." : ""); b.textContent = `Update to ${u.latest}`; }
+  else if (u.available) { note.textContent = `Orchard ${u.latest} is available.` + (u.winget ? " It installs through winget." : ""); b.textContent = `Update to ${u.latest}`; }
   else if (u.error) { note.textContent = u.error; b.textContent = "Check now"; }
   else if (u.checked_at) { note.textContent = `Up to date. Last checked ${new Date(u.checked_at * 1000).toLocaleString()}.`; b.textContent = "Check now"; }
   else { note.textContent = "Checks for updates once a day."; b.textContent = "Check now"; }
@@ -604,11 +623,11 @@ async function refreshUpdate() {
 }
 $("update-action").onclick = async () => {
   if (updateState?.available) {
-    if (!confirm(`Install WSM ${updateState.latest} now? macOS shuts down and WSM closes during the update. Save your work in Mac apps first.`)) return;
+    if (!confirm(`Install Orchard ${updateState.latest} now? macOS shuts down and Orchard closes during the update. Save your work in Mac apps first.`)) return;
     $("update-action").disabled = true;
     const r = await api("/api/update/install", { method: "POST" });
     if (!r.ok) toast(r.error || "The update couldn't be started.", "bad");
-    else toast("Installing the update. WSM opens again when it's done.");
+    else toast("Installing the update. Orchard opens again when it's done.");
   } else {
     await api("/api/update/check", { method: "POST" });
   }
@@ -770,7 +789,7 @@ $("export-report").onclick = async () => {
 $("show-runtime-password").onclick = () => {
   const input = $("runtime-password");
   if (input.type === "text") { input.value = ""; input.type = "password"; $("show-runtime-password").textContent = "Show"; return; }
-  if (!window.chrome?.webview) { $("password-message").textContent = "Open WSM Manager to view the runtime password."; return; }
+  if (!window.chrome?.webview) { $("password-message").textContent = "Open Orchard to view the runtime password."; return; }
   window.chrome.webview.postMessage("runtime-password:get");
 };
 $("change-runtime-password").onclick = () => { $("password-change-form").hidden = !$("password-change-form").hidden; };
@@ -781,7 +800,7 @@ $("save-runtime-password").onclick = () => {
   if (value.length < 8 || value.length > 128 || !/^[\x20-\x7e]+$/.test(value)) {
     message.textContent = "Use 8–128 standard printable characters."; return;
   }
-  if (!window.chrome?.webview) { message.textContent = "Open WSM Manager to change the password."; return; }
+  if (!window.chrome?.webview) { message.textContent = "Open Orchard to change the password."; return; }
   $("save-runtime-password").disabled = true; message.textContent = "Changing password…";
   window.chrome.webview.postMessage("runtime-password:set:" + value);
 };
@@ -795,7 +814,7 @@ $("open-desktop").onclick = async () => {
     const r = await api("/api/stream/desktop", { method: "POST", body: "on" });
     if (r.ok === false) toast(r.error || "The Mac desktop couldn't open.", "bad");
     else if (!r.open) toast("Opening the Mac desktop…");
-  } catch { toast("WSM's background service isn't responding. Close and reopen WSM.", "bad"); }
+  } catch { toast("Orchard's background service isn't responding. Close and reopen Orchard.", "bad"); }
 };
 
 // ---------- toast ----------
@@ -856,10 +875,10 @@ async function checkStorageHealth(announce) {
   storageHealth = h;
   let note = $("storage-health");
   if (!h || h.ok !== false) {
-    if (note) { note.remove(); if (announce === true) { toast("WSM's storage location can be opened again.", "ok"); refreshRuntime(); } }
+    if (note) { note.remove(); if (announce === true) { toast("Orchard's storage location can be opened again.", "ok"); refreshRuntime(); } }
     return;
   }
-  if (announce === true) toast("WSM's storage location still can't be opened.", "bad");
+  if (announce === true) toast("Orchard's storage location still can't be opened.", "bad");
   if (!note) {
     note = document.createElement("div"); note.id = "storage-health"; note.className = "warn"; note.setAttribute("role", "alert");
     const again = document.createElement("button"); again.className = "btn"; again.type = "button";
@@ -869,7 +888,7 @@ async function checkStorageHealth(announce) {
     reset.textContent = "Use the default location";
     reset.onclick = async () => {
       const retry = storageHealth && storageHealth.retry_first;
-      if (!confirm("Use WSM's default storage location? macOS then has to be set up again. Nothing on the other drive is deleted." +
+      if (!confirm("Use Orchard's default storage location? macOS then has to be set up again. Nothing on the other drive is deleted." +
                    (retry ? "\n\nIf that drive is only locked or disconnected, select Cancel, unlock or reconnect it, then select Check again." : ""))) return;
       reset.disabled = true;
       const r = await api("/api/storage/reset", { method: "POST" }).catch(() => ({}));
@@ -887,7 +906,7 @@ setInterval(checkStorageHealth, 15000);
 
 $("free-space").onclick = async () => {
   const r = await api("/api/vm/compact", { method: "POST" }).catch(() => null);
-  toast(r && r.ok ? "WSM will free up space the next time no Mac app is open for a few minutes." : "Couldn't schedule that. Try again.", r && r.ok ? "ok" : "bad");
+  toast(r && r.ok ? "Orchard will free up space the next time no Mac app is open for a few minutes." : "Couldn't schedule that. Try again.", r && r.ok ? "ok" : "bad");
 };
 
 refreshApps();

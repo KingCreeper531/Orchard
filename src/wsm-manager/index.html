@@ -3,50 +3,64 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>WSM</title>
+  <title>Orchard</title>
   <link rel="stylesheet" href="/ui/styles.css" />
 </head>
-<body>
-  <div class="aurora" aria-hidden="true"><i></i><i></i><i></i></div>
+<body class="app">
+  <nav class="sidebar" aria-label="Orchard">
+    <div class="sb-brand"><img src="/ui/orchard.png" alt="" /><b>Orchard</b></div>
+    <div class="sb-section">Library</div>
+    <button class="sb-item on" id="nav-apps" type="button" aria-current="page">
+      <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="3" width="5.5" height="5.5" rx="1.6"/><rect x="11.5" y="3" width="5.5" height="5.5" rx="1.6"/><rect x="3" y="11.5" width="5.5" height="5.5" rx="1.6"/><rect x="11.5" y="11.5" width="5.5" height="5.5" rx="1.6"/></svg>
+      <span>Applications</span>
+    </button>
+    <button class="sb-item" id="nav-system" type="button">
+      <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2.5 6V5a1.5 1.5 0 0 1 1.5-1.5h3.6l1.6 1.8H16A1.5 1.5 0 0 1 17.5 6.8V15a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 15z"/><path d="M2.5 8h15"/></svg>
+      <span>System Apps</span>
+    </button>
+    <button class="sb-item" id="open-desktop" type="button" title="The whole Mac desktop in one window">
+      <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="2.5" y="3.5" width="15" height="10" rx="1.5"/><path d="M7 16.5h6M10 13.5v3"/></svg>
+      <span>Mac Desktop</span>
+    </button>
+    <div class="sb-section">Orchard</div>
+    <button class="sb-item" id="open-settings" type="button">
+      <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="2.6"/><path d="M10 2.5v2M10 15.5v2M17.5 10h-2M4.5 10h-2M15.3 4.7l-1.4 1.4M6.1 13.9l-1.4 1.4M15.3 15.3l-1.4-1.4M6.1 6.1L4.7 4.7"/></svg>
+      <span>Settings</span>
+    </button>
+    <p class="pill sb-status" id="status" role="status" aria-live="polite">
+      <span class="orb" aria-hidden="true"></span>
+      <span id="status-text">Checking the runtime…</span>
+      <button class="link" id="status-action" hidden></button>
+    </p>
+  </nav>
 
   <main class="well" id="library" aria-labelledby="lib-title">
     <header class="lib-head">
-      <div class="brand">
-        <img class="brand-mark" src="/ui/wsm.png" alt="" />
-        <div>
-          <h1 id="lib-title">Mac apps <span class="count" id="count" hidden></span></h1>
-          <p class="pill" id="status" role="status" aria-live="polite">
-            <span class="orb" aria-hidden="true"></span>
-            <span id="status-text">Checking the runtime…</span>
-            <button class="link" id="status-action" hidden></button>
-          </p>
-        </div>
+      <div class="tb-title">
+        <h1 id="lib-title">Applications</h1>
+        <span class="count" id="count" hidden></span>
       </div>
       <div class="lib-actions">
-        <button class="btn primary" id="add-app">
+        <label class="search">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5l3 3"/></svg>
+          <input id="search" type="search" placeholder="Search" aria-label="Search apps" autocomplete="off" spellcheck="false" />
+        </label>
+        <button class="tb-btn" id="add-app" type="button" title="Install an app" aria-label="Install an app">
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>
-          Install app
-        </button>
-        <button class="icon-btn" id="open-desktop" aria-label="Mac desktop" title="Mac desktop: all of macOS in one window">
-          <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="2.5" y="3.5" width="15" height="10" rx="1.5"/><path d="M7 16.5h6M10 13.5v3"/></svg>
-        </button>
-        <button class="icon-btn" id="open-settings" aria-label="Settings" title="Settings">
-          <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="2.6"/><path d="M10 2.5v2M10 15.5v2M17.5 10h-2M4.5 10h-2M15.3 4.7l-1.4 1.4M6.1 13.9l-1.4 1.4M15.3 15.3l-1.4-1.4M6.1 6.1L4.7 4.7"/></svg>
         </button>
       </div>
     </header>
 
     <section class="shelf" id="shelf" aria-label="Installed apps"></section>
+    <p class="no-results" id="no-results" hidden>No apps match your search.</p>
 
     <section class="empty" id="empty" hidden>
       <div class="stack" aria-hidden="true">
-        <span></span>
         <span><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></span>
-        <span></span>
       </div>
-      <h2>Bring your first Mac app</h2>
+      <h2>No Mac apps yet</h2>
       <p>Drop a <kbd>.dmg</kbd>, <kbd>.pkg</kbd>, <kbd>.zip</kbd> or <kbd>.app</kbd> here, or double-click one in File Explorer. It lands on your Desktop and in Start, and opens in its own window.</p>
-      <button class="btn primary" id="empty-add">Choose a file</button>
+      <button class="btn primary" id="empty-add">Choose a File…</button>
     </section>
   </main>
 
@@ -60,15 +74,13 @@
 
   <div class="scrim" id="scrim" hidden></div>
   <dialog id="system-apps" class="system-apps-dialog" aria-labelledby="system-apps-title">
-    <header><h2 id="system-apps-title">System Apps</h2><form method="dialog"><button class="icon-btn" aria-label="Close System Apps">✕</button></form></header>
+    <header><h2 id="system-apps-title">System Apps</h2><form method="dialog"><button class="btn" aria-label="Close System Apps">Done</button></form></header>
     <section id="system-apps-grid" class="shelf" aria-label="System applications"></section>
   </dialog>
   <aside class="settings" id="settings" aria-labelledby="settings-title" aria-hidden="true">
     <header class="settings-head">
       <h2 id="settings-title">Settings</h2>
-      <button class="icon-btn" id="close-settings" aria-label="Close settings">
-        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
-      </button>
+      <button class="btn primary" id="close-settings" type="button">Done</button>
     </header>
 
     <div class="settings-body">
@@ -83,7 +95,7 @@
             <div><button class="btn" id="rt-toggle">Sleep</button> <button class="btn" id="rt-stop">Shut down</button></div>
           </div>
           <div class="row">
-            <div><div class="row-title">Start with Windows</div><div class="row-sub">Start WSM and its runtime automatically when you sign in.</div></div>
+            <div><div class="row-title">Start with Windows</div><div class="row-sub">Start Orchard and its runtime automatically when you sign in.</div></div>
             <button class="btn" id="auto-start-toggle" type="button" aria-pressed="false">Off</button>
           </div>
           <div class="row">
@@ -145,7 +157,7 @@
         <div class="group-card">
           <div class="password-settings">
             <div class="row-title">Runtime password</div>
-            <div class="row-sub">Use this password when a Mac app asks for authorization. WSM wakes the runtime when you change it.</div>
+            <div class="row-sub">Use this password when a Mac app asks for authorization. Orchard wakes the runtime when you change it.</div>
             <div class="password-line">
               <input id="runtime-password" type="password" readonly value="" placeholder="Hidden" autocomplete="off" aria-label="Current runtime password" />
               <button class="btn" id="show-runtime-password" type="button">Show</button>
@@ -204,7 +216,7 @@
         <div class="group-card">
           <div class="row">
             <div>
-              <div class="row-title">WSM <span id="update-current"></span></div>
+              <div class="row-title">Orchard <span id="update-current"></span></div>
               <div class="row-sub" id="update-note" role="status" aria-live="polite">Checks for updates once a day.</div>
             </div>
             <button class="btn" id="update-action">Check now</button>
@@ -239,7 +251,7 @@
         </div>
       </section>
 
-      <p class="about"><img src="/ui/wsm.png" alt="" /><span id="about">WSM 0.3</span></p>
+      <p class="about"><img src="/ui/orchard.png" alt="" /><span id="about">Orchard. Based on WSM (github.com/mxhm11cr/WSM), used and modified under the Apache License 2.0. macOS is a trademark of Apple Inc.; Orchard isn't affiliated with Apple.</span></p>
     </div>
   </aside>
 

@@ -56,7 +56,7 @@ history lists each change and why. In short:
   experimental notifications, covered windows and drag-out (see the git log).
 
 **Renamed from WSM.** Folders, files, programs (`orchardd`, `OrchardManager`, `orchard`,
-`orchardlaunch`), code and the macOS account are named Orchard. What a WSM or an earlier Orchard
+`orchardlaunch`), code and new Macs' account are named Orchard. What a WSM or an earlier Orchard
 left behind carries over:
 
 - The install folder `Programs\WSM` moves to `Programs\Orchard` when setup runs (an update that
@@ -66,9 +66,9 @@ left behind carries over:
 - A storage location chosen earlier keeps its name (`WSM-Runtime`); Orchard finds it by its path.
 - Restore points taken before the rename (`wsm-pre-update`) can still be restored or removed.
 - `WSM_ROOT`, `WSM_QMP_SOCKET` and `%LOCALAPPDATA%\WSM\root.txt` are still read.
-- The macOS account `wsm` becomes `orchard`, home folder included, at macOS's next start after an
-  update (`src/orchard-guest/provision/orchard-rename-account.sh`); `wsm` stays a second name of
-  the account and `/Users/wsm` a hidden link, for older builds and saved paths.
+- Macs set up from now on get the macOS account `orchard`. A Mac set up before keeps `wsm`: macOS
+  lets nothing move a home folder while it runs, not even root at startup. Orchard reads which
+  account each Mac has (`guest-user.txt` in its VM folder), and finds a hand-renamed one.
 
 Kept on purpose, because installed copies depend on them and nobody sees them: the VM's id
 `wsm-default`, the update manifest's format tag `wsm-update-v1`, taskbar ids `WSM.App.<bundle>`,

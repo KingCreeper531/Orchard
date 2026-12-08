@@ -915,7 +915,6 @@ void WindowStreamer::watch_loop() {
                                 if (desktop_on_.load()) desktop_dock();   // trim hid the Dock again
                                 prewarm_apps();
                                 mount_share();
-                                prepare_account_rename();
                                 // After the first app launch has had the disk to itself.
                                 std::thread([this] {
                                     for (int i = 0; i < 60 && running_.load(); ++i) Sleep(1000);
@@ -1029,17 +1028,6 @@ void WindowStreamer::setup_assistant_loop() {
             Sleep(2500);
         } else Sleep(1000);
     }
-}
-
-void WindowStreamer::prepare_account_rename() {
-    if (runtime_guest_user(root_) == kGuestUser) return;
-    std::string out;
-    if (guest_exec("id -un", &out, 15000) != 0) return;
-    while (!out.empty() && (out.back() == '\n' || out.back() == '\r' || out.back() == ' ')) out.pop_back();
-    if (out == kGuestUser) { save_runtime_guest_user(root_, kGuestUser); return; }   // renamed at this start
-    if (out != kLegacyGuestUser) return;
-    if (copy_to_guest(root_ + "\\src\\orchard-guest\\provision\\orchard-rename-account.sh", "Library/Caches/Orchard/orchard-rename-account.sh"))
-        guest_exec("sudo -n /bin/sh ~/Library/Caches/Orchard/orchard-rename-account.sh --arm", &out, 30000);
 }
 
 void WindowStreamer::post_setup_cleanup() {

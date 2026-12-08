@@ -1,7 +1,7 @@
 #pragma once
-// The macOS account Orchard signs in to over SSH. Setup creates "orchard". Macs set up before the
-// rename have "wsm" until it is renamed at their next start (orchard-rename-account.sh), and keep
-// "wsm" as a second name of the account, so a login as "wsm" keeps working afterwards.
+// The macOS account Orchard signs in to over SSH. Setup creates "orchard"; Macs set up before the
+// rename keep "wsm" (macOS lets nothing move a home folder while it runs, so it isn't renamed).
+// Should it be renamed by hand, setup's SSH check finds the other name and records it.
 // <vm dir>\guest-user.txt records which one this Mac has; without it, a Mac that already exists
 // was made before the rename.
 #include <filesystem>

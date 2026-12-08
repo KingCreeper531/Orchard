@@ -286,9 +286,6 @@ private:
     // Once, after setup: macOS is up and answering, so the installer is no longer needed.
     // Deletes its leftovers inside macOS and the installer images on Windows (~19 GB).
     void post_setup_cleanup();
-    // A Mac set up before the rename signs in as "wsm": its account becomes "orchard" at its
-    // next start (orchard-rename-account.sh). Once it has, Orchard signs in as "orchard".
-    void prepare_account_rename();
     // Instant start: recently used apps are read into macOS's memory, and the most recent one
     // is started hidden, so opening it only has to show a window that already exists.
     void prewarm_apps();

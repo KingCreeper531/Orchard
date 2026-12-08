@@ -178,18 +178,23 @@ static bool host_region(uint64_t addr, uint64_t *s, uint64_t *e, int *prot) {
     return true;
 }
 
-static void report_fault(const char *what, uint64_t addr) {
-    uint64_t pc;
-    uc_reg_read(uc, UC_ARM64_REG_PC, &pc);
-    fprintf(stderr, "arm64run: %s at %#llx (pc %#llx, thread %d)\n", what, addr, pc, cpu->id);
-}
-
 static const char *access_name(uc_mem_type type) {
     switch (type) {
     case UC_MEM_FETCH_UNMAPPED: case UC_MEM_FETCH_PROT: return "execution";
     case UC_MEM_WRITE_UNMAPPED: case UC_MEM_WRITE_PROT: return "write";
     default: return "read";
     }
+}
+
+// The program touched memory it can't: report it and end the program here. (Unicorn would only
+// stop at the end of the block, after running the rest of it without the failed access.)
+static void __attribute__((noreturn)) fatal_fault(const char *what, uc_mem_type type, uint64_t addr) {
+    uint64_t pc, lr;
+    uc_reg_read(uc, UC_ARM64_REG_PC, &pc);
+    uc_reg_read(uc, UC_ARM64_REG_LR, &lr);
+    fprintf(stderr, "arm64run: %s of %s at %#llx (pc %#llx, lr %#llx, thread %d)\n", access_name(type), what,
+            addr, pc, lr, cpu->id);
+    exit(134);
 }
 
 // The processor touched an address it doesn't have: if the host has memory there (the kernel
@@ -203,10 +208,7 @@ static bool hook_unmapped(uc_engine *u, uc_mem_type type, uint64_t addr, int siz
         map_missing(s, e, prot);
         return true;
     }
-    char what[64];
-    snprintf(what, sizeof what, "%s of unmapped memory", access_name(type));
-    report_fault(what, addr);
-    return false;
+    fatal_fault("unmapped memory", type, addr);
 }
 
 // The processor's view of the protection is out of date when another thread changed it: look again.
@@ -221,10 +223,7 @@ static bool hook_prot(uc_engine *u, uc_mem_type type, uint64_t addr, int size, i
         map_missing(s, e, prot);
         return true;
     }
-    char what[64];
-    snprintf(what, sizeof what, "%s of protected memory", access_name(type));
-    report_fault(what, addr);
-    return false;
+    fatal_fault("protected memory", type, addr);
 }
 
 // ---- loading Mach-O images

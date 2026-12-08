@@ -72,6 +72,7 @@ finish() {
 }
 fail() {
     log "not renamed: $*"
+    [ -n "$SUDOERS_NEW" ] && rm -f "$SUDOERS_NEW"
     finish "$(cat "$DIR/autologin-before-rename" 2>/dev/null || echo "$OLD")" keep
 }
 
@@ -90,16 +91,22 @@ home=$(dscl . -read "/Users/$OLD" NFSHomeDirectory | awk '{print $2}')
 [ ! -e "/Users/$NEW" ] && [ ! -L "/Users/$NEW" ] || fail "/Users/$NEW exists"
 [ -z "$(id -un "$NEW" 2>/dev/null)" ] || fail "an account $NEW exists"
 [ $REHEARSE = 1 ] || [ "$(stat -f %Su /dev/console)" = root ] || fail "someone is signed in"
-# Orchard may still be ending an SSH session of the account: a minute for it to go.
+# Orchard may still be ending an SSH session of the account: a minute for it to go. The
+# preferences and notification helpers macOS starts for an account stay after its session has
+# ended (launchd starts them again when only they are stopped); nobody is signed in, so the
+# account's launchd domain is ended.
 i=0
 while ps -axo uid= | awk -v u="$uid" '$1 == u { found = 1 } END { exit !found }'; do
-    i=$((i + 1)); [ $i -gt 60 ] && fail "processes of $OLD are running"; sleep 1
+    i=$((i + 1)); [ $i -gt 60 ] && fail "processes of $OLD are running: $(ps -U "$uid" -o comm= | xargs)"
+    [ $i = 10 ] && launchctl bootout "user/$uid" 2>/dev/null
+    sleep 1
 done
 
 # sudo matches the account's first name: allow the new one before anything changes.
 printf '%s ALL=(ALL) NOPASSWD: ALL\n' "$NEW" > "/private/etc/sudoers.d/$NEW"
 chown root:wheel "/private/etc/sudoers.d/$NEW"; chmod 440 "/private/etc/sudoers.d/$NEW"
-visudo -cf "/private/etc/sudoers.d/$NEW" >/dev/null 2>&1 || { rm -f "/private/etc/sudoers.d/$NEW"; fail "sudoers check"; }
+SUDOERS_NEW="/private/etc/sudoers.d/$NEW"
+visudo -cf "$SUDOERS_NEW" >/dev/null 2>&1 || fail "sudoers check"
 
 dscl . -change "/Users/$OLD" RecordName "$OLD" "$NEW" || fail "RecordName"
 if ! mv "/Users/$OLD" "/Users/$NEW"; then

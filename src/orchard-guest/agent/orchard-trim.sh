@@ -7,7 +7,7 @@
 # Kept on purpose, because apps rely on them: accountsd, cloudd (CloudKit), contactsd, quicklook,
 # talagent (window restoration), usernoted, coreaudiod, networking, mobileassetd (fonts),
 # keychain/security, WindowServer/Dock/Finder (the session), wallpaper (Orchard's flat backdrop).
-VERSION=10
+VERSION=11
 STAMP=/Library/Orchard/trim-version
 U=$(id -u)
 # Named WSM before the rename: the stamp moves along, the old caches go (rebuilt as needed).
@@ -60,47 +60,43 @@ if [[ "$(defaults read /Library/Preferences/com.apple.SoftwareUpdate Automatical
     sudo -n defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticDownload -bool false
     sudo -n defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticallyInstallMacOSUpdates -bool true
 fi
+# The mouse wheel scrolls the Windows way: macOS's "natural scrolling" turns a wheel the other way
+# round. Set once only, so a choice made later in System Settings sticks; applied to the running
+# session too (it is otherwise read at login).
+if ! defaults read -g com.apple.swipescrolldirection >/dev/null 2>&1; then
+    defaults write -g com.apple.swipescrolldirection -bool false
+    sudo -n launchctl asuser $U sudo -u "$(id -un)" \
+        /System/Library/PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings -u >/dev/null 2>&1
+fi
 # The stamp alone isn't proof: launchd writes its override database lazily, so a runtime that
 # was powered off right after trimming kept the stamp but lost the disables (seen: 10 of ~140).
 # Re-apply whenever a sentinel job is no longer disabled.
 applied() { launchctl print-disabled gui/$U 2>/dev/null | grep -q '"com.apple.tipsd" => disabled' &&
-            launchctl print-disabled gui/$U 2>/dev/null | grep -q '"com.apple.suggestd" => disabled'; }
+            launchctl print-disabled gui/$U 2>/dev/null | grep -q '"com.apple.gamed" => disabled'; }
 [[ "$1" != "--force" && -f $STAMP && "$(cat $STAMP)" == "$VERSION" ]] && applied && { echo "trim: up to date (v$VERSION)"; exit 0; }
 
 user_jobs=(
-  # Siri, Apple Intelligence, suggestions, knowledge graph
-  com.apple.assistantd com.apple.assistant_service com.apple.assistant_cdmd com.apple.siri.context.service
-  com.apple.siriactionsd com.apple.siriinferenced com.apple.siriknowledged com.apple.sirittsd com.apple.SiriTTSTrainingAgent
+  # Apple Intelligence (Apple silicon only: never available here), on-device learning
   com.apple.intelligencecontextd com.apple.intelligenceflowd com.apple.intelligenceplatformd com.apple.intelligencetasksd
-  com.apple.generativeexperiencesd com.apple.knowledge-agent com.apple.knowledgeconstructiond com.apple.suggestd
-  com.apple.duetexpertd com.apple.parsecd com.apple.parsec-fbf com.apple.triald com.apple.mlhostd com.apple.translationd
+  com.apple.generativeexperiencesd com.apple.knowledgeconstructiond
+  com.apple.duetexpertd com.apple.triald com.apple.mlhostd
   com.apple.spotlightknowledged com.apple.spotlightknowledged.importer com.apple.spotlightknowledged.updater
   com.apple.ContextStoreAgent com.apple.routined com.apple.CoreRoutine.helperservice com.apple.biomesyncd
   # Spotlight UI and indexing helpers
   com.apple.Spotlight com.apple.corespotlightd com.apple.managedcorespotlightd com.apple.metadata.mdbulkimport com.apple.helpd
-  # Messages, FaceTime, calls, continuity, sharing
-  com.apple.imagent com.apple.imcore.imtransferagent com.apple.imdpersistence.IMDPersistenceAgent
-  com.apple.telephonyutilities.callservicesd com.apple.callhistoryd com.apple.CallHistoryPluginHelper com.apple.CallHistorySyncHelper
-  com.apple.callintelligenced com.apple.sharingd com.apple.rapportd com.apple.RapportUIAgent com.apple.StatusKitAgent
-  com.apple.sociallayerd com.apple.liveactivitiesd
-  # Find My, family, Screen Time, device management
-  com.apple.findmy.findmylocateagent com.apple.findmymacmessenger com.apple.icloud.findmydeviced.findmydevice-user-agent
-  com.apple.icloud.searchpartyuseragent com.apple.familycircled com.apple.familynotificationd com.apple.FamilyControlsAgent
-  com.apple.familycontrols.useragent com.apple.ScreenTimeAgent com.apple.ScreenTimeSettingsAgent com.apple.UsageTrackingAgent
+  # Call screening, live activities
+  com.apple.callintelligenced com.apple.liveactivitiesd
+  # Device management
   com.apple.dmd com.apple.AppSSOAgent
-  # Photos, media, iCloud Drive, Music/TV libraries
-  com.apple.photoanalysisd com.apple.photolibraryd com.apple.mediaanalysisd com.apple.cloudphotod com.apple.CloudPhotosConfiguration
-  com.apple.amp.mediasharingd com.apple.AMPLibraryAgent com.apple.itunescloudd com.apple.bird
+  # Photo and media analysis (heavy, background only)
+  com.apple.photoanalysisd com.apple.mediaanalysisd com.apple.amp.mediasharingd
   # Ads, updates (the App Store and Apple ID stay on: see store_user below)
   com.apple.ap.adprivacyd com.apple.ap.promotedcontentd com.apple.SoftwareUpdateNotificationManager com.apple.financed
-  # Widgets, news, weather, tips, games, home, wallet, maps, location history
-  com.apple.chronod com.apple.newsd com.apple.weatherd com.apple.tipsd com.apple.gamed com.apple.homed com.apple.passd
-  com.apple.navd com.apple.geod com.apple.CoreLocationAgent com.apple.notificationcenterui.agent
-  # Contacts sync (contactsd itself stays), diagnostics, crash reporting, hardware we don't have
-  com.apple.AddressBook.SourceSync com.apple.AddressBook.abd com.apple.AddressBook.AssistantService
+  # Widgets, news, weather, tips, games
+  com.apple.chronod com.apple.newsd com.apple.weatherd com.apple.tipsd com.apple.gamed com.apple.notificationcenterui.agent
+  # Diagnostics, crash reporting, hardware we don't have
   com.apple.metrickitd com.apple.diagnosticextensionsd com.apple.ReportCrash com.apple.spindump_agent
-  com.apple.accessibility.heard com.apple.wifi.WiFiAgent com.apple.remindd com.apple.SafariBookmarksSyncAgent
-  com.apple.weatherd com.apple.tipsd com.apple.helpd
+  com.apple.accessibility.heard com.apple.wifi.WiFiAgent
 )
 system_jobs=(
   com.apple.analyticsd com.apple.audioanalyticsd com.apple.ecosystemanalyticsd com.apple.wifianalyticsd
@@ -109,8 +105,7 @@ system_jobs=(
   com.apple.PerfPowerServices com.apple.PerfPowerServicesExtended com.apple.perfpowermetricd
   com.apple.triald.system com.apple.modelmanagerd com.apple.contextstored
   com.apple.softwareupdated com.apple.mobile.softwareupdated com.apple.managedappdistributiond
-  com.apple.gamepolicyd com.apple.findmymacd com.apple.findmymacmessenger com.apple.findmy.findmybeaconingd
-  com.apple.icloud.findmydeviced com.apple.icloud.searchpartyd com.apple.backupd com.apple.backupd-helper
+  com.apple.gamepolicyd com.apple.backupd com.apple.backupd-helper
   com.apple.InstallerDiagnostics.installerdiagd com.apple.InstallerDiagnostics.installerdiagwatcher
   com.apple.wifip2pd com.apple.wifivelocityd com.apple.biometrickitd com.apple.inputanalyticsd com.apple.mediaanalysisd
 )
@@ -119,7 +114,29 @@ system_jobs=(
 # runtimes trimmed before v8, which had them off.
 store_user=(com.apple.appstoreagent com.apple.appstorecomponentsd com.apple.commerce com.apple.amsaccountsd
             com.apple.amsengagementd com.apple.identityservicesd com.apple.followupd com.apple.FollowUpUI)
-for j in $store_user; do launchctl enable gui/$U/$j 2>/dev/null; sudo launchctl enable user/$U/$j 2>/dev/null; done
+# What an Apple Account brings: Siri, iCloud Drive, Photos, Messages and FaceTime, Find My, Family
+# and Screen Time, contacts/calendar/reminders/Safari sync, Music, Home, Wallet, Maps. Kept on, and
+# switched back on for runtimes trimmed before v11, which had them off.
+apple_user=(
+  com.apple.assistantd com.apple.assistant_service com.apple.assistant_cdmd com.apple.siri.context.service
+  com.apple.siriactionsd com.apple.siriinferenced com.apple.siriknowledged com.apple.sirittsd com.apple.SiriTTSTrainingAgent
+  com.apple.suggestd com.apple.knowledge-agent com.apple.parsecd com.apple.parsec-fbf com.apple.translationd
+  com.apple.AddressBook.AssistantService
+  com.apple.imagent com.apple.imcore.imtransferagent com.apple.imdpersistence.IMDPersistenceAgent
+  com.apple.telephonyutilities.callservicesd com.apple.callhistoryd com.apple.CallHistoryPluginHelper com.apple.CallHistorySyncHelper
+  com.apple.sharingd com.apple.rapportd com.apple.RapportUIAgent com.apple.StatusKitAgent com.apple.sociallayerd
+  com.apple.findmy.findmylocateagent com.apple.findmymacmessenger com.apple.icloud.findmydeviced.findmydevice-user-agent
+  com.apple.icloud.searchpartyuseragent com.apple.familycircled com.apple.familynotificationd com.apple.FamilyControlsAgent
+  com.apple.familycontrols.useragent com.apple.ScreenTimeAgent com.apple.ScreenTimeSettingsAgent com.apple.UsageTrackingAgent
+  com.apple.photolibraryd com.apple.cloudphotod com.apple.CloudPhotosConfiguration
+  com.apple.AMPLibraryAgent com.apple.itunescloudd com.apple.bird
+  com.apple.homed com.apple.passd com.apple.navd com.apple.geod com.apple.CoreLocationAgent
+  com.apple.AddressBook.SourceSync com.apple.AddressBook.abd com.apple.remindd com.apple.SafariBookmarksSyncAgent
+)
+apple_system=(com.apple.findmymacd com.apple.findmymacmessenger com.apple.findmy.findmybeaconingd
+              com.apple.icloud.findmydeviced com.apple.icloud.searchpartyd)
+for j in $store_user $apple_user; do launchctl enable gui/$U/$j 2>/dev/null; sudo launchctl enable user/$U/$j 2>/dev/null; done
+for j in $apple_system; do sudo launchctl enable system/$j 2>/dev/null; done
 sudo launchctl enable system/com.apple.appstored 2>/dev/null
 
 ok=0; refused=()
@@ -204,7 +221,7 @@ defaults write com.apple.loginwindow TALLogoutSavesState -bool false
 defaults write com.apple.loginwindow LoginwindowLaunchesRelaunchApps -bool false
 find ~/Library/Preferences/ByHost -name "com.apple.loginwindow.*.plist" -delete 2>/dev/null
 pkill -x Tips 2>/dev/null
-killall Dock Finder NotificationCenter WindowManager tipsd chronod Spotlight corespotlightd spotlightknowledged duetexpertd siriinferenced SoftwareUpdateNotificationManager photoanalysisd mediaanalysisd knowledge-agent suggestd triald SafariBookmarksSyncAgent 2>/dev/null
+killall Dock Finder NotificationCenter WindowManager tipsd chronod Spotlight corespotlightd spotlightknowledged duetexpertd SoftwareUpdateNotificationManager photoanalysisd mediaanalysisd triald 2>/dev/null
 
 # Make the override database reach the disk before anything can power the runtime off.
 sync; sleep 1; sync

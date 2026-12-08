@@ -58,6 +58,11 @@ public:
     // Marks an app as opening (stream status "launching") before launch_app runs, e.g. while
     // macOS is still starting. Cleared when its window shows or launch_app fails.
     void note_launch(const std::string& bundle_id_or_path);
+    // Settings > Keep apps warm (keep_warm.hpp): starts each app that isn't running yet, hidden.
+    // Its windows stay off the Windows desktop until launch_app opens it (or briefly, see
+    // kKeepWarmHideMs). Doesn't count as activity, so the idle pause still happens. Stops early
+    // when the user starts something. Returns the ids it started.
+    std::vector<std::string> keep_warm(const std::vector<std::string>& bundle_ids);
     // Runs a shell command inside the runtime as the runtime user. Returns exit code.
     int guest_exec(const std::string& command, std::string* out = nullptr, uint32_t timeout_ms = 60000,
                    const std::function<void(const std::string&)>& on_line = {}) const;
@@ -286,8 +291,8 @@ private:
     // Once, after setup: macOS is up and answering, so the installer is no longer needed.
     // Deletes its leftovers inside macOS and the installer images on Windows (~19 GB).
     void post_setup_cleanup();
-    // Instant start: recently used apps are read into macOS's memory, and the most recent one
-    // is started hidden, so opening it only has to show a window that already exists.
+    // Faster first start: the main executable of each recently used app is read into macOS's
+    // memory. Apps are started hidden only by keep_warm (the user's choice in Settings).
     void prewarm_apps();
     void fetch_system_icons();
     // iOS Simulator devices without Liquid Glass blurs and background indexing (orchard-sim-tune.sh).
@@ -295,8 +300,9 @@ private:
     std::atomic<int64_t> sim_tune_ms_{0};
     void remember_recent(const std::string& bundle_id);
     std::mutex recent_mu_;
-    std::string hidden_bundle_;        // started hidden by prewarm_apps; its windows stay
-    int64_t hidden_until_ms_ = 0;      // off Windows until the user opens it (guarded by mu_)
+    // Bundle id -> until when its windows stay off Windows: started hidden by keep_warm and
+    // not opened by the user yet (guarded by mu_).
+    std::map<std::string, int64_t> warm_hidden_;
     std::function<void(const std::string&)> on_guest_clipboard_;
     GuestLineRouter guest_lines_;                    // set up before start(), read by watch_loop
     std::vector<std::string> reporter_extensions_;

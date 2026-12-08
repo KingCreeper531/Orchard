@@ -8,6 +8,7 @@
 #include "orchard/ssh_tools.hpp"
 #include "orchard/qmp_unix.hpp"
 #include "orchard/runtime_desktop.hpp"
+#include "orchard/keep_warm.hpp"
 #include "orchard/window_pixels.hpp"
 #include "orchard/input_batches.hpp"
 #include "orchard/window_focus.hpp"
@@ -459,9 +460,11 @@ bool WindowStreamer::launch_app(const std::string& app, std::string& err) {
         timeout_ms = 300000;
     }
     {
-        // The user asked for it: its windows may show now (also when it was started hidden).
+        // The user asked for it: its windows may show now (also when keep_warm started it hidden;
+        // open -b then shows it). Cleared before the open, which queues behind any keep_warm
+        // command on the same shell, so a hidden start can't mask this one.
         std::lock_guard<std::mutex> lk(mu_);
-        if (hidden_bundle_ == app) hidden_bundle_.clear();
+        warm_hidden_.erase(app);
         bool visible = false;
         for (const auto& [wid, window] : wins_)
             if (window.bundle == app || window.owner == app ||
@@ -562,6 +565,12 @@ void WindowStreamer::open_dropped_files(uint64_t host_window_id, const std::vect
     }
     const std::string bundle = g.bundle;
     std::vector<std::wstring> list = paths;
+    if (desk) {
+        // Files dropped on the Mac desktop open in whatever app macOS picks, maybe one keep_warm
+        // started hidden: let its windows show.
+        std::lock_guard<std::mutex> lk(mu_);
+        warm_hidden_.clear();
+    }
     std::thread([this, bundle, list, share_on, shared_path, not_shared] {
         if (share_on) mount_share();
         std::string args;
@@ -719,6 +728,36 @@ void WindowStreamer::prewarm_apps() {
               "[[ -n $p && -d \"$p/Contents/MacOS\" ]] && taskpolicy -b find \"$p/Contents/MacOS\" -maxdepth 1 -type f -size -96M -exec cat {} + >/dev/null 2>&1; "
               "done ) </dev/null &>/dev/null & )", nullptr, 15000);
     }).detach();
+}
+
+std::vector<std::string> WindowStreamer::keep_warm(const std::vector<std::string>& bundle_ids) {
+    std::vector<std::string> started;
+    for (const auto& id : bundle_ids) {
+        if (!running_.load() || !watching_.load() || !keep_warm_id_ok(id)) continue;
+        int64_t until = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            // The user is opening something, or this app is on screen: leave it alone.
+            if (!pending_launches_.empty()) break;
+            bool shown = false;
+            for (const auto& [wid, window] : wins_) shown = shown || window.bundle == id;
+            if (shown) continue;
+            for (auto it = warm_hidden_.begin(); it != warm_hidden_.end();)
+                it = it->second <= now_ms() ? warm_hidden_.erase(it) : std::next(it);
+            // Marked before the open: a window it shows while starting never reaches Windows.
+            until = now_ms() + kKeepWarmHideMs;
+            warm_hidden_[id] = until;
+        }
+        std::string out;
+        const int rc = quick(keep_warm_command(id), &out, 20000, false);
+        const char result = rc == 0 ? keep_warm_result(out, id) : 0;
+        if (result == 'L') { started.push_back(id); continue; }
+        // Already running, missing or failed: unmark, unless launch_app has meanwhile.
+        std::lock_guard<std::mutex> lk(mu_);
+        const auto warm = warm_hidden_.find(id);
+        if (warm != warm_hidden_.end() && warm->second == until) warm_hidden_.erase(warm);
+    }
+    return started;
 }
 
 void WindowStreamer::start() {
@@ -1090,9 +1129,12 @@ void WindowStreamer::apply_window_list(const std::string& list) {
         g.owner = f[7]; g.bundle = f.size() > 8 ? f[8] : "";
         g.z = static_cast<int>(seen.size());   // list is back to front
         {
-            // Started hidden by prewarm_apps and not opened yet: not on the Windows desktop.
+            // Started hidden by keep_warm and not opened yet: not on the Windows desktop.
             std::lock_guard<std::mutex> lk(mu_);
-            if (!hidden_bundle_.empty() && g.bundle == hidden_bundle_ && now_ms() < hidden_until_ms_) continue;
+            if (!g.bundle.empty()) {
+                const auto warm = warm_hidden_.find(g.bundle);
+                if (warm != warm_hidden_.end() && now_ms() < warm->second) continue;
+            }
             for (auto pending = pending_launches_.begin(); pending != pending_launches_.end();) {
                 const auto& app = pending->first;
                 const bool matches = app == g.bundle || app == g.owner ||

@@ -108,3 +108,8 @@ add_executable(orchard_update_snapshot_tests orchard_update_snapshot_tests.cpp)
 target_link_libraries(orchard_update_snapshot_tests PRIVATE orchard-appman)
 target_compile_definitions(orchard_update_snapshot_tests PRIVATE ORCHARD_TEST_SCRATCH="${CMAKE_CURRENT_BINARY_DIR}/update_snapshot_scratch")
 add_test(NAME orchard_update_snapshot_tests COMMAND orchard_update_snapshot_tests)
+
+# Settings > Keep apps warm: the stored list, when a round runs, the hidden open sent to macOS.
+add_executable(orchard_keep_warm_tests orchard_keep_warm_tests.cpp)
+target_link_libraries(orchard_keep_warm_tests PRIVATE orchard-appman)
+add_test(NAME orchard_keep_warm_tests COMMAND orchard_keep_warm_tests)

@@ -550,7 +550,7 @@ function setSettings(open) {
   $("settings").setAttribute("aria-hidden", String(!open));
   $("scrim").hidden = !open;
   requestAnimationFrame(() => $("scrim").classList.toggle("show", open));
-  if (open) { $("close-settings").focus(); refreshAutoStart(); refreshUsbDevices(); refreshResources(); refreshUpdate(); refreshIdleShutdown(); refreshGraphics(); refreshRestorePoint(); refreshUiScale(); refreshShare(); }
+  if (open) { $("close-settings").focus(); refreshAutoStart(); refreshUsbDevices(); refreshResources(); refreshUpdate(); refreshIdleShutdown(); refreshKeepWarm(); refreshGraphics(); refreshRestorePoint(); refreshUiScale(); refreshShare(); }
   else {
     $("runtime-password").value = ""; $("runtime-password").type = "password";
     $("show-runtime-password").textContent = "Show";
@@ -767,6 +767,40 @@ $("idle-shutdown-toggle").onclick = async () => {
   b.disabled = false;
   refreshIdleShutdown();
 };
+
+// Settings > Keep apps warm: up to three library apps kept running, hidden, inside macOS.
+const KEEP_WARM_IDS = ["keep-warm-1", "keep-warm-2", "keep-warm-3"];
+const keepWarmEligible = (app) =>
+  /^[A-Za-z0-9_][A-Za-z0-9._-]*\.[A-Za-z0-9._-]+$/.test(app.id) && app.id.length < 200 &&
+  app.id !== "com.apple.dt.Xcode" && !app.unsupported;
+async function refreshKeepWarm() {
+  let r;
+  try { r = await api("/api/settings/keep-warm"); } catch { return; }
+  const chosen = Array.isArray(r.apps) ? r.apps : [];
+  const apps = state.apps.filter(keepWarmEligible).sort((a, b) => a.name.localeCompare(b.name));
+  KEEP_WARM_IDS.forEach((selId, i) => {
+    const sel = $(selId);
+    sel.textContent = "";
+    sel.append(new Option("None", ""));
+    for (const app of apps) sel.append(new Option(app.name, app.id));
+    const id = chosen[i] || "";
+    // Chosen before but no longer in the library: keep it listed so it isn't dropped silently.
+    if (id && !apps.some((a) => a.id === id)) sel.append(new Option(id, id));
+    sel.value = id;
+  });
+}
+async function saveKeepWarm() {
+  const ids = [...new Set(KEEP_WARM_IDS.map((selId) => $(selId).value).filter(Boolean))];
+  KEEP_WARM_IDS.forEach((selId) => { $(selId).disabled = true; });
+  try {
+    const r = await api("/api/settings/keep-warm", { method: "POST", body: ids.join("\n") });
+    if (!r.ok) toast(r.error || "Couldn't change the setting.", "bad");
+    else if (ids.length) toast("Saved. These apps start hidden once macOS is up and nothing else is going on.");
+  } catch { toast("Couldn't change the setting.", "bad"); }
+  KEEP_WARM_IDS.forEach((selId) => { $(selId).disabled = false; });
+  refreshKeepWarm();
+}
+KEEP_WARM_IDS.forEach((selId) => { $(selId).onchange = saveKeepWarm; });
 
 // A setting that applies at macOS's next start: restart now, or leave it for later.
 async function offerRestart(what) {

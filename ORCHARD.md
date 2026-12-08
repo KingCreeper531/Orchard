@@ -42,6 +42,14 @@ history lists each change and why. In short:
 - **Free memory when idle, without the cold start.** A paused macOS gives its memory back to
   Windows (EmptyWorkingSet on QEMU) instead of being shut down; the next app wakes it. macOS
   still shuts down when that can't help (no page file) or Windows stays short of memory.
+- **Keep apps warm.** Settings > Keep apps warm keeps up to three library apps running, hidden,
+  inside macOS (`runtime\config\keep-warm`, one bundle id per line), so opening one only shows
+  its window. Once macOS's desktop has been up and quiet for 30 s, each app that isn't running is
+  started with `open -g -j` (again every 5 minutes, so a quit app comes back). This doesn't count
+  as activity, so the idle pause still happens. Its windows stay off Windows until the user opens
+  it (at most 60 s after the hidden start). Xcode can't be chosen: its first start asks for a
+  password. macOS's running state can't be saved to disk (WHPX and the Metal device block
+  migration), so this and the pause are the fast paths.
 - **Lighter defaults on small PCs.** New setups on PCs with 10 GB or less turn on "Free memory
   when idle", and with software Metal "Leave room for Windows".
 - **Beta updates.** Settings > Updates > Beta versions offers pre-releases too (the highest signed

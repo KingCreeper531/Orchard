@@ -95,7 +95,7 @@
             <div><button class="btn" id="rt-toggle">Sleep</button> <button class="btn" id="rt-stop">Shut down</button></div>
           </div>
           <div class="row">
-            <div><div class="row-title">Start with Windows</div><div class="row-sub">Start Orchard and its runtime automatically when you sign in.</div></div>
+            <div><div class="row-title">Start with Windows</div><div class="row-sub">Start Orchard and macOS in the background when you sign in, so the first Mac app opens without waiting for macOS to start. macOS then keeps its memory until it is shut down, or until "Free memory when idle" gives it back.</div></div>
             <button class="btn" id="auto-start-toggle" type="button" aria-pressed="false">Off</button>
           </div>
           <div class="row">
@@ -113,6 +113,14 @@
           <div class="row">
             <div><div class="row-title">Free memory when idle</div><div class="row-sub" id="idle-shutdown-note">Two minutes after the last Mac app closes, macOS pauses and gives its memory back to Windows. The next app wakes macOS instead of starting it again, usually much faster. If that can't help on this PC, macOS shuts down after 10 minutes instead.</div></div>
             <button class="btn" id="idle-shutdown-toggle" type="button" aria-pressed="false">Off</button>
+          </div>
+          <div class="row">
+            <div><div class="row-title">Keep apps warm</div><div class="row-sub" id="keep-warm-note">Up to three Mac apps stay open, hidden, inside macOS, so opening one only has to show its window instead of starting the app. They use part of macOS's memory (set under Resources), leaving less for the apps you open. If you quit one, it starts again a few minutes later.</div></div>
+            <div class="keep-warm-picks">
+              <select id="keep-warm-1" aria-label="First app to keep warm"></select>
+              <select id="keep-warm-2" aria-label="Second app to keep warm"></select>
+              <select id="keep-warm-3" aria-label="Third app to keep warm"></select>
+            </div>
           </div>
           <div class="row" id="graphics-row" hidden>
             <div><div class="row-title">Graphics</div><div class="row-sub" id="graphics-note">—</div></div>

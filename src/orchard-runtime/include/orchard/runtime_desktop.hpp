@@ -43,10 +43,11 @@ inline const char* desktop_probe_command() {
            "printf 'LOGIN '; ps -p \"$L\" -o etime=; "
            "else echo BOOTING; fi";
 }
-inline std::string gui_open_command(const std::string& app) {
+// hidden: started in the background and hidden (open -g -j), for Settings > Keep apps warm.
+inline std::string gui_open_command(const std::string& app, bool hidden = false) {
     const char* option = app.find('/') != std::string::npos ? "" : app.find('.') != std::string::npos ? "-b " : "-a ";
     return "sudo -n /bin/launchctl asuser $(id -u) /usr/bin/sudo -n -u \"$(id -un)\" /usr/bin/open " +
-           std::string(option) + guest_shell_quote(app);
+           std::string(hidden ? "-g -j " : "") + option + guest_shell_quote(app);
 }
 inline std::string recover_runtime_account_command(uint32_t pid) {
     const auto p = std::to_string(pid);

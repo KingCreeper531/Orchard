@@ -27,6 +27,7 @@
 #include "orchard/usb_passthrough.hpp"
 #include "orchard/runtime_storage.hpp"
 #include "orchard/runtime_idle.hpp"
+#include "orchard/keep_warm.hpp"
 #include "orchard/updater.hpp"
 #include "orchard/version.hpp"
 #include "orchard/vm_guest_detect.hpp"
@@ -214,6 +215,8 @@ std::string icon_png_cached(const std::string& root, const orchard::runtime::App
 static std::mutex g_idle_mu;
 static std::string g_idle_status;
 static std::string idle_status() { std::lock_guard<std::mutex> l(g_idle_mu); return g_idle_status; }
+// Settings > Keep apps warm changed: the idle loop runs a round at its next chance.
+static std::atomic<bool> g_keep_warm_kick{false};
 
 // Collects logs to the actual Desktop (which can be redirected to OneDrive), with fallbacks.
 bool export_diagnostics(const std::string& root, std::string& out_path) {
@@ -849,6 +852,9 @@ int main() {
         uint32_t ready_pid = 0;          // the QEMU whose desktop became ready at ready_at
         int64_t ready_at = 0;
         uint32_t start_trimmed_pid = 0;  // the QEMU whose start-up memory was given back
+        uint32_t warm_pid = 0;           // the QEMU that had a Keep apps warm round
+        int64_t warm_last = 0;           // when that round started
+        static std::atomic<bool> warm_running{false};
         auto memory_now = [] {
             MEMORYSTATUSEX ms{}; ms.dwLength = sizeof(ms);
             GlobalMemoryStatusEx(&ms);
@@ -964,6 +970,30 @@ int main() {
                         << (trimmed ? "" : "not done, ") << windows << " app windows open): working set " << before
                         << " MB -> " << after << " MB; Windows available " << (mem_before.avail_phys >> 20)
                         << " MB -> " << (mem_after.avail_phys >> 20) << " MB\n";
+                }
+            }
+            {
+                // Settings > Keep apps warm: once macOS's desktop is up and quiet, start the chosen
+                // apps hidden; every few minutes, start again any the user quit. Never while paused
+                // (the round needs SSH), and it doesn't count as activity, so pausing still happens.
+                const auto warm_ids = orchard::runtime::keep_warm_parse(read_file_text(orchard_root + "\\runtime\\config\\keep-warm"));
+                if (warm_ids.empty()) g_keep_warm_kick = false;
+                else if (!warm_running.load() &&
+                         orchard::runtime::keep_warm_due(running, desktop, switched_off || busy, ready_at ? now - ready_at : 0,
+                                                         quiet, warm_pid != rs.pid, now - warm_last, g_keep_warm_kick.load())) {
+                    g_keep_warm_kick = false;
+                    warm_pid = rs.pid; warm_last = now;
+                    warm_running = true;
+                    std::thread([&streamer, warm_ids, orchard_root] {
+                        const auto started = streamer.keep_warm(warm_ids);
+                        if (!started.empty()) {
+                            std::ofstream log(orchard_root + "\\logs\\runtime.log", std::ios::app);
+                            log << "Keep apps warm: started hidden:";
+                            for (const auto& id : started) log << " " << id;
+                            log << "\n";
+                        }
+                        warm_running = false;
+                    }).detach();
                 }
             }
             if (step == orchard::runtime::IdleStep::Reset) { idle_since = 0; continue; }
@@ -1597,6 +1627,28 @@ int main() {
                 if (value == "on") { std::filesystem::create_directories(orchard_root + "\\runtime\\config", iec); std::ofstream(marker) << "on\n"; }
                 else if (value == "off") std::filesystem::remove(marker, iec);
                 resp = value == "on" || value == "off" ? http_response(200, "OK", "{\"ok\":true}") : http_response(400, "Bad Request", "{\"ok\":false}");
+            } else if (method == "GET" && path == "/api/settings/keep-warm") {
+                const auto ids = orchard::runtime::keep_warm_parse(read_file_text(orchard_root + "\\runtime\\config\\keep-warm"));
+                resp = http_response(200, "OK", "{\"apps\":" + orchard::runtime::keep_warm_json(ids) +
+                                     ",\"max\":" + std::to_string(orchard::runtime::kKeepWarmMax) + "}");
+            } else if (method == "POST" && path == "/api/settings/keep-warm") {
+                // Body: the bundle ids, one per line (empty: none). Every one must be valid.
+                bool rejected = false;
+                const auto ids = orchard::runtime::keep_warm_parse(extract_http_body(req), &rejected);
+                const std::string file = orchard_root + "\\runtime\\config\\keep-warm";
+                std::error_code kec;
+                bool ok = !rejected;
+                if (ok && ids.empty()) { std::filesystem::remove(file, kec); ok = !kec; }
+                else if (ok) {
+                    std::filesystem::create_directories(orchard_root + "\\runtime\\config", kec);
+                    std::ofstream f(file, std::ios::binary | std::ios::trunc);
+                    f << orchard::runtime::keep_warm_format(ids);
+                    ok = static_cast<bool>(f);
+                }
+                if (ok) g_keep_warm_kick = true;
+                resp = ok ? http_response(200, "OK", "{\"ok\":true,\"apps\":" + orchard::runtime::keep_warm_json(ids) + "}")
+                          : rejected ? http_response(400, "Bad Request", "{\"ok\":false,\"error\":\"Choose up to 3 Mac apps from your library.\"}")
+                                     : http_response(500, "Internal Server Error", "{\"ok\":false,\"error\":\"Couldn't save the setting.\"}");
             } else if (method == "GET" && path == "/api/settings/graphics") {
                 // Settings > Graphics: the choice, what vm.toml has macOS on now, and what this PC can do.
                 const auto gpu = orchard::core::probe_primary_gpu();

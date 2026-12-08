@@ -310,6 +310,8 @@ body.dropping .drop { opacity: 1; }
 .seg.on { background: #636366; box-shadow: 0 0.5px 1.5px rgba(0, 0, 0, .4); }
 .seg[disabled] { color: var(--ink-3); }
 .resources-line { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 10px; }
+.keep-warm-picks { display: flex; flex-direction: column; gap: 6px; flex-shrink: 0; }
+.keep-warm-picks select { width: 12em; }
 .resources-line label { display: flex; align-items: center; gap: 8px; color: var(--ink-2); font-size: var(--t-sm); }
 .share-folders { flex: 1; min-width: 0; display: grid; gap: 10px; }
 .share-folder-list { display: grid; gap: 6px; color: var(--ink-2); font-size: var(--t-sm); }

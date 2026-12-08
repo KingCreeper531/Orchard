@@ -1,0 +1,32 @@
+Atomic exchange (SWP) that is atomic.
+
+Unicorn's xchg helper read the old value and then stored the new one: with several
+processors on host threads (unicorn-parallel.patch), a compare-and-swap from another one could
+land in between and be lost. os_unfair_lock then lost the "waiters" bit and slept forever.
+
+--- a/qemu/accel/tcg/atomic_template.h	2026-12-08 16:50:45
++++ b/qemu/accel/tcg/atomic_template.h	2026-12-08 16:50:45
+@@ -117,8 +117,10 @@
+     DATA_TYPE *haddr = ATOMIC_MMU_LOOKUP;
+     DATA_TYPE ret;
+ 
+-    ret = *haddr;
+-    *haddr = val;
++    /* arm64run: a real atomic exchange. Unicorn read, then wrote: another processor's
++     * compare-and-swap could land in between and be overwritten (os_unfair_lock lost
++     * its waiters bit and never woke them). */
++    ret = atomic_xchg__nocheck(haddr, val);
+     ATOMIC_MMU_CLEANUP;
+ 
+     return ret;
+@@ -260,8 +262,8 @@
+     ATOMIC_MMU_DECLS;
+     DATA_TYPE *haddr = ATOMIC_MMU_LOOKUP;
+     ABI_TYPE ret;
+-    ret = *haddr;
+-    *haddr = BSWAP(val);
++    /* arm64run: atomic, as above. */
++    ret = atomic_xchg__nocheck(haddr, BSWAP(val));
+     ATOMIC_MMU_CLEANUP;
+     return BSWAP(ret);
+ }

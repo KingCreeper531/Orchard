@@ -637,17 +637,25 @@ static qos_class_t pp_qos_class(uint64_t pp) {
 // bsdthread_create(func, arg, stack, pthread, flags), done as the kernel does it: the new thread
 // starts in libpthread's thread_start(pthread, kport, func, arg, stacksize, flags), on the stack
 // libpthread made for it, with its TSD base set.
-struct new_thread { uint64_t func, arg, stack, pthread, flags; };
+struct new_thread { uint64_t func, arg, stack, pthread, flags; semaphore_t ready; };
 
 static void *thread_main(void *p) {
     struct new_thread t = *(struct new_thread *)p;
     free(p);
     cpu = cpu_new();
     cpu->kport = mach_thread_self();
+    // The kernel writes the thread's port into its TSD slot 3 (MACH_THREAD_SELF) before
+    // bsdthread_create returns: _pthread_start checks it ("Unable to allocate thread port"), and
+    // pthread_join takes an empty slot for a thread that has ended already (it then frees the
+    // thread under it). The creator waits for this.
+    *(uint64_t *)(t.pthread + arm64_tsd_offset + 3 * 8) = cpu->kport;
+    semaphore_signal(t.ready);
     if (t.flags & 0x08000000 /*PTHREAD_START_QOSCLASS*/)
         pthread_set_qos_class_self_np(pp_qos_class(t.flags & 0x00ffffff), 0);
     TRACE("new thread: pthread %#llx, start %#llx(%#llx)\n", t.pthread, t.func, t.arg);
-    uint64_t x[6] = {t.pthread, cpu->kport, t.func, t.arg, 0, t.flags};
+    // The kernel adds PTHREAD_START_TSD_BASE_SET once it has set the TSD base (set_regs does):
+    // libpthread's _pthread_start crashes without it ("thread_set_tsd_base() wasn't called").
+    uint64_t x[6] = {t.pthread, cpu->kport, t.func, t.arg, 0, t.flags | 0x10000000};
     set_regs(t.stack & ~15ull, x, 6, t.pthread + arm64_tsd_offset);
     cpu_run(arm64_thread_start);
     struct cpu *c = cpu;
@@ -657,8 +665,11 @@ static void *thread_main(void *p) {
 }
 
 static void bsdthread_create(const uint64_t *x) {
+    static __thread semaphore_t ready;   // one per creating thread, kept
+    if (!ready && semaphore_create(mach_task_self(), &ready, SYNC_POLICY_FIFO, 0) != KERN_SUCCESS)
+        die("no semaphore for thread creation");
     struct new_thread *t = malloc(sizeof *t);
-    *t = (struct new_thread){x[0], x[1], x[2], x[3], x[4]};
+    *t = (struct new_thread){x[0], x[1], x[2], x[3], x[4], ready};
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
@@ -667,6 +678,7 @@ static void bsdthread_create(const uint64_t *x) {
     int err = pthread_create(&h, &attr, thread_main, t);
     pthread_attr_destroy(&attr);
     if (err) { free(t); bsd_return(err, 0, 1); return; }
+    while (semaphore_wait(ready) == KERN_ABORTED) {}   // its TSD port slot is written
     bsd_return(x[3], 0, 0);
 }
 

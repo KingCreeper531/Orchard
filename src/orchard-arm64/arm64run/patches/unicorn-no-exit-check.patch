@@ -1,0 +1,22 @@
+No helper call after every load and store when no memory hook needs one.
+
+Unicorn called helper_check_exit_request after each memory access, so a failed access stops
+the processor at once. Without read or write hooks nothing else asks to stop there, and arm64run
+ends the program on a failed access anyway (its hook has reported it): the processor stops when
+the block ends, as every block checks on entry. It was the largest single cost left.
+
+--- a/qemu/tcg/tcg-op.c	2026-12-08 17:03:19
++++ b/qemu/tcg/tcg-op.c	2026-12-08 17:03:19
+@@ -2858,6 +2858,12 @@
+     if (tcg_ctx->uc->no_exit_request) {
+         return;
+     }
++    // A helper call after every load and store is costly. Without read or write hooks (whose
++    // callbacks may stop the emulation), only a failed access asks to stop: the processor
++    // then stops when the block ends (every block checks on entry).
++    if (!tcg_uc_has_hookmem(tcg_ctx)) {
++        return;
++    }
+ 
+     TCGv_ptr puc = tcg_const_ptr(tcg_ctx, tcg_ctx->uc);
+     TCGv_i32 tmp = tcg_const_i32(tcg_ctx, 0);

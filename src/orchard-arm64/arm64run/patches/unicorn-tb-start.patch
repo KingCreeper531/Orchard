@@ -1,0 +1,60 @@
+Blocks check for a stop request inline, as QEMU does; a larger TLB to start with.
+
+Unicorn began every translated block with a helper call (helper_check_exit_request) where QEMU
+loads icount_decr and branches to an exit: one call for every block run. Also the TLB starts
+with 1024 entries instead of 256.
+
+--- a/qemu/include/exec/cpu-defs.h	2026-12-08 17:06:42
++++ b/qemu/include/exec/cpu-defs.h	2026-12-08 17:06:42
+@@ -83,7 +83,7 @@
+ #endif
+ 
+ #define CPU_TLB_DYN_MIN_BITS 6
+-#define CPU_TLB_DYN_DEFAULT_BITS 8
++#define CPU_TLB_DYN_DEFAULT_BITS 10
+ 
+ # if HOST_LONG_BITS == 32
+ /* Make sure we do not require a double-word shift for the TLB load */
+--- a/qemu/include/exec/gen-icount.h	2026-12-08 17:06:42
++++ b/qemu/include/exec/gen-icount.h	2026-12-08 17:06:42
+@@ -32,6 +32,19 @@
+ 
+ static inline void gen_tb_start(TCGContext *tcg_ctx, TranslationBlock *tb)
+ {
++    tcg_ctx->exitreq_label = NULL;
++    if (tcg_ctx->delay_slot_flag == NULL) {
++        /* As QEMU does it: a request to stop (cpu_exit) makes icount_decr negative, and the
++           block then leaves at once with TB_EXIT_REQUESTED. Inline, instead of a helper call
++           at the start of every block. */
++        TCGv_i32 count = tcg_temp_new_i32(tcg_ctx);
++        tcg_ctx->exitreq_label = gen_new_label(tcg_ctx);
++        tcg_gen_ld_i32(tcg_ctx, count, tcg_ctx->cpu_env,
++                       offsetof(ArchCPU, neg.icount_decr.u32) - offsetof(ArchCPU, env));
++        tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_LT, count, 0, tcg_ctx->exitreq_label);
++        tcg_temp_free_i32(tcg_ctx, count);
++        return;
++    }
+     TCGv_ptr puc = tcg_const_ptr(tcg_ctx, tcg_ctx->uc);
+     TCGv_i32 tmp = tcg_const_i32(tcg_ctx, 0);
+     // Unicorn:
+@@ -57,6 +70,9 @@
+         tcg_set_insn_param(tcg_ctx->icount_start_insn, 1, num_insns);
+     }
+ 
++    if (tcg_ctx->exitreq_label) {
++        gen_set_label(tcg_ctx, tcg_ctx->exitreq_label);
++    }
+     tcg_gen_exit_tb(tcg_ctx, tb, TB_EXIT_REQUESTED);
+ }
+ 
+--- a/qemu/include/tcg/tcg.h	2026-12-08 17:06:42
++++ b/qemu/include/tcg/tcg.h	2026-12-08 17:06:42
+@@ -671,6 +671,8 @@
+     struct TCGLabelPoolData *pool_labels;
+ #endif
+ 
++    TCGLabel *exitreq_label;   // gen_tb_start: where a block leaves on a stop request
++
+     TCGv_i32 delay_slot_flag;
+ 
+     TCGTempSet free_temps[TCG_TYPE_COUNT * 2];

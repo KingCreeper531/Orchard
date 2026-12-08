@@ -1,0 +1,116 @@
+Writes to memory that holds no translated code take the fast path.
+
+Unicorn keeps no dirty bitmap, so it found self-modifying code by sending every write to an
+executable page through the slow path (store_helper, notdirty_write and a code invalidation),
+forever, and every write at all once any memory hook was installed (even one for unmapped
+memory). arm64run maps all readable memory executable (the Intel host keeps no arm64 execute
+permission) and maps memory in from an unmapped-memory hook, so every store in the program went
+the slow way. Now a page leaves the slow path once no translated code comes from it, and
+tlb_protect_code puts it back when some does; only write hooks keep writes on the slow path.
+
+--- a/qemu/accel/tcg/cputlb.c	2026-12-08 16:57:42
++++ b/qemu/accel/tcg/cputlb.c	2026-12-08 17:01:13
+@@ -614,8 +614,10 @@
+    can be detected */
+ void tlb_protect_code(struct uc_struct *uc, ram_addr_t ram_addr)
+ {
+-    cpu_physical_memory_test_and_clear_dirty(ram_addr, TARGET_PAGE_SIZE,
+-                                             DIRTY_MEMORY_CODE);
++    /* Unicorn keeps no dirty bitmap: mark this processor's entries for the page itself, so
++       its next write goes through notdirty_write again. */
++    uintptr_t host = (uintptr_t)qemu_map_ram_ptr(uc, NULL, ram_addr & TARGET_PAGE_MASK);
++    tlb_reset_dirty(uc->cpu, host, TARGET_PAGE_SIZE);
+ }
+ 
+ /* update the TLB so that writes in physical page 'phys_addr' are no longer
+@@ -1196,7 +1198,8 @@
+     ram_addr_t ram_addr = mem_vaddr + iotlbentry->addr;
+     MemoryRegion *mr = cpu->uc->memory_mapping(cpu->uc, tlbe->paddr | (mem_vaddr & ~TARGET_PAGE_MASK));
+ 
+-    if (mr && (mr->perms & UC_PROT_EXEC) != 0) {
++    bool has_code = mr && (mr->perms & UC_PROT_EXEC) != 0 && tb_page_has_code(cpu->uc, ram_addr);
++    if (has_code) {
+         struct page_collection *pages
+             = page_collection_lock(cpu->uc, ram_addr, ram_addr + size);
+         tb_invalidate_phys_page_fast(cpu->uc, pages, ram_addr, size, retaddr);
+@@ -1209,7 +1212,7 @@
+     // - or doing snapshot
+     // , then never clean the tlb
+     if (!(!mr || (tlbe->addr_write != -1 && mr->priority < cpu->uc->snapshot_level)) &&
+-            !(tlbe->addr_code != -1) &&
++            !(has_code && tb_page_has_code(cpu->uc, ram_addr)) &&
+             !uc_mem_hook_installed(cpu->uc, tlbe->paddr | (mem_vaddr & ~TARGET_PAGE_MASK))) {
+         tlb_set_dirty(cpu, mem_vaddr);
+     }
+--- a/qemu/accel/tcg/translate-all.c	2026-12-08 16:57:42
++++ b/qemu/accel/tcg/translate-all.c	2026-12-08 17:01:13
+@@ -424,6 +424,13 @@
+ static void page_lock_pair(struct uc_struct *uc, PageDesc **ret_p1, tb_page_addr_t phys1,
+                            PageDesc **ret_p2, tb_page_addr_t phys2, int alloc);
+ 
++/* Whether translated code comes from the page at addr. */
++bool tb_page_has_code(struct uc_struct *uc, tb_page_addr_t addr)
++{
++    PageDesc *p = page_find(uc, addr >> TARGET_PAGE_BITS);
++    return p && p->first_tb;
++}
++
+ #ifdef CONFIG_DEBUG_TCG
+ 
+ static void ht_pages_locked_debug_init(void)
+@@ -1838,11 +1845,8 @@
+         phys_page2 = get_page_addr_code(env, virt_page2);
+     }
+ 
+-    /* Undoes tlb_set_dirty in notdirty_write. */
+-    if (!uc_mem_hook_installed(cpu->uc, tb->pc)) {
+-        tlb_reset_dirty_by_vaddr(cpu, pc & TARGET_PAGE_MASK,
+-                                (pc & ~TARGET_PAGE_MASK) + tb->size);
+-    }
++    /* tb_page_add undoes tlb_set_dirty in notdirty_write (tlb_protect_code), once for each
++       page when its first code is translated: no TLB scan for every block. */
+ 
+     /*
+      * No explicit memory barrier is required -- tb_link_page() makes the
+--- a/qemu/include/exec/exec-all.h	2026-12-08 16:57:42
++++ b/qemu/include/exec/exec-all.h	2026-12-08 17:01:13
+@@ -465,6 +465,7 @@
+                                         void **hostp);
+ 
+ void tlb_reset_dirty(CPUState *cpu, ram_addr_t start1, ram_addr_t length);
++bool tb_page_has_code(struct uc_struct *uc, tb_page_addr_t addr);
+ void tlb_reset_dirty_by_vaddr(CPUState *cpu, target_ulong start1, target_ulong length);
+ void tlb_set_dirty(CPUState *cpu, target_ulong vaddr);
+ 
+@@ -478,27 +479,12 @@
+ hwaddr memory_region_section_get_iotlb(CPUState *cpu,
+                                        MemoryRegionSection *section);
+ 
++/* Whether writes at paddr have to take the slow path for a hook. Only write hooks need it: an
++   unmapped address never gets a RAM entry in the TLB, and read-only memory is marked
++   TLB_DISCARD_WRITE, so those hooks run anyway. */
+ static inline bool uc_mem_hook_installed(struct uc_struct *uc, hwaddr paddr)
+ {
+-    if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_MEM_FETCH_UNMAPPED, paddr))
+-        return true;
+-    if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_MEM_READ_UNMAPPED, paddr))
+-        return true;
+-    if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_MEM_READ, paddr))
+-        return true;
+-    if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_MEM_READ_PROT, paddr))
+-        return true;
+-    if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_MEM_FETCH_PROT, paddr))
+-        return true;
+-    if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_MEM_READ_AFTER, paddr))
+-        return true;
+-    if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_MEM_WRITE, paddr))
+-        return true;
+-    if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_MEM_WRITE_UNMAPPED, paddr))
+-        return true;
+-    if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_MEM_WRITE_PROT, paddr))
+-        return true;
+-    return false;
++    return HOOK_EXISTS_BOUNDED(uc, UC_HOOK_MEM_WRITE, paddr);
+ }
+ 
+ #endif

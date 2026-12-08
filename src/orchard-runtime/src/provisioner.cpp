@@ -1778,7 +1778,9 @@ std::string Provisioner::checks_json(const ProvPlan& p) const {
     }
     const auto storage = check_runtime_storage(root_);
     if (!storage.ok) {
-        checks.push_back({"storage", "fail", "Storage location", storage.message});
+        // Blocked links need a restart of Orchard, not the reset the wizard offers for "storage".
+        const bool blocked = storage.problem == StorageProblem::LinksBlocked;
+        checks.push_back({blocked ? "storage_blocked" : "storage", "fail", "Storage location", storage.message});
     } else {
         const auto location = runtime_storage_path(root_);
         const auto shown = location.u8string();

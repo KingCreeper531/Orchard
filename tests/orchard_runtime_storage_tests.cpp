@@ -428,7 +428,56 @@ int final_paths(const fs::path& base) {
     return 0;
 }
 
-int main() {
+// Windows' RedirectionGuard, which an Orchard started by Inno Setup 6.7 inherited: it refuses the
+// junctions "Choose storage location" makes (error 448). The storage must read as intact but
+// blocked, never as a drive that can't be read, and a reset must leave it alone. The guard can't
+// be turned off again, so this runs in a child process (main's --guarded).
+int guarded_child(const fs::path& root) {
+    DWORD enforce = 1;   // PROCESS_MITIGATION_REDIRECTION_TRUST_POLICY.EnforceRedirectionTrust
+    if (!SetProcessMitigationPolicy(static_cast<PROCESS_MITIGATION_POLICY>(16), &enforce, sizeof(enforce))) {
+        std::cout << "SKIP: RedirectionGuard isn't available on this Windows\n"; return 0;
+    }
+    HANDLE h = CreateFileW((root / "runtime/reims-ctl/vms").c_str(), FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h != INVALID_HANDLE_VALUE) { CloseHandle(h); std::cout << "SKIP: RedirectionGuard didn't block the test junction\n"; return 0; }
+    CHECK(GetLastError() == 448);
+    const auto health = check_runtime_storage(root);
+    CHECK(!health.ok && health.problem == StorageProblem::LinksBlocked && !health.drive_missing && health.retry_first);
+    CHECK(std::string(storage_problem_id(health.problem)) == "links_blocked");
+    CHECK(health.message.find("Quit Orchard") != std::string::npos && health.message.find("can't be read") == std::string::npos);
+    CHECK(health.unreachable.size() == 3);   // the links; the chosen folder itself opens
+    std::string error;
+    CHECK(!reset_runtime_storage(root, error) && error.find("intact") != std::string::npos);
+    CHECK(is_link(root / "runtime/reims-ctl/vms") && is_link(root / "runtime/reims-ctl/installers") && is_link(root / "cache/tmp"));
+    CHECK(fs::exists(root / "runtime/config/storage-path.txt") && fs::exists(root / "runtime/config/runtime-ready.json"));
+    std::cout << "guarded: storage reads as blocked, reset refused\n";
+    return 0;
+}
+
+int redirection_guard(const fs::path& base) {
+    const auto root = base / "guarded-app";
+    std::string error;
+    CHECK(select_runtime_storage(root, base / "guarded-storage", error, kRoomy));
+    std::ofstream(root / "runtime/config/runtime-ready.json") << "{}";
+    CHECK(check_runtime_storage(root).ok);
+    wchar_t self[MAX_PATH * 2] = {};
+    CHECK(GetModuleFileNameW(nullptr, self, MAX_PATH * 2) > 0);
+    std::wstring cmd = L"\"" + std::wstring(self) + L"\" --guarded \"" + root.wstring() + L"\"";
+    STARTUPINFOW si{}; si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    CHECK(CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi));
+    WaitForSingleObject(pi.hProcess, 60000);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    if (code) std::cerr << "guarded child failed at line " << code << '\n';
+    CHECK(code == 0);
+    CHECK(check_runtime_storage(root).ok);   // nothing changed for an unguarded Orchard
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    if (argc == 3 && std::string(argv[1]) == "--guarded") return guarded_child(fs::u8path(argv[2]));
     const auto parent = fs::current_path();
     const auto base = parent / ("orchard-storage-test-" + std::to_string(GetCurrentProcessId()));
     fs::create_directories(base);
@@ -442,12 +491,13 @@ int main() {
         if (!failed) failed = checks();
         if (!failed) failed = final_paths(base);
         if (!failed) failed = wsm_migration(base);
+        if (!failed) failed = redirection_guard(base);
     } catch (const std::exception& e) {
         std::cerr << "FAILED with an exception: " << e.what() << '\n';
         failed = 8;
     }
     // Delete every test junction before recursively cleaning this verified unique test directory.
-    for (const auto& name : {"app", "dangling-app", "partial-app", "unplugged-app", "installed", "broken-install"})
+    for (const auto& name : {"app", "dangling-app", "partial-app", "unplugged-app", "installed", "broken-install", "guarded-app"})
         drop_links(base / name);
     std::error_code ec;
     for (fs::recursive_directory_iterator it(base, ec), end; !ec && it != end; it.increment(ec))

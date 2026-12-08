@@ -55,6 +55,13 @@ WizardStyle=modern
 ; Do not let Restart Manager shut down a VM or restart an old daemon mid-upgrade.
 CloseApplications=no
 RestartApplications=no
+; Inno Setup 6.7 turns on Windows' RedirectionGuard for Setup and Uninstall, and the programs they
+; start (Open Orchard, the restart after an update, orchard.exe uninstall-cleanup) inherit it. It
+; refuses to follow junctions a non-elevated process made, and "Choose storage location" makes
+; exactly those (runtime\reims-ctl\vms, installers, cache\tmp): an Orchard started by setup found
+; its storage unreadable and offered to reset it. This setup runs as the user, writing only to the
+; user's own folders, so the guard protects nothing here.
+RedirectionGuard=no
 
 [Files]
 Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -136,6 +143,18 @@ begin
      not DirExists(ExpandConstant('{#NewDefaultDir}')) and
      (not WizardSilent or (ExpandConstant('{param:MOVE|0}') = '1')) then begin
     MoveFrom := RemoveBackslashUnlessRoot(RegisteredDirectory);
+    RegisteredDirectory := ExpandConstant('{#NewDefaultDir}');
+    WizardForm.DirEdit.Text := RegisteredDirectory;
+  end else if (RegisteredDirectory <> '') and
+     (NormalPath(RegisteredDirectory) = NormalPath(ExpandConstant('{#OldDefaultDir}'))) and
+     not DirExists(RegisteredDirectory) and
+     (FileExists(ExpandConstant('{#NewDefaultDir}\bin\orchardd.exe')) or
+      FileExists(ExpandConstant('{#NewDefaultDir}\bin\OrchardManager.exe')) or
+      FileExists(ExpandConstant('{#NewDefaultDir}\bin\wsmd.exe')) or
+      FileExists(ExpandConstant('{#NewDefaultDir}\bin\WsmManager.exe'))) then begin
+    // Moved already, but the registry still names the old folder (setup stopped after the move,
+    // or its registry writes didn't stick): update the moved installation, rather than starting
+    // an empty one in the old folder.
     RegisteredDirectory := ExpandConstant('{#NewDefaultDir}');
     WizardForm.DirEdit.Text := RegisteredDirectory;
   end;

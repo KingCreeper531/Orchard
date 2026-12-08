@@ -1257,822 +1257,832 @@ int main() {
         std::string resp;
         std::lock_guard<std::mutex> lock(api_mutex);
 
-        // Web pages, DNS-rebinding sites and macOS (10.0.2.2) are refused here (api_auth.hpp).
-        if (orchard::runtime::check_api_request(req, api_key) != orchard::runtime::ApiVerdict::Allow) {
-            resp = http_response(403, "Forbidden", "{\"ok\":false,\"error\":\"forbidden\"}");
-        } else if (method == "OPTIONS") {
-            resp = http_response(204, "No Content", "");
-        } else if (method == "GET" && (path == "/" || path == "/index.html")) {
-            std::string html = read_file_text(ui_dir + "\\index.html");
-            resp = html.empty() ? http_response(404, "Not Found", "UI not found", "text/plain")
-                                : http_response(200, "OK", html, "text/html; charset=utf-8");
-        } else if (method == "GET" && (path == "/setup" || path == "/setup.html")) {
-            std::string html = read_file_text(ui_dir + "\\setup.html");
-            resp = html.empty() ? http_response(404, "Not Found", "Setup not found", "text/plain")
-                                : http_response(200, "OK", html, "text/html; charset=utf-8");
-        } else if ((method == "GET" && path == "/api/usb/devices") ||
-                   (method == "POST" && (path == "/api/usb/attach" || path == "/api/usb/detach"))) {
-            // These QMP devices last only for the current QEMU process.
-            static std::string usb_vm_pid;
-            static std::set<std::string> attached_usb;
-            std::string pid = read_file_text(orchard_root + "\\runtime\\reims-ctl\\vms\\wsm-default\\qemu.pid");
-            if (pid != usb_vm_pid) { attached_usb.clear(); usb_vm_pid = pid; }
-            std::vector<orchard::runtime::UsbAppleDevice> devices;
-            if (!orchard::runtime::enumerate_apple_usb(orchard_root, devices)) {
-                resp = http_response(503, "Service Unavailable", "{\"ok\":false,\"error\":\"USB support is unavailable in this runtime.\"}");
-            } else if (method == "GET") {
-                std::ostringstream out; out << "{\"ok\":true,\"devices\":[";
-                bool first = true;
-                for (const auto& d : devices) {
-                    const std::string id = std::to_string(d.bus) + "-" + std::to_string(d.address) + "-" + std::to_string(d.product);
-                    if (!first) out << ','; first = false;
-                    out << "{\"bus\":" << d.bus << ",\"address\":" << d.address << ",\"product\":" << d.product
-                        << ",\"vendor\":" << d.vendor << ",\"kind\":\"" << (d.bluetooth ? "bluetooth" : "apple") << "\""
-                        << ",\"attached\":" << (attached_usb.count(id) ? "true" : "false") << '}';
-                }
-                out << "]}"; resp = http_response(200, "OK", out.str());
-            } else {
-                unsigned bus = 0, address = 0, product = 0, vendor = 0x05ac; std::string extra;
-                std::istringstream body(extract_http_body(req));
-                bool valid = bool(body >> bus >> address >> product) && bus <= 255 && address <= 255 && product <= 65535;
-                if (valid && (body >> vendor)) valid = vendor <= 65535 && !(body >> extra);
-                unsigned found = 0;
-                for (const auto& d : devices) if (d.bus == bus && d.address == address && d.product == product && d.vendor == vendor) ++found;
-                const std::string id = std::to_string(bus) + "-" + std::to_string(address) + "-" + std::to_string(product);
-                const std::string qid = "orchardusb_" + std::to_string(bus) + "_" + std::to_string(address) + "_" + std::to_string(product);
-                bool attach = path == "/api/usb/attach";
-                if (!valid || (found != 1 && attach) || pid.empty() ||
-                    std::filesystem::exists(orchard_root + "\\runtime\\config\\setup-running") ||
-                    (attach && attached_usb.count(id)) || (!attach && !attached_usb.count(id))) {
-                    resp = http_response(400, "Bad Request", "{\"ok\":false,\"error\":\"Device unavailable. Refresh the list and start macOS.\"}");
-                } else {
-                    const std::string command = attach ?
-                        "{\"execute\":\"device_add\",\"arguments\":{\"driver\":\"usb-host\",\"bus\":\"xhci.0\",\"id\":\"" + qid + "\",\"hostbus\":" + std::to_string(bus) + ",\"hostaddr\":" + std::to_string(address) + ",\"vendorid\":" + std::to_string(vendor) + ",\"productid\":" + std::to_string(product) + "}}" :
-                        "{\"execute\":\"device_del\",\"arguments\":{\"id\":\"" + qid + "\"}}";
-                    std::string result;
-                    orchard::core::QmpUnixClient qmp(orchard_root + "\\runtime\\reims-ctl\\vms\\wsm-default\\qmp.sock");
-                    bool ok = qmp.execute(command, result, 10000) && result.find("\"return\"") != std::string::npos;
-                    if (!ok && attach) {
-                        // Bus/address as QEMU's libusb backend sees them may still differ (a
-                        // re-plugged phone): the one matching device by vendor and product id.
-                        unsigned same = 0;
-                        for (const auto& d : devices) if (d.vendor == vendor && d.product == product) ++same;
-                        if (same == 1) {
-                            const std::string by_id = "{\"execute\":\"device_add\",\"arguments\":{\"driver\":\"usb-host\",\"bus\":\"xhci.0\",\"id\":\"" + qid +
-                                "\",\"vendorid\":" + std::to_string(vendor) + ",\"productid\":" + std::to_string(product) + "}}";
-                            result.clear();
-                            ok = qmp.execute(by_id, result, 10000) && result.find("\"return\"") != std::string::npos;
-                        }
+        // A request that fails must not stop Orchard: macOS, the tray and every other request
+        // depend on this process.
+        try {
+            // Web pages, DNS-rebinding sites and macOS (10.0.2.2) are refused here (api_auth.hpp).
+            if (orchard::runtime::check_api_request(req, api_key) != orchard::runtime::ApiVerdict::Allow) {
+                resp = http_response(403, "Forbidden", "{\"ok\":false,\"error\":\"forbidden\"}");
+            } else if (method == "OPTIONS") {
+                resp = http_response(204, "No Content", "");
+            } else if (method == "GET" && (path == "/" || path == "/index.html")) {
+                std::string html = read_file_text(ui_dir + "\\index.html");
+                resp = html.empty() ? http_response(404, "Not Found", "UI not found", "text/plain")
+                                    : http_response(200, "OK", html, "text/html; charset=utf-8");
+            } else if (method == "GET" && (path == "/setup" || path == "/setup.html")) {
+                std::string html = read_file_text(ui_dir + "\\setup.html");
+                resp = html.empty() ? http_response(404, "Not Found", "Setup not found", "text/plain")
+                                    : http_response(200, "OK", html, "text/html; charset=utf-8");
+            } else if ((method == "GET" && path == "/api/usb/devices") ||
+                       (method == "POST" && (path == "/api/usb/attach" || path == "/api/usb/detach"))) {
+                // These QMP devices last only for the current QEMU process.
+                static std::string usb_vm_pid;
+                static std::set<std::string> attached_usb;
+                std::string pid = read_file_text(orchard_root + "\\runtime\\reims-ctl\\vms\\wsm-default\\qemu.pid");
+                if (pid != usb_vm_pid) { attached_usb.clear(); usb_vm_pid = pid; }
+                std::vector<orchard::runtime::UsbAppleDevice> devices;
+                if (!orchard::runtime::enumerate_apple_usb(orchard_root, devices)) {
+                    resp = http_response(503, "Service Unavailable", "{\"ok\":false,\"error\":\"USB support is unavailable in this runtime.\"}");
+                } else if (method == "GET") {
+                    std::ostringstream out; out << "{\"ok\":true,\"devices\":[";
+                    bool first = true;
+                    for (const auto& d : devices) {
+                        const std::string id = std::to_string(d.bus) + "-" + std::to_string(d.address) + "-" + std::to_string(d.product);
+                        if (!first) out << ','; first = false;
+                        out << "{\"bus\":" << d.bus << ",\"address\":" << d.address << ",\"product\":" << d.product
+                            << ",\"vendor\":" << d.vendor << ",\"kind\":\"" << (d.bluetooth ? "bluetooth" : "apple") << "\""
+                            << ",\"attached\":" << (attached_usb.count(id) ? "true" : "false") << '}';
                     }
-                    if (!ok) std::cerr << "[orchardd] USB " << (attach ? "attach" : "detach") << " failed: " << result << "\n";
-                    if (ok) { if (attach) attached_usb.insert(id); else attached_usb.erase(id); }
-                    resp = http_response(ok ? 200 : 409, ok ? "OK" : "Conflict", ok ? "{\"ok\":true}" :
-                        "{\"ok\":false,\"error\":\"Could not connect the device. It may need a compatible WinUSB driver or be in use by Windows.\"}");
+                    out << "]}"; resp = http_response(200, "OK", out.str());
+                } else {
+                    unsigned bus = 0, address = 0, product = 0, vendor = 0x05ac; std::string extra;
+                    std::istringstream body(extract_http_body(req));
+                    bool valid = bool(body >> bus >> address >> product) && bus <= 255 && address <= 255 && product <= 65535;
+                    if (valid && (body >> vendor)) valid = vendor <= 65535 && !(body >> extra);
+                    unsigned found = 0;
+                    for (const auto& d : devices) if (d.bus == bus && d.address == address && d.product == product && d.vendor == vendor) ++found;
+                    const std::string id = std::to_string(bus) + "-" + std::to_string(address) + "-" + std::to_string(product);
+                    const std::string qid = "orchardusb_" + std::to_string(bus) + "_" + std::to_string(address) + "_" + std::to_string(product);
+                    bool attach = path == "/api/usb/attach";
+                    if (!valid || (found != 1 && attach) || pid.empty() ||
+                        std::filesystem::exists(orchard_root + "\\runtime\\config\\setup-running") ||
+                        (attach && attached_usb.count(id)) || (!attach && !attached_usb.count(id))) {
+                        resp = http_response(400, "Bad Request", "{\"ok\":false,\"error\":\"Device unavailable. Refresh the list and start macOS.\"}");
+                    } else {
+                        const std::string command = attach ?
+                            "{\"execute\":\"device_add\",\"arguments\":{\"driver\":\"usb-host\",\"bus\":\"xhci.0\",\"id\":\"" + qid + "\",\"hostbus\":" + std::to_string(bus) + ",\"hostaddr\":" + std::to_string(address) + ",\"vendorid\":" + std::to_string(vendor) + ",\"productid\":" + std::to_string(product) + "}}" :
+                            "{\"execute\":\"device_del\",\"arguments\":{\"id\":\"" + qid + "\"}}";
+                        std::string result;
+                        orchard::core::QmpUnixClient qmp(orchard_root + "\\runtime\\reims-ctl\\vms\\wsm-default\\qmp.sock");
+                        bool ok = qmp.execute(command, result, 10000) && result.find("\"return\"") != std::string::npos;
+                        if (!ok && attach) {
+                            // Bus/address as QEMU's libusb backend sees them may still differ (a
+                            // re-plugged phone): the one matching device by vendor and product id.
+                            unsigned same = 0;
+                            for (const auto& d : devices) if (d.vendor == vendor && d.product == product) ++same;
+                            if (same == 1) {
+                                const std::string by_id = "{\"execute\":\"device_add\",\"arguments\":{\"driver\":\"usb-host\",\"bus\":\"xhci.0\",\"id\":\"" + qid +
+                                    "\",\"vendorid\":" + std::to_string(vendor) + ",\"productid\":" + std::to_string(product) + "}}";
+                                result.clear();
+                                ok = qmp.execute(by_id, result, 10000) && result.find("\"return\"") != std::string::npos;
+                            }
+                        }
+                        if (!ok) std::cerr << "[orchardd] USB " << (attach ? "attach" : "detach") << " failed: " << result << "\n";
+                        if (ok) { if (attach) attached_usb.insert(id); else attached_usb.erase(id); }
+                        resp = http_response(ok ? 200 : 409, ok ? "OK" : "Conflict", ok ? "{\"ok\":true}" :
+                            "{\"ok\":false,\"error\":\"Could not connect the device. It may need a compatible WinUSB driver or be in use by Windows.\"}");
+                    }
                 }
-            }
-        } else if (method == "GET" && path == "/api/setup/plan") {
-            auto p = provisioner.plan();
-            const auto storage_utf8 = orchard::runtime::runtime_storage_path(orchard_root).u8string();
-            std::ostringstream o;
-            o << "{\"reuse_installer\":" << (p.reuse_installer ? "true" : "false")
-              << ",\"whpx_ready\":" << (p.whpx_ready ? "true" : "false")
-              << ",\"whpx_problem\":\"" << json_escape_str(p.whpx_problem) << "\""
-              << ",\"emulated\":" << (p.emulated ? "true" : "false")
-              << ",\"macos_name\":\"" << json_escape_str(p.macos_name) << "\""
-              << ",\"download_bytes\":" << p.download_bytes
-              << ",\"disk_needed_bytes\":" << p.disk_needed_bytes
-              << ",\"free_bytes\":" << p.free_bytes
-              << ",\"drive\":\"" << json_escape_str(p.drive) << "\""
-              << ",\"drive_kind\":\"" << p.drive_kind << "\""
-              << ",\"fast_drive\":\"" << json_escape_str(p.fast_drive) << "\""
-              << ",\"fast_drive_kind\":\"" << p.fast_drive_kind << "\""
-              << ",\"fast_drive_free\":" << p.fast_drive_free
-              << ",\"storage_path\":\"" << json_escape_str(std::string(reinterpret_cast<const char*>(storage_utf8.data()), storage_utf8.size())) << "\""
-              << ",\"checks\":" << provisioner.checks_json(p)
-              << ",\"minutes\":" << p.minutes << "}";
-            resp = http_response(200, "OK", o.str());
-        } else if ((method == "GET" && path == "/api/storage/health") || (method == "POST" && path == "/api/storage/reset")) {
-            // Storage chosen on a drive that is gone (#148): say so, and put it back to the default on request.
-            std::string error;
-            if (method == "POST") {
-                std::error_code sec;
-                if (provisioner.busy() || runtime.status().pid || std::filesystem::exists(orchard_root + "\\runtime\\config\\setup-running", sec))
-                    error = "Stop setup and macOS before resetting the storage location.";
-                else orchard::runtime::reset_runtime_storage(orchard_root, error);
-            }
-            const auto health = orchard::runtime::check_runtime_storage(orchard_root);
-            const auto where = health.location.u8string();
-            resp = http_response(error.empty() ? 200 : 409, error.empty() ? "OK" : "Conflict",
-                std::string("{\"ok\":") + (health.ok ? "true" : "false") + ",\"drive_missing\":" + (health.drive_missing ? "true" : "false") +
-                ",\"problem\":\"" + orchard::runtime::storage_problem_id(health.problem) + "\",\"retry_first\":" + (health.retry_first ? "true" : "false") +
-                ",\"location\":\"" + json_escape_str(std::string(reinterpret_cast<const char*>(where.data()), where.size())) +
-                "\",\"message\":\"" + json_escape_str(health.message) + "\",\"error\":\"" + json_escape_str(error) + "\"}");
-        } else if (method == "POST" && path == "/api/setup/enable-hypervisor") {
-            // Setup's "Turn it on": Windows Hypervisor Platform needs an administrator, so DISM runs
-            // in its own console behind one UAC prompt, and says to restart when it is done. This
-            // returns once the prompt is answered.
-            const std::wstring args =
-                L"/c dism.exe /online /enable-feature /featurename:HypervisorPlatform /all /norestart"
-                L" & echo. & echo When it says the operation completed, restart Windows and open Orchard again. & pause";
-            wchar_t sysdir[MAX_PATH] = {};
-            GetSystemDirectoryW(sysdir, MAX_PATH);
-            const std::wstring cmd_exe = std::wstring(sysdir) + L"\\cmd.exe";
-            SHELLEXECUTEINFOW sei{}; sei.cbSize = sizeof(sei);
-            sei.fMask = SEE_MASK_NOASYNC;
-            sei.lpVerb = L"runas"; sei.lpFile = cmd_exe.c_str(); sei.lpParameters = args.c_str(); sei.nShow = SW_SHOWNORMAL;
-            const bool started = ShellExecuteExW(&sei) != FALSE;
-            resp = http_response(200, "OK", started ? "{\"ok\":true}"
-                                                    : "{\"ok\":false,\"error\":\"Windows Hypervisor Platform wasn't turned on: the administrator prompt was cancelled.\"}");
-        } else if (method == "POST" && path == "/api/setup/storage") {
-            std::string error;
-            if (provisioner.busy() || runtime.status().pid || std::filesystem::exists(orchard_root + "\\runtime\\config\\setup-running")) {
-                error = "Stop setup before changing its storage location.";
-            } else {
-                const auto selected = pick_storage_folder();
-                if (selected.empty()) {
-                    resp = http_response(200, "OK", "{\"ok\":false,\"cancelled\":true}");
-                } else if (orchard::runtime::select_runtime_storage(orchard_root, std::filesystem::u8path(selected) / "Orchard-Runtime", error)) {
-                    resp = http_response(200, "OK", "{\"ok\":true}");
+            } else if (method == "GET" && path == "/api/setup/plan") {
+                auto p = provisioner.plan();
+                const auto storage_utf8 = orchard::runtime::runtime_storage_path(orchard_root).u8string();
+                std::ostringstream o;
+                o << "{\"reuse_installer\":" << (p.reuse_installer ? "true" : "false")
+                  << ",\"whpx_ready\":" << (p.whpx_ready ? "true" : "false")
+                  << ",\"whpx_problem\":\"" << json_escape_str(p.whpx_problem) << "\""
+                  << ",\"emulated\":" << (p.emulated ? "true" : "false")
+                  << ",\"macos_name\":\"" << json_escape_str(p.macos_name) << "\""
+                  << ",\"download_bytes\":" << p.download_bytes
+                  << ",\"disk_needed_bytes\":" << p.disk_needed_bytes
+                  << ",\"free_bytes\":" << p.free_bytes
+                  << ",\"drive\":\"" << json_escape_str(p.drive) << "\""
+                  << ",\"drive_kind\":\"" << p.drive_kind << "\""
+                  << ",\"fast_drive\":\"" << json_escape_str(p.fast_drive) << "\""
+                  << ",\"fast_drive_kind\":\"" << p.fast_drive_kind << "\""
+                  << ",\"fast_drive_free\":" << p.fast_drive_free
+                  << ",\"storage_path\":\"" << json_escape_str(std::string(reinterpret_cast<const char*>(storage_utf8.data()), storage_utf8.size())) << "\""
+                  << ",\"checks\":" << provisioner.checks_json(p)
+                  << ",\"minutes\":" << p.minutes << "}";
+                resp = http_response(200, "OK", o.str());
+            } else if ((method == "GET" && path == "/api/storage/health") || (method == "POST" && path == "/api/storage/reset")) {
+                // Storage chosen on a drive that is gone (#148): say so, and put it back to the default on request.
+                std::string error;
+                if (method == "POST") {
+                    std::error_code sec;
+                    if (provisioner.busy() || runtime.status().pid || std::filesystem::exists(orchard_root + "\\runtime\\config\\setup-running", sec))
+                        error = "Stop setup and macOS before resetting the storage location.";
+                    else orchard::runtime::reset_runtime_storage(orchard_root, error);
                 }
-            }
-            if (!error.empty()) resp = http_response(409, "Conflict", "{\"ok\":false,\"error\":\"" + json_escape_str(error) + "\"}");
-        } else if (method == "GET" && path == "/api/setup/progress") {
-            resp = http_response(200, "OK", provisioner.to_json());
-        } else if (method == "POST" && path == "/api/setup/begin") {
-            std::string body = extract_http_body(req);
-            bool accepted = body.find("\"license_accepted\":true") != std::string::npos;
-            std::string err;
-            if (provisioner.begin(accepted, err)) resp = http_response(200, "OK", "{\"ok\":true}");
-            else resp = http_response(400, "Bad Request", "{\"ok\":false,\"error\":\"" + json_escape_str(err) + "\"}");
-        } else if (method == "POST" && path == "/api/setup/repair") {
-            // Re-runs macOS's first-boot setup for Orchard (account, key, auto-login, sudo) on an
-            // installed runtime. Body: "<vm> <ssh port>" (default "wsm-default 2222"); another
-            // VM is for testing the step on a copy. Progress: GET /api/setup/progress.
-            std::string body = extract_http_body(req), vm_name = "wsm-default";
-            int port = 2222;
-            {
-                std::istringstream in(body);
-                std::string v; int p = 0;
-                if (in >> v) vm_name = v;
-                if (in >> p && p > 0 && p < 65536) port = p;
-            }
-            bool safe = !vm_name.empty() && vm_name.size() < 40;
-            for (char c : vm_name) if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_')) safe = false;
-            std::string err = safe ? "" : "Bad runtime name.";
-            if (safe && provisioner.repair_first_boot(vm_name, port, err)) resp = http_response(200, "OK", "{\"ok\":true}");
-            else resp = http_response(400, "Bad Request", "{\"ok\":false,\"error\":\"" + json_escape_str(err) + "\"}");
-        } else if (method == "GET" && path.rfind("/ui/", 0) == 0 &&
-                   path.find("..") == std::string::npos && path.find('\\') == std::string::npos &&
-                   std::filesystem::is_regular_file(ui_dir + "\\" + path.substr(4))) {
-            // Any file of the UI folder (styles, scripts, images), typed by extension.
-            std::string name = path.substr(4);
-            std::ifstream f(ui_dir + "\\" + name, std::ios::binary);
-            std::string data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-            auto ext = std::filesystem::path(name).extension().string();
-            const char* ct = ext == ".css" ? "text/css; charset=utf-8"
-                           : ext == ".js" ? "application/javascript; charset=utf-8"
-                           : ext == ".png" ? "image/png"
-                           : ext == ".svg" ? "image/svg+xml"
-                           : ext == ".webp" ? "image/webp" : "application/octet-stream";
-            resp = http_response(200, "OK", data, ct);
-        } else if (method == "GET" && path == "/ui/setup.js") {
-            resp = http_response(200, "OK", read_file_text(ui_dir + "\\setup.js"), "application/javascript; charset=utf-8");
-        } else if (method == "GET" && path == "/api/apps/icon") {
-            std::string id = query.rfind("id=", 0) == 0 ? url_decode(query.substr(3)) : "";
-            orchard::runtime::AppBundleInfo info;
-            std::string png;
-            if (!id.empty() && apps.find(id, info)) png = icon_png_cached(orchard_root, info);
-            // Apps that ship with macOS have icons before they are added (#141).
-            bool safe_id = !id.empty() && id.size() < 200;
-            for (char c : id) safe_id &= std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == '_';
-            if (png.empty() && safe_id) png = read_file_text(orchard_root + "\\runtime\\apps\\icons\\system\\" + id + ".png");
-            resp = png.empty() ? http_response(404, "Not Found", "", "text/plain")
-                               : http_response(200, "OK", png, "image/png");
-        } else if (method == "POST" && path == "/api/diagnostics/export") {
-            std::string out;
-            bool ok = export_diagnostics(orchard_root, out);
-            if (ok) {
-                // Shown in Explorer, selected: ready to drag into an email or chat.
-                std::wstring w(MultiByteToWideChar(CP_UTF8, 0, out.c_str(), -1, nullptr, 0), L'\0');
-                if (!w.empty()) {
-                    MultiByteToWideChar(CP_UTF8, 0, out.c_str(), -1, w.data(), static_cast<int>(w.size()));
-                    w.pop_back();
-                    ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"/select,\"" + w + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+                const auto health = orchard::runtime::check_runtime_storage(orchard_root);
+                const auto where = health.location.u8string();
+                resp = http_response(error.empty() ? 200 : 409, error.empty() ? "OK" : "Conflict",
+                    std::string("{\"ok\":") + (health.ok ? "true" : "false") + ",\"drive_missing\":" + (health.drive_missing ? "true" : "false") +
+                    ",\"problem\":\"" + orchard::runtime::storage_problem_id(health.problem) + "\",\"retry_first\":" + (health.retry_first ? "true" : "false") +
+                    ",\"location\":\"" + json_escape_str(std::string(reinterpret_cast<const char*>(where.data()), where.size())) +
+                    "\",\"message\":\"" + json_escape_str(health.message) + "\",\"error\":\"" + json_escape_str(error) + "\"}");
+            } else if (method == "POST" && path == "/api/setup/enable-hypervisor") {
+                // Setup's "Turn it on": Windows Hypervisor Platform needs an administrator, so DISM runs
+                // in its own console behind one UAC prompt, and says to restart when it is done. This
+                // returns once the prompt is answered.
+                const std::wstring args =
+                    L"/c dism.exe /online /enable-feature /featurename:HypervisorPlatform /all /norestart"
+                    L" & echo. & echo When it says the operation completed, restart Windows and open Orchard again. & pause";
+                wchar_t sysdir[MAX_PATH] = {};
+                GetSystemDirectoryW(sysdir, MAX_PATH);
+                const std::wstring cmd_exe = std::wstring(sysdir) + L"\\cmd.exe";
+                SHELLEXECUTEINFOW sei{}; sei.cbSize = sizeof(sei);
+                sei.fMask = SEE_MASK_NOASYNC;
+                sei.lpVerb = L"runas"; sei.lpFile = cmd_exe.c_str(); sei.lpParameters = args.c_str(); sei.nShow = SW_SHOWNORMAL;
+                const bool started = ShellExecuteExW(&sei) != FALSE;
+                resp = http_response(200, "OK", started ? "{\"ok\":true}"
+                                                        : "{\"ok\":false,\"error\":\"Windows Hypervisor Platform wasn't turned on: the administrator prompt was cancelled.\"}");
+            } else if (method == "POST" && path == "/api/setup/storage") {
+                std::string error;
+                if (provisioner.busy() || runtime.status().pid || std::filesystem::exists(orchard_root + "\\runtime\\config\\setup-running")) {
+                    error = "Stop setup before changing its storage location.";
+                } else {
+                    const auto selected = pick_storage_folder();
+                    if (selected.empty()) {
+                        resp = http_response(200, "OK", "{\"ok\":false,\"cancelled\":true}");
+                    } else if (orchard::runtime::select_runtime_storage(orchard_root, std::filesystem::u8path(selected) / "Orchard-Runtime", error)) {
+                        resp = http_response(200, "OK", "{\"ok\":true}");
+                    }
                 }
-            }
-            resp = http_response(200, "OK", std::string("{\"ok\":") + (ok ? "true" : "false") +
-                                 ",\"path\":\"" + json_escape_str(out) + "\"}");
-        } else if (method == "GET" && path == "/ui/styles.css") {
-            resp = http_response(200, "OK", read_file_text(ui_dir + "\\styles.css"), "text/css; charset=utf-8");
-        } else if (method == "GET" && path == "/ui/app.js") {
-            resp = http_response(200, "OK", read_file_text(ui_dir + "\\app.js"), "application/javascript; charset=utf-8");
-        } else if (method == "GET" && path == "/api/health") {
-            resp = http_response(200, "OK", std::string("{\"status\":\"ok\",\"version\":\"") + orchard::kOrchardVersion + "\",\"service\":\"orchardd\"}");
-        } else if (int share_status = 0; path.rfind("/api/share", 0) == 0 &&
-                   share_ctl.handle(method, path, extract_http_body(req), share_status, resp)) {
-            // /api/share...: what macOS sees of Windows (share_settings.hpp). Questions on the
-            // Windows desktop run on a thread of their own; this answers at once (202 = pending).
-            resp = http_response(share_status, share_status == 200 ? "OK" : share_status == 202 ? "Accepted"
-                                 : share_status == 400 ? "Bad Request" : share_status == 403 ? "Forbidden"
-                                 : share_status == 404 ? "Not Found" : share_status == 409 ? "Conflict" : "Internal Server Error", resp);
-        } else if (method == "GET" && path == "/api/system/storage") {
-            // Follow links: the runtime's disk may live on another drive than Orchard itself.
-            std::string where = orchard_root;
-            HANDLE fh = CreateFileA((orchard_root + "\\runtime\\reims-ctl\\vms\\wsm-default\\disk.qcow2").c_str(), 0,
-                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-            if (fh != INVALID_HANDLE_VALUE) {
-                char fin[MAX_PATH * 2] = {};
-                DWORD fl = GetFinalPathNameByHandleA(fh, fin, sizeof(fin), FILE_NAME_NORMALIZED);
-                // "\\?\D:\Orchard-Runtime\..." -> "D:\...": the drive letter and probe_storage need it bare.
-                if (fl > 6 && fl < sizeof(fin)) where = orchard::runtime::strip_extended_path_prefix(fin);
-                CloseHandle(fh);
-            }
-            auto st = probe_storage(where);
-            bool slow = st.spinning;   // a USB SSD is fine; a spinning disk is what hurts
-            resp = http_response(200, "OK", "{\"drive\":\"" + json_escape_str(where.substr(0, 2)) + "\",\"bus\":\"" + st.bus +
-                                 "\",\"spinning\":" + (st.spinning ? "true" : "false") + ",\"slow\":" + (slow ? "true" : "false") + "}");
-        } else if (method == "GET" && path == "/api/system") {
-            auto rep = orchard::core::probe_host_system(orchard_root);
-            resp = http_response(200, "OK", orchard::core::host_report_to_json(rep));
-        } else if (method == "GET" && path == "/api/vm/status") {
-            auto st = vm.status(guest_bridge.is_connected());
-            auto rt = runtime.status();
-            std::ostringstream body;
-            // Runtime state comes from the single runtime owner (reims-ctl); "ready" additionally
-            // requires the in-guest helper to be connected.
-            std::string state = orchard::runtime::rt_state_name(rt.state);
-            if (rt.state == orchard::runtime::RtState::Running && !streamer.desktop_ready()) state = "waiting_for_guest";
-            if (rt.state == orchard::runtime::RtState::Running && streamer.setup_active() && streamer.setup_needs_attention()) state = "setup_attention";
-            // Windows' free memory: under ~1 GB, Windows may page macOS's memory out and Mac apps slow down.
-            MEMORYSTATUSEX host_mem{}; host_mem.dwLength = sizeof(host_mem);
-            const uint64_t host_free_mib = GlobalMemoryStatusEx(&host_mem) ? host_mem.ullAvailPhys / (1024 * 1024) : 0;
-            body << "{\"state\":\"" << state << "\",\"working_set_mb\":" << rt.working_set_mb
-                 << ",\"host_free_mib\":" << host_free_mib
-                 << ",\"legacy_state\":\"" << vm_state_to_string(st.state)
-                 << "\",\"pid\":" << rt.pid
-                 << ",\"exit_code\":" << st.last_exit_code
-                 << ",\"uptime_ms\":" << st.uptime_ms
-                 << ",\"qmp_reachable\":" << (rt.qmp_reachable ? "true" : "false")
-                 << ",\"guest_connected\":" << (streamer.watching() ? "true" : "false")
-                 << ",\"open_windows\":" << streamer.window_count()
-                 << ",\"idle\":\"" << json_escape_str(idle_status()) << "\""
-                 << ",\"last_error\":\"" << json_escape_str(st.last_error) << "\""
-                 << ",\"qemu_log_tail\":\"" << json_escape_str(vm.read_qemu_log_tail(25)) << "\""
-                 << ",\"vcpus\":" << runtime_size().first
-                 << ",\"ram_mb\":" << runtime_size().second
-                 << ",\"headless\":" << (vm_cfg.headless ? "true" : "false")
-                 << ",\"reims_vgpu\":" << (vm_cfg.enable_reims_vgpu ? "true" : "false")
-                 << ",\"compositor_gpu\":\"" << json_escape_str(compositor.gpu_adapter_name())
-                 << "\",\"audio_device\":\"" << json_escape_str(audio.device_name())
-                 << "\"}";
-            resp = http_response(200, "OK", body.str());
-        } else if (method == "GET" && path == "/api/vm/log") {
-            resp = http_response(200, "OK", "{\"log\":\"" + json_escape_str(vm.read_qemu_log_tail(100)) + "\"}");
-        } else if (method == "POST" && path == "/api/vm/start") {
-            ++foreground_requests;
-            std::string start_err;
-            uint64_t ms = 0;
-            if (runtime.ensure_running(start_err, &ms)) {
-                resp = http_response(200, "OK", "{\"ok\":true,\"state\":\"" + std::string(orchard::runtime::rt_state_name(runtime.status().state)) + "\",\"ms\":" + std::to_string(ms) + "}");
-            } else {
-                resp = http_response(500, "Internal Server Error",
-                                     "{\"ok\":false,\"error\":\"" + json_escape_str(start_err) + "\"}");
-            }
-        } else if (method == "POST" && path == "/api/vm/sleep") {
-            // Pause: no CPU use, apps open again in seconds.
-            streamer.set_desktop(false);
-            std::string e; bool ok = runtime.pause(e);
-            resp = http_response(200, "OK", std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
-        } else if (method == "POST" && path == "/api/vm/stop") {
-            // A real OS shutdown first: macOS's normal "quit apps" shutdown waits forever on an
-            // unsaved-document dialog nobody can see, and then the runtime gets powered off.
-            streamer.set_desktop(false);
-            if (streamer.watching()) streamer.quick("sudo shutdown -h now", nullptr, 5000);
-            std::string e; bool ok = runtime.shutdown(e);
-            resp = http_response(ok ? 200 : 500, ok ? "OK" : "Internal Server Error", ok ? "{\"ok\":true,\"state\":\"stopped\"}" : "{\"ok\":false,\"error\":\"" + json_escape_str(e) + "\"}");
-        } else if (method == "GET" && path == "/api/settings/auto-start") {
-            resp = http_response(200, "OK", std::string("{\"enabled\":") + (std::filesystem::exists(auto_start_file) ? "true" : "false") + "}");
-        } else if (method == "POST" && path == "/api/settings/auto-start") {
-            const std::string value = extract_http_body(req);
-            if (value != "on" && value != "off") resp = http_response(400, "Bad Request", "{\"ok\":false}");
-            else {
-                const bool enabled = value == "on";
-                std::error_code ec;
-                if (enabled) { std::filesystem::create_directories(std::filesystem::path(auto_start_file).parent_path(), ec); }
-                bool ok = !ec && configure_startup(enabled);
-                if (ok && enabled) { std::ofstream f(auto_start_file); ok = static_cast<bool>(f); }
-                else if (ok) { std::filesystem::remove(auto_start_file, ec); ok = !ec; }
-                if (!ok && enabled) configure_startup(false);
-                resp = http_response(ok ? 200 : 500, ok ? "OK" : "Internal Server Error", ok ? "{\"ok\":true}" : "{\"ok\":false}");
-            }
-        } else if (method == "GET" && path == "/api/settings/ui-scale") {
-            resp = http_response(200, "OK", "{\"setting\":\"" + ui_scale_setting() + "\",\"scale\":" +
-                                 std::to_string(static_cast<int>(std::lround(compositor.ui_scale() * 100))) +
-                                 ",\"windows\":" + std::to_string(static_cast<int>(std::lround(GetDpiForSystem() * 100.0 / 96))) + "}");
-        } else if (method == "POST" && path == "/api/settings/ui-scale") {
-            std::string value = extract_http_body(req);
-            const int pct = std::atoi(value.c_str());
-            if (value == "auto" || (pct >= 100 && pct <= 300 && pct % 25 == 0)) {
-                std::error_code uec;
-                std::filesystem::create_directories(orchard_root + "\\runtime\\config", uec);
-                std::ofstream(orchard_root + "\\runtime\\config\\ui-scale") << (value == "auto" ? "auto" : std::to_string(pct)) << "\n";
-                apply_ui_scale();
-                resp = http_response(200, "OK", "{\"ok\":true}");
-            } else {
-                resp = http_response(400, "Bad Request", "{\"ok\":false}");
-            }
-        } else if (method == "GET" && path == "/api/settings/idle-shutdown") {
-            MEMORYSTATUSEX ms{}; ms.dwLength = sizeof(ms);
-            GlobalMemoryStatusEx(&ms);
-            resp = http_response(200, "OK", std::string("{\"enabled\":") +
-                                 (std::filesystem::exists(orchard_root + "\\runtime\\config\\idle-shutdown") ? "true" : "false") +
-                                 ",\"host_mib\":" + std::to_string(ms.ullTotalPhys >> 20) + "}");
-        } else if (method == "POST" && path == "/api/settings/idle-shutdown") {
-            const std::string value = extract_http_body(req);
-            std::error_code iec;
-            const std::string marker = orchard_root + "\\runtime\\config\\idle-shutdown";
-            if (value == "on") { std::filesystem::create_directories(orchard_root + "\\runtime\\config", iec); std::ofstream(marker) << "on\n"; }
-            else if (value == "off") std::filesystem::remove(marker, iec);
-            resp = value == "on" || value == "off" ? http_response(200, "OK", "{\"ok\":true}") : http_response(400, "Bad Request", "{\"ok\":false}");
-        } else if (method == "GET" && path == "/api/settings/graphics") {
-            // Settings > Graphics: the choice, what vm.toml has macOS on now, and what this PC can do.
-            const auto gpu = orchard::core::probe_primary_gpu();
-            const bool card_ok = gpu.vulkan_supported &&
-                (gpu.vulkan_api_major > 1 || (gpu.vulkan_api_major == 1 && gpu.vulkan_api_minor >= 3));
-            const std::string toml = read_file_text(runtime.vm_dir() + "\\vm.toml");
-            const unsigned host_threads = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-            resp = http_response(200, "OK", std::string("{\"mode\":\"") + orchard::runtime::graphics_mode_name(orchard::runtime::read_graphics_mode(orchard_root)) +
-                "\",\"current\":" + (toml.empty() ? std::string("null") : "\"" + std::string(orchard::runtime::graphics_name(orchard::runtime::toml_graphics(toml))) + "\"") +
-                ",\"card\":\"" + json_escape_str(gpu.name) + "\",\"vulkan\":\"" +
-                (gpu.vulkan_supported ? std::to_string(gpu.vulkan_api_major) + "." + std::to_string(gpu.vulkan_api_minor) : std::string()) +
-                "\",\"card_ok\":" + (card_ok ? "true" : "false") +
-                ",\"software_available\":" + (orchard::runtime::software_metal_available(orchard_root) ? "true" : "false") +
-                ",\"software_refused\":" + (std::filesystem::exists(orchard::runtime::software_metal_refused_file(orchard_root)) ? "true" : "false") +
-                ",\"limit\":" + (std::filesystem::exists(orchard::runtime::software_metal_limit_file(orchard_root)) ? "true" : "false") +
-                ",\"limit_threads\":" + std::to_string(orchard::runtime::software_metal_thread_cap(host_threads)) +
-                ",\"host_threads\":" + std::to_string(host_threads) +
-                ",\"running\":" + (runtime.status().pid ? "true" : "false") + "}");
-        } else if (method == "POST" && path == "/api/settings/graphics") {
-            // Body: auto | card | software | basic. Applies at macOS's next start.
-            orchard::runtime::GraphicsMode m;
-            std::string gerr;
-            if (!orchard::runtime::parse_graphics_mode(extract_http_body(req), m)) gerr = "Unknown graphics mode.";
-            else if (m == orchard::runtime::GraphicsMode::Card) {
-                const auto gpu = orchard::core::probe_primary_gpu();
-                if (!(gpu.vulkan_supported && (gpu.vulkan_api_major > 1 || (gpu.vulkan_api_major == 1 && gpu.vulkan_api_minor >= 3))))
-                    gerr = (gpu.name.empty() ? std::string("This PC's graphics card") : gpu.name) + " doesn't have Vulkan 1.3, which Orchard's graphics on the card need.";
-            } else if (m == orchard::runtime::GraphicsMode::Software && !orchard::runtime::software_metal_available(orchard_root))
-                gerr = "This installation doesn't have the software Metal files. Reinstall Orchard to get them.";
-            if (gerr.empty() && !orchard::runtime::write_graphics_mode(orchard_root, m)) gerr = "Orchard couldn't save the setting.";
-            if (gerr.empty()) {
-                // Choosing software Metal (or Auto) again gives it another try after a refusal.
-                if (m == orchard::runtime::GraphicsMode::Software || m == orchard::runtime::GraphicsMode::Auto) {
-                    std::error_code gec;
-                    std::filesystem::remove(orchard::runtime::software_metal_refused_file(orchard_root), gec);
+                if (!error.empty()) resp = http_response(409, "Conflict", "{\"ok\":false,\"error\":\"" + json_escape_str(error) + "\"}");
+            } else if (method == "GET" && path == "/api/setup/progress") {
+                resp = http_response(200, "OK", provisioner.to_json());
+            } else if (method == "POST" && path == "/api/setup/begin") {
+                std::string body = extract_http_body(req);
+                bool accepted = body.find("\"license_accepted\":true") != std::string::npos;
+                std::string err;
+                if (provisioner.begin(accepted, err)) resp = http_response(200, "OK", "{\"ok\":true}");
+                else resp = http_response(400, "Bad Request", "{\"ok\":false,\"error\":\"" + json_escape_str(err) + "\"}");
+            } else if (method == "POST" && path == "/api/setup/repair") {
+                // Re-runs macOS's first-boot setup for Orchard (account, key, auto-login, sudo) on an
+                // installed runtime. Body: "<vm> <ssh port>" (default "wsm-default 2222"); another
+                // VM is for testing the step on a copy. Progress: GET /api/setup/progress.
+                std::string body = extract_http_body(req), vm_name = "wsm-default";
+                int port = 2222;
+                {
+                    std::istringstream in(body);
+                    std::string v; int p = 0;
+                    if (in >> v) vm_name = v;
+                    if (in >> p && p > 0 && p < 65536) port = p;
                 }
-                resp = http_response(200, "OK", std::string("{\"ok\":true,\"restart_needed\":") + (runtime.status().pid ? "true" : "false") + "}");
-            } else {
-                resp = http_response(400, "Bad Request", "{\"ok\":false,\"error\":\"" + json_escape_str(gerr) + "\"}");
-            }
-        } else if (method == "POST" && path == "/api/settings/software-metal-limit") {
-            const std::string value = extract_http_body(req);
-            std::error_code lec;
-            const std::string marker = orchard::runtime::software_metal_limit_file(orchard_root);
-            if (value == "on") { std::filesystem::create_directories(orchard_root + "\\runtime\\config", lec); std::ofstream(marker) << "on\n"; }
-            else if (value == "off") std::filesystem::remove(marker, lec);
-            resp = value == "on" || value == "off"
-                ? http_response(200, "OK", std::string("{\"ok\":true,\"restart_needed\":") + (runtime.status().pid ? "true" : "false") + "}")
-                : http_response(400, "Bad Request", "{\"ok\":false}");
-        } else if (method == "GET" && path == "/api/settings/resources") {
-            int cpus = 4; uint64_t mib = 5120;
-            runtime.resources(cpus, mib);
-            MEMORYSTATUSEX ms{}; ms.dwLength = sizeof(ms);
-            GlobalMemoryStatusEx(&ms);
-            const uint64_t host_mib = ms.ullTotalPhys >> 20;
-            const int host_cpus = static_cast<int>(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS));
-            // Leave Windows at least 4 GB (or a third of a small PC's memory); macOS needs 4 GB.
-            const uint64_t max_mib = std::max<uint64_t>(4096, std::min<uint64_t>(host_mib - std::max<uint64_t>(4096, host_mib / 3), 65536)) / 1024 * 1024;
-            const int max_cpus = std::max(2, std::min(host_cpus, 16));
-            resp = http_response(200, "OK", "{\"cpus\":" + std::to_string(cpus) + ",\"memory_mib\":" + std::to_string(mib) +
-                                 ",\"host_cpus\":" + std::to_string(host_cpus) + ",\"host_mib\":" + std::to_string(host_mib) +
-                                 ",\"max_cpus\":" + std::to_string(max_cpus) + ",\"max_mib\":" + std::to_string(max_mib) +
-                                 ",\"running\":" + (runtime.status().pid ? "true" : "false") + "}");
-        } else if (method == "POST" && path == "/api/settings/resources") {
-            // Body: "<cpus> <memory MiB>". Checked against this PC; applied at the next start.
-            std::istringstream in(extract_http_body(req));
-            long long cpus = 0, mib = 0;
-            in >> cpus >> mib;
-            MEMORYSTATUSEX ms{}; ms.dwLength = sizeof(ms);
-            GlobalMemoryStatusEx(&ms);
-            const uint64_t host_mib = ms.ullTotalPhys >> 20;
-            const long long host_cpus = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-            const long long max_mib = static_cast<long long>(std::max<uint64_t>(4096, std::min<uint64_t>(host_mib - std::max<uint64_t>(4096, host_mib / 3), 65536)));
-            std::string res_err;
-            if (cpus < 2 || cpus > std::min<long long>(16, std::max<long long>(2, host_cpus))) res_err = "Choose between 2 and " + std::to_string(std::min<long long>(16, std::max<long long>(2, host_cpus))) + " CPU cores.";
-            else if (mib < 4096 || mib > max_mib) res_err = "Choose between 4 GB and " + std::to_string(max_mib / 1024) + " GB of memory.";
-            if (res_err.empty() && runtime.set_resources(static_cast<int>(cpus), static_cast<uint64_t>(mib / 256 * 256), res_err)) {
-                const bool running = runtime.status().pid != 0;
-                resp = http_response(200, "OK", std::string("{\"ok\":true,\"restart_needed\":") + (running ? "true" : "false") + "}");
-            } else {
-                resp = http_response(400, "Bad Request", "{\"ok\":false,\"error\":\"" + json_escape_str(res_err) + "\"}");
-            }
-        } else if (method == "GET" && path == "/api/update/status") {
-            resp = http_response(200, "OK", updater.state_json());
-        } else if (method == "POST" && path == "/api/update/check") {
-            updater.check_async();
-            resp = http_response(200, "OK", "{\"ok\":true}");
-        } else if (method == "POST" && path == "/api/update/auto") {
-            const std::string value = extract_http_body(req);
-            if (value != "on" && value != "off") resp = http_response(400, "Bad Request", "{\"ok\":false}");
-            else { updater.set_automatic(value == "on"); resp = http_response(200, "OK", "{\"ok\":true}"); }
-        } else if (method == "POST" && path == "/api/update/channel") {
-            // Settings > Updates > Beta versions: "beta" or "stable"; checks again for the new channel.
-            const std::string value = extract_http_body(req);
-            std::string cerr;
-            if (value != "beta" && value != "stable") resp = http_response(400, "Bad Request", "{\"ok\":false}");
-            else if (!updater.set_beta_channel(value == "beta", cerr))
-                resp = http_response(500, "Internal Server Error", "{\"ok\":false,\"error\":\"" + json_escape_str(cerr) + "\"}");
-            else {
-                if (updater.state().enabled) updater.check_async();
-                resp = http_response(200, "OK", "{\"ok\":true}");
-            }
-        } else if (method == "GET" && path == "/api/update/restore-point") {
-            // The restore point taken at the first start after the last Orchard update, if any.
-            const auto snap = orchard::runtime::update_snapshot_info(orchard_root);
-            resp = http_response(200, "OK", std::string("{\"exists\":") + (snap.exists ? "true" : "false") +
-                ",\"from_version\":\"" + json_escape_str(snap.from_version) + "\",\"to_version\":\"" + json_escape_str(snap.to_version) +
-                "\",\"created_unix\":" + std::to_string(snap.created_unix) + "}");
-        } else if (method == "POST" && (path == "/api/update/restore-point/restore" || path == "/api/update/restore-point/remove")) {
-            // Restore puts macOS's disk and settings back as they were before the update (everything
-            // done in macOS since is lost; Orchard itself stays at its version). Remove frees the
-            // space it holds. Both need macOS shut down, which this does first.
-            const bool restore = path == "/api/update/restore-point/restore";
-            std::string rerr;
-            if (provisioner.busy() || installer.busy()) rerr = "Wait until setup or the app installation has finished.";
-            if (rerr.empty() && runtime.status().pid) {
+                bool safe = !vm_name.empty() && vm_name.size() < 40;
+                for (char c : vm_name) if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '-' || c == '_')) safe = false;
+                std::string err = safe ? "" : "Bad runtime name.";
+                if (safe && provisioner.repair_first_boot(vm_name, port, err)) resp = http_response(200, "OK", "{\"ok\":true}");
+                else resp = http_response(400, "Bad Request", "{\"ok\":false,\"error\":\"" + json_escape_str(err) + "\"}");
+            } else if (method == "GET" && path.rfind("/ui/", 0) == 0 &&
+                       path.find("..") == std::string::npos && path.find('\\') == std::string::npos &&
+                       std::filesystem::is_regular_file(ui_dir + "\\" + path.substr(4))) {
+                // Any file of the UI folder (styles, scripts, images), typed by extension.
+                std::string name = path.substr(4);
+                std::ifstream f(ui_dir + "\\" + name, std::ios::binary);
+                std::string data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+                auto ext = std::filesystem::path(name).extension().string();
+                const char* ct = ext == ".css" ? "text/css; charset=utf-8"
+                               : ext == ".js" ? "application/javascript; charset=utf-8"
+                               : ext == ".png" ? "image/png"
+                               : ext == ".svg" ? "image/svg+xml"
+                               : ext == ".webp" ? "image/webp" : "application/octet-stream";
+                resp = http_response(200, "OK", data, ct);
+            } else if (method == "GET" && path == "/ui/setup.js") {
+                resp = http_response(200, "OK", read_file_text(ui_dir + "\\setup.js"), "application/javascript; charset=utf-8");
+            } else if (method == "GET" && path == "/api/apps/icon") {
+                std::string id = query.rfind("id=", 0) == 0 ? url_decode(query.substr(3)) : "";
+                orchard::runtime::AppBundleInfo info;
+                std::string png;
+                if (!id.empty() && apps.find(id, info)) png = icon_png_cached(orchard_root, info);
+                // Apps that ship with macOS have icons before they are added (#141).
+                bool safe_id = !id.empty() && id.size() < 200;
+                for (char c : id) safe_id &= std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == '_';
+                if (png.empty() && safe_id) png = read_file_text(orchard_root + "\\runtime\\apps\\icons\\system\\" + id + ".png");
+                resp = png.empty() ? http_response(404, "Not Found", "", "text/plain")
+                                   : http_response(200, "OK", png, "image/png");
+            } else if (method == "POST" && path == "/api/diagnostics/export") {
+                std::string out;
+                bool ok = export_diagnostics(orchard_root, out);
+                if (ok) {
+                    // Shown in Explorer, selected: ready to drag into an email or chat.
+                    std::wstring w(MultiByteToWideChar(CP_UTF8, 0, out.c_str(), -1, nullptr, 0), L'\0');
+                    if (!w.empty()) {
+                        MultiByteToWideChar(CP_UTF8, 0, out.c_str(), -1, w.data(), static_cast<int>(w.size()));
+                        w.pop_back();
+                        ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"/select,\"" + w + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+                    }
+                }
+                resp = http_response(200, "OK", std::string("{\"ok\":") + (ok ? "true" : "false") +
+                                     ",\"path\":\"" + json_escape_str(out) + "\"}");
+            } else if (method == "GET" && path == "/ui/styles.css") {
+                resp = http_response(200, "OK", read_file_text(ui_dir + "\\styles.css"), "text/css; charset=utf-8");
+            } else if (method == "GET" && path == "/ui/app.js") {
+                resp = http_response(200, "OK", read_file_text(ui_dir + "\\app.js"), "application/javascript; charset=utf-8");
+            } else if (method == "GET" && path == "/api/health") {
+                resp = http_response(200, "OK", std::string("{\"status\":\"ok\",\"version\":\"") + orchard::kOrchardVersion + "\",\"service\":\"orchardd\"}");
+            } else if (int share_status = 0; path.rfind("/api/share", 0) == 0 &&
+                       share_ctl.handle(method, path, extract_http_body(req), share_status, resp)) {
+                // /api/share...: what macOS sees of Windows (share_settings.hpp). Questions on the
+                // Windows desktop run on a thread of their own; this answers at once (202 = pending).
+                resp = http_response(share_status, share_status == 200 ? "OK" : share_status == 202 ? "Accepted"
+                                     : share_status == 400 ? "Bad Request" : share_status == 403 ? "Forbidden"
+                                     : share_status == 404 ? "Not Found" : share_status == 409 ? "Conflict" : "Internal Server Error", resp);
+            } else if (method == "GET" && path == "/api/system/storage") {
+                // Follow links: the runtime's disk may live on another drive than Orchard itself.
+                std::string where = orchard_root;
+                HANDLE fh = CreateFileA((orchard_root + "\\runtime\\reims-ctl\\vms\\wsm-default\\disk.qcow2").c_str(), 0,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+                if (fh != INVALID_HANDLE_VALUE) {
+                    char fin[MAX_PATH * 2] = {};
+                    DWORD fl = GetFinalPathNameByHandleA(fh, fin, sizeof(fin), FILE_NAME_NORMALIZED);
+                    // "\\?\D:\Orchard-Runtime\..." -> "D:\...": the drive letter and probe_storage need it bare.
+                    if (fl > 6 && fl < sizeof(fin)) where = orchard::runtime::strip_extended_path_prefix(fin);
+                    CloseHandle(fh);
+                }
+                auto st = probe_storage(where);
+                bool slow = st.spinning;   // a USB SSD is fine; a spinning disk is what hurts
+                resp = http_response(200, "OK", "{\"drive\":\"" + json_escape_str(where.substr(0, 2)) + "\",\"bus\":\"" + st.bus +
+                                     "\",\"spinning\":" + (st.spinning ? "true" : "false") + ",\"slow\":" + (slow ? "true" : "false") + "}");
+            } else if (method == "GET" && path == "/api/system") {
+                auto rep = orchard::core::probe_host_system(orchard_root);
+                resp = http_response(200, "OK", orchard::core::host_report_to_json(rep));
+            } else if (method == "GET" && path == "/api/vm/status") {
+                auto st = vm.status(guest_bridge.is_connected());
+                auto rt = runtime.status();
+                std::ostringstream body;
+                // Runtime state comes from the single runtime owner (reims-ctl); "ready" additionally
+                // requires the in-guest helper to be connected.
+                std::string state = orchard::runtime::rt_state_name(rt.state);
+                if (rt.state == orchard::runtime::RtState::Running && !streamer.desktop_ready()) state = "waiting_for_guest";
+                if (rt.state == orchard::runtime::RtState::Running && streamer.setup_active() && streamer.setup_needs_attention()) state = "setup_attention";
+                // Windows' free memory: under ~1 GB, Windows may page macOS's memory out and Mac apps slow down.
+                MEMORYSTATUSEX host_mem{}; host_mem.dwLength = sizeof(host_mem);
+                const uint64_t host_free_mib = GlobalMemoryStatusEx(&host_mem) ? host_mem.ullAvailPhys / (1024 * 1024) : 0;
+                body << "{\"state\":\"" << state << "\",\"working_set_mb\":" << rt.working_set_mb
+                     << ",\"host_free_mib\":" << host_free_mib
+                     << ",\"legacy_state\":\"" << vm_state_to_string(st.state)
+                     << "\",\"pid\":" << rt.pid
+                     << ",\"exit_code\":" << st.last_exit_code
+                     << ",\"uptime_ms\":" << st.uptime_ms
+                     << ",\"qmp_reachable\":" << (rt.qmp_reachable ? "true" : "false")
+                     << ",\"guest_connected\":" << (streamer.watching() ? "true" : "false")
+                     << ",\"open_windows\":" << streamer.window_count()
+                     << ",\"idle\":\"" << json_escape_str(idle_status()) << "\""
+                     << ",\"last_error\":\"" << json_escape_str(st.last_error) << "\""
+                     << ",\"qemu_log_tail\":\"" << json_escape_str(vm.read_qemu_log_tail(25)) << "\""
+                     << ",\"vcpus\":" << runtime_size().first
+                     << ",\"ram_mb\":" << runtime_size().second
+                     << ",\"headless\":" << (vm_cfg.headless ? "true" : "false")
+                     << ",\"reims_vgpu\":" << (vm_cfg.enable_reims_vgpu ? "true" : "false")
+                     << ",\"compositor_gpu\":\"" << json_escape_str(compositor.gpu_adapter_name())
+                     << "\",\"audio_device\":\"" << json_escape_str(audio.device_name())
+                     << "\"}";
+                resp = http_response(200, "OK", body.str());
+            } else if (method == "GET" && path == "/api/vm/log") {
+                resp = http_response(200, "OK", "{\"log\":\"" + json_escape_str(vm.read_qemu_log_tail(100)) + "\"}");
+            } else if (method == "POST" && path == "/api/vm/start") {
+                ++foreground_requests;
+                std::string start_err;
+                uint64_t ms = 0;
+                if (runtime.ensure_running(start_err, &ms)) {
+                    resp = http_response(200, "OK", "{\"ok\":true,\"state\":\"" + std::string(orchard::runtime::rt_state_name(runtime.status().state)) + "\",\"ms\":" + std::to_string(ms) + "}");
+                } else {
+                    resp = http_response(500, "Internal Server Error",
+                                         "{\"ok\":false,\"error\":\"" + json_escape_str(start_err) + "\"}");
+                }
+            } else if (method == "POST" && path == "/api/vm/sleep") {
+                // Pause: no CPU use, apps open again in seconds.
+                streamer.set_desktop(false);
+                std::string e; bool ok = runtime.pause(e);
+                resp = http_response(200, "OK", std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
+            } else if (method == "POST" && path == "/api/vm/stop") {
+                // A real OS shutdown first: macOS's normal "quit apps" shutdown waits forever on an
+                // unsaved-document dialog nobody can see, and then the runtime gets powered off.
                 streamer.set_desktop(false);
                 if (streamer.watching()) streamer.quick("sudo shutdown -h now", nullptr, 5000);
-                if (!runtime.shutdown(rerr) && rerr.empty()) rerr = "macOS didn't shut down.";
-            }
-            if (rerr.empty()) {
-                const bool ok = restore ? orchard::runtime::restore_update_snapshot(orchard_root, rerr)
-                                        : orchard::runtime::remove_update_snapshot(orchard_root, rerr);
-                std::ofstream(orchard_root + "\\logs\\runtime.log", std::ios::app)
-                    << "Settings > Updates: restore point " << (restore ? "restored" : "removed") << (ok ? "" : " failed: " + rerr) << "\n";
-                if (ok) rerr.clear();
-                else if (rerr.empty()) rerr = "It didn't work.";
-            }
-            resp = rerr.empty() ? http_response(200, "OK", "{\"ok\":true}")
-                                : http_response(409, "Conflict", "{\"ok\":false,\"error\":\"" + json_escape_str(rerr) + "\"}");
-        } else if (method == "POST" && path == "/api/update/install") {
-            // The installer replaces Orchard's programs only while macOS is stopped: shut it down
-            // the same way Settings > Shut down does, then hand over to the installer.
-            std::string upd_err;
-            if (!updater.state().enabled) upd_err = orchard::runtime::kUpdatesOffMessage;   // before macOS is shut down
-            else if (provisioner.busy() || installer.busy()) upd_err = "Wait until setup or the app installation has finished.";
-            if (upd_err.empty() && runtime.status().pid) {
-                if (streamer.watching()) streamer.quick("sudo shutdown -h now", nullptr, 5000);
-                if (!runtime.shutdown(upd_err) && upd_err.empty()) upd_err = "macOS didn't shut down.";
-            }
-            if (upd_err.empty() && updater.install(upd_err)) resp = http_response(200, "OK", "{\"ok\":true}");
-            else resp = http_response(409, "Conflict", "{\"ok\":false,\"error\":\"" + json_escape_str(upd_err) + "\"}");
-        } else if (method == "POST" && path == "/api/vm/compact") {
-            // Settings > Free up space: done the next time no Mac app is open for a few minutes.
-            std::ofstream(orchard_root + "\\runtime\\config\\compact-pending") << "asked\n";
-            resp = http_response(200, "OK", "{\"ok\":true,\"scheduled\":true}");
-        } else if (method == "GET" && path == "/api/vm/cmdline") {
-            std::string cmd = vm.build_qemu_command(vm_cfg);
-            std::string escaped;
-            for (char c : cmd) {
-                if (c == '\\') escaped += "\\\\";
-                else if (c == '"') escaped += "\\\"";
-                else escaped.push_back(c);
-            }
-            resp = http_response(200, "OK", "{\"cmdline\":\"" + escaped + "\"}");
-        } else if (method == "POST" && path == "/api/compositor/test-window") {
-            orchard::proto::WindowDescriptor desc{};
-            desc.window_id = 9001;
-            desc.pid = GetCurrentProcessId();
-            desc.bounds = {160, 140, 560, 340};
-            desc.visible = 1;
-            compositor.create_or_update_window(desc, "Orchard Hardware Surface (RTX 3060 Ti)");
-            Sleep(120);
-            std::vector<uint8_t> px(560u * 340u * 4u, 255);
-            for (uint32_t y = 0; y < 340; ++y) {
-                for (uint32_t x = 0; x < 560; ++x) {
-                    size_t i = (y * 560u + x) * 4u;
-                    px[i + 0] = static_cast<uint8_t>(40 + (x * 160) / 560);
-                    px[i + 1] = static_cast<uint8_t>(32 + (y * 140) / 340);
-                    px[i + 2] = 28;
-                    px[i + 3] = 255;
-                }
-            }
-            bool ok = compositor.present_bgra_frame(9001, 560, 340, 560 * 4, px.data());
-            resp = http_response(200, "OK", std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
-        } else if (method == "POST" && path == "/api/compositor/close-test") {
-            compositor.destroy_window(9001);
-            resp = http_response(200, "OK", "{\"ok\":true}");
-        } else if (method == "GET" && path == "/api/provision/status") {
-            resp = http_response(200, "OK", provision.to_json());
-        } else if (method == "POST" && path == "/api/provision/start") {
-            // Retired: it made a runtime without Orchard's setup (no account, no auto-login, no SSH).
-            // Setup is POST /api/setup/begin (the wizard), repairs POST /api/setup/repair.
-            resp = http_response(410, "Gone", "{\"ok\":false,\"error\":\"Use /api/setup/begin.\"}");
-        } else if (method == "POST" && path == "/api/provision/delete") {
-            std::string cmd =
-                "powershell.exe -NoProfile -Command \""
-                "$env:XDG_DATA_HOME='" + orchard_root + "\\runtime'; $env:XDG_CACHE_HOME='" + orchard_root + "\\cache'; "
-                "Get-Process -Name qemu-system-x86_64 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; "
-                "Start-Sleep -Milliseconds 400; "
-                "& '" + orchard_root + "\\cache\\cargo\\bin\\reims-ctl.exe' delete wsm-default --yes 2>&1; "
-                "$vmDir='" + orchard_root + "\\runtime\\reims-ctl\\vms\\wsm-default'; "
-                "if (Test-Path $vmDir) { Remove-Item -Recurse -Force $vmDir }; "
-                "Write-Host 'Deleted wsm-default cleanly (cached installers preserved).'\"";
-            bool ok = provision.start_command(cmd, "Stopping QEMU and removing wsm-default via reims-ctl delete...");
-            resp = http_response(200, "OK", std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
-        } else if (method == "GET" && path == "/api/setup/frame") {
-            orchard::core::QmpUnixClient qmp;
-            std::string ppm_path = orchard::core::resolve_orchard_root() + "\\cache\\tmp\\orchard_setup_frame.ppm";
-            std::string qerr;
-            std::vector<uint8_t> bmp;
-            if (qmp.capture_screendump_ppm(ppm_path, qerr) && orchard::core::ppm_file_to_bmp_bytes(ppm_path, bmp)) {
-                std::string body(reinterpret_cast<const char*>(bmp.data()), bmp.size());
-                resp = http_response(200, "OK", body, "image/bmp");
-            } else {
-                resp = http_response(503, "Service Unavailable", "{\"error\":\"" + json_escape_str(qerr) + "\"}");
-            }
-        } else if (method == "POST" && path == "/api/setup/click") {
-            std::string body = extract_http_body(req);
-            int x = 0, y = 0;
-            auto comma = body.find(',');
-            if (comma != std::string::npos) {
-                x = std::atoi(body.substr(0, comma).c_str());
-                y = std::atoi(body.substr(comma + 1).c_str());
-            }
-            orchard::core::QmpUnixClient qmp;
-            bool ok = qmp.send_mouse_click(x, y, "left");
-            resp = http_response(200, "OK", std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
-        } else if (method == "POST" && path == "/api/setup/key") {
-            std::string qcode = extract_http_body(req);
-            orchard::core::QmpUnixClient qmp;
-            bool ok = !qcode.empty() && qmp.send_key_qcode(qcode);
-            resp = http_response(200, "OK", std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
-        } else if (method == "GET" && path == "/api/setup/telemetry") {
-            uint64_t disk_bytes = 0;
-            std::error_code ec;
-            auto disk_p = std::filesystem::path(orchard::core::resolve_orchard_root() + "\\runtime\\reims-ctl\\vms\\wsm-default\\disk.qcow2");
-            if (std::filesystem::exists(disk_p, ec)) disk_bytes = std::filesystem::file_size(disk_p, ec);
-            bool has_template = std::filesystem::exists(orchard::core::resolve_orchard_root() + "\\runtime\\templates\\macos-base.qcow2", ec);
-            MEMORYSTATUSEX ms{}; ms.dwLength = sizeof(ms); GlobalMemoryStatusEx(&ms);
-            std::ostringstream oss;
-            oss << "{\"disk_mb\":" << (disk_bytes / (1024ULL * 1024ULL))
-                << ",\"host_free_ram_mb\":" << (ms.ullAvailPhys / (1024ULL * 1024ULL))
-                << ",\"has_template\":" << (has_template ? "true" : "false") << "}";
-            resp = http_response(200, "OK", oss.str());
-        } else if (method == "POST" && path == "/api/template/save") {
-            std::filesystem::create_directories(orchard::core::resolve_orchard_root() + "\\runtime\\templates");
-            std::string cmd = "powershell.exe -NoProfile -Command \"Copy-Item '" + orchard::core::resolve_orchard_root() + "\\runtime\\reims-ctl\\vms\\wsm-default\\disk.qcow2' '" + orchard::core::resolve_orchard_root() + "\\runtime\\templates\\macos-base.qcow2' -Force; Copy-Item '" + orchard::core::resolve_orchard_root() + "\\runtime\\reims-ctl\\vms\\wsm-default\\OVMF_VARS.fd' '" + orchard::core::resolve_orchard_root() + "\\runtime\\templates\\OVMF_VARS.fd' -Force; Write-Host 'Reusable runtime template saved to " + orchard::core::resolve_orchard_root() + "\\runtime\\templates'\"";
-            bool ok = provision.start_command(cmd, "Saving reusable macOS runtime template to " + orchard::core::resolve_orchard_root() + "\\runtime\\templates...");
-            resp = http_response(200, "OK", std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
-        } else if (method == "POST" && path == "/api/provision/stop") {
-            provision.cancel();
-            resp = http_response(200, "OK", "{\"ok\":true}");
-        } else if (method == "POST" && path == "/api/provision/deploy-agent") {
-            std::string user = extract_http_body(req);
-            if (user.empty()) user = "user";
-            std::string cmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"" + orchard::core::resolve_orchard_root() + "\\scripts\\provision-guest.ps1\" -DeployAgent -GuestUser \"" + user + "\"";
-            bool ok = provision.start_command(cmd, "Deploying Orchard Guest Agent over SSH...");
-            resp = http_response(200, "OK", std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
-        } else if (method == "POST" && path == "/api/fs/open") {
-            // Finder at the Windows drives inside macOS (~/Windows/C, ~/Windows/D ...).
-            std::string start_err;
-            if (!share.enabled()) {
-                resp = http_response(409, "Conflict", "{\"ok\":false,\"error\":\"Turn on Windows drives in macOS first.\"}");
-            } else if (!runtime.ensure_running(start_err)) {
-                resp = http_response(409, "Conflict", "{\"ok\":false,\"error\":\"" + json_escape_str(start_err) + "\"}");
-            } else {
-                std::thread([&streamer] {
-                    for (int i = 0; i < 60 && !streamer.watching(); ++i) Sleep(1000);
-                    if (streamer.watching()) streamer.reveal_windows_drives();
-                }).detach();
-                resp = http_response(200, "OK", "{\"ok\":true}");
-            }
-        } else if (method == "POST" && path == "/api/dialog/pick-app") {
-            std::string picked = pick_macos_file_dialog();
-            if (picked.empty()) {
-                resp = http_response(200, "OK", "{\"ok\":false,\"cancelled\":true}");
-            } else {
-                resp = http_response(200, "OK", "{\"ok\":true,\"path\":\"" + json_escape_str(picked) + "\"}");
-            }
-        } else if (method == "GET" && path == "/api/apps") {
-            resp = http_response(200, "OK", apps.to_json());
-        } else if (method == "POST" && path == "/api/apps/import") {
-            std::string app_path = extract_http_body(req);
-            orchard::runtime::AppBundleInfo info;
-            std::string imp_err;
-            if (apps.register_app(app_path, info, imp_err)) {
-                std::string ico_out = orchard::core::resolve_orchard_root() + "\\runtime\\apps\\icons\\" + info.id + ".ico";
-                if (!info.icon_path.empty()) orchard::runtime::convert_icns_to_ico(info.icon_path, ico_out);
-                std::string lnk;
-                orchard::runtime::create_app_start_menu_shortcut(info.name, info.id, ico_out, lnk);
-                resp = http_response(200, "OK", "{\"ok\":true,\"id\":\"" + json_escape_str(info.id) + "\",\"name\":\"" + json_escape_str(info.name) + "\"}");
-            } else {
-                resp = http_response(400, "Bad Request", "{\"ok\":false,\"error\":\"" + json_escape_str(imp_err) + "\"}");
-            }
-        } else if (method == "POST" && path == "/api/apps/launch") {
-            ++foreground_requests;
-            std::string app_id = extract_http_body(req);
-            orchard::runtime::AppBundleInfo info;
-            if (!apps.find(app_id, info)) {
-                resp = http_response(404, "Not Found", "{\"ok\":false,\"error\":\"App not found\"}");
-            } else if (const auto verdict = orchard::runtime::app_verdict(info.arch, info.min_macos);
-                       verdict != orchard::runtime::AppVerdict::Ok && query.find("force=1") == std::string::npos) {
-                // It can't run in the runtime (#62): say why now, without booting macOS for a
-                // launch that can only fail. "Open anyway" retries with ?force=1 (detection
-                // can be wrong).
-                resp = http_response(200, "OK", std::string("{\"ok\":false,\"unsupported\":\"") +
-                                     orchard::runtime::verdict_code(verdict) + "\",\"error\":\"" +
-                                     json_escape_str(orchard::runtime::verdict_message(verdict, info.name, info.min_macos)) + "\"}");
-            } else {
-                std::string start_err;
-                // Opens the app inside the runtime; its windows then appear on the Windows desktop.
-                // A paused runtime resumes instantly; a cold one boots, and the open is retried
-                // in the background so this request returns at once.
-                auto t0 = GetTickCount64();
-                const auto state = runtime.status().state;
-                const bool was_running = state == orchard::runtime::RtState::Running;
-                const bool cold = !was_running && state != orchard::runtime::RtState::Paused;
-                // This server answers one request at a time. Opening an app on a macOS that isn't
-                // up yet used to wait here for SSH (up to 30 s per try) and the whole Manager
-                // stalled meanwhile. Now only a warm open (~0.2 s) runs here; a resume or a cold
-                // start opens the app in the background once macOS's desktop is up.
-                if (!cold) runtime.ensure_running(start_err);   // a resume takes ~0.3 s
-                // Reconnect the window watcher only after a resume/boot. Doing it on every launch
-                // dropped and re-created every open window (flicker) and slowed the launch.
-                if (!cold && (!was_running || !streamer.watching())) streamer.kick();
-                streamer.note_launch(info.id);   // "Opening…" shows now, also during a boot
-                bool sent = false;
-                if (was_running && streamer.watching()) {
-                    std::string launch_err;
-                    sent = streamer.launch_app(info.id, launch_err);
-                }
-                if (!sent) {
-                    std::string id = info.id;
-                    std::thread([&streamer, &runtime, id, cold] {
-                        std::string e;
-                        if (cold) { runtime.ensure_running(e); streamer.kick(); }
-                        // The window watcher connects once macOS's desktop is up.
-                        for (int i = 0; i < 300 && !streamer.watching(); ++i) Sleep(1000);
-                        for (int i = 0; i < 60 && !streamer.launch_app(id, e); ++i) Sleep(3000);
-                    }).detach();
-                }
-                // Xcode with the default 5 GB: macOS runs out of memory while it indexes or builds
-                // and Xcode quits. Point at Settings > Resources.
-                std::string hint;
-                if (info.id == "com.apple.dt.Xcode") {
-                    int cpus = 4; uint64_t mib = 5120;
-                    runtime.resources(cpus, mib);
-                    if (mib < 8192) hint = ",\"hint\":\"Xcode works best with at least 8 GB of memory for macOS. You can change this in Settings > Resources.\"";
-                }
-                resp = http_response(200, "OK",
-                                     std::string("{\"ok\":true") + hint + ",\"dispatched\":" + (sent ? "true" : "false") +
-                                     ",\"ms\":" + std::to_string(GetTickCount64() - t0) +
-                                     ",\"runtime_state\":\"" + std::string(orchard::runtime::rt_state_name(runtime.status().state)) + "\"}");
-            }
-        } else if (method == "POST" && path == "/api/apps/check") {
-            // The app was opened but no window came (#155): why, in words the user can act on.
-            std::string app_id = extract_http_body(req);
-            orchard::runtime::AppBundleInfo info;
-            if (!apps.find(app_id, info)) {
-                resp = http_response(404, "Not Found", "{\"ok\":false,\"error\":\"App not found\"}");
-            } else {
-                const std::string r = streamer.check_app(info.bundle_path);
-                const std::string reason = r.substr(0, r.find(' '));
-                const std::string detail = r.find(' ') == std::string::npos ? "" : r.substr(r.find(' ') + 1);
-                if (reason == "arm64" && info.arch != orchard::runtime::BinaryArch::Arm64) {
-                    // Added before Orchard recorded architectures: remember it, so the library marks
-                    // it and the next launch says why at once (#62). apps_mu is held here.
-                    info.arch = orchard::runtime::BinaryArch::Arm64;
-                    info.requires_arm64_translation = true;
-                    apps.upsert(info);
-                    apps.save();
-                }
-                std::string msg;
-                if (reason == "running") msg = detail == "menu-bar" ? info.name + " is running in the macOS menu bar (it has no window)." : "";
-                else if (reason == "arm64") msg = info.name + " is built only for Apple silicon Macs and can't run in Orchard's macOS.";
-                else if (reason == "needs-macos") msg = info.name + " needs a newer macOS (" + detail.substr(0, detail.find(' ')) + ") than Orchard's runtime has.";
-                else if (reason == "crashed") msg = info.name + " quit while starting (" + detail + "). It may need hardware or a macOS feature Orchard's runtime doesn't have.";
-                else if (reason == "damaged") msg = info.name + " looks damaged (" + detail + "). Try adding it again from a fresh download.";
-                else if (reason == "missing") msg = info.name + " is no longer installed in macOS. Add it again.";
-                else if (reason == "unknown") msg = info.name + " didn't open a window. It may still be starting; try opening it again.";
-                resp = http_response(200, "OK", "{\"ok\":true,\"reason\":\"" + json_escape_str(reason) + "\",\"message\":\"" + json_escape_str(msg) + "\"}");
-            }
-        } else if (method == "POST" && path == "/api/apps/remove") {
-            std::string app_id = extract_http_body(req);
-            orchard::runtime::AppBundleInfo gone;
-            if (apps.find(app_id, gone)) {
-                orchard::runtime::remove_app_shortcuts(gone.name, gone.id);
-                // Remove the app from the runtime too (only bundles Orchard installed in /Applications).
-                // Apps that ship with macOS (Safari, …) are only taken off the library.
-                if (gone.id.rfind("com.apple.", 0) != 0 &&
-                    gone.bundle_path.rfind("/Applications/", 0) == 0 && gone.bundle_path.find("..") == std::string::npos &&
-                    gone.bundle_path.size() > 18 && gone.bundle_path.find('\'') == std::string::npos) {
-                    std::string b = gone.bundle_path;
-                    std::thread([&streamer, b] {
-                        streamer.quick("pkill -f '" + b + "/Contents/MacOS/'; sudo rm -rf '" + b + "'", nullptr, 60000);
-                    }).detach();
-                }
-                std::error_code rec;
-                std::filesystem::remove(orchard_root + "\\runtime\\apps\\icons\\" + gone.id + ".ico", rec);
-                std::filesystem::remove(orchard_root + "\\runtime\\apps\\icons\\" + gone.id + ".png", rec);
-            }
-            bool removed = apps.remove_app(app_id);
-            // Taken off on purpose: the app sync mustn't bring it back (Apple's apps stay in macOS;
-            // others until their removal there has finished).
-            if (removed) std::ofstream(orchard_root + "\\runtime\\config\\hidden-apps.txt", std::ios::app) << app_id << "\n";
-            resp = http_response(200, "OK", std::string("{\"ok\":") + (removed ? "true" : "false") + "}");
-        } else if (method == "POST" && path == "/api/apps/install") {
-            std::string file = extract_http_body(req);
-            uint64_t job = installer.start(file, true);
-            resp = http_response(job ? 200 : 409, job ? "OK" : "Conflict",
-                                 job ? "{\"ok\":true,\"job\":" + std::to_string(job) + "}"
-                                     : std::string("{\"ok\":false,\"error\":\"Another app is being installed. Try again when it finishes.\"}"));
-        } else if (method == "POST" && path == "/api/apps/add-builtin") {
-            // Body: path of an app that ships with macOS, e.g. /Applications/Safari.app.
-            std::string app = extract_http_body(req);
-            while (!app.empty() && (app.back() == '\r' || app.back() == '\n' || app.back() == ' ')) app.pop_back();
-            uint64_t job = installer.start_builtin(app, true);
-            resp = http_response(job ? 200 : 409, job ? "OK" : "Conflict",
-                                 job ? "{\"ok\":true,\"job\":" + std::to_string(job) + "}"
-                                     : std::string("{\"ok\":false,\"error\":\"Orchard is busy adding another app. Try again when it finishes.\"}"));
-        } else if (method == "POST" && path == "/api/apps/preflight") {
-            // Before installing: can this app run in Orchard's macOS? (#62) Body: the file's path.
-            resp = http_response(200, "OK", orchard::runtime::preflight_json(orchard::runtime::preflight_app(extract_http_body(req))));
-        } else if (method == "GET" && path == "/api/apps/install/status") {
-            resp = http_response(200, "OK", installer.status_json());
-        } else if (method == "GET" && path == "/api/stream/status") {
-            resp = http_response(200, "OK", std::string("{\"watching\":") + (streamer.watching() ? "true" : "false") +
-                                 ",\"launching\":" + (streamer.launching() ? "true" : "false") +
-                                 ",\"setup_active\":" + (streamer.setup_active() ? "true" : "false") +
-                                 ",\"setup_needs_attention\":" + (streamer.setup_needs_attention() ? "true" : "false") +
-                                 ",\"windows\":" + std::to_string(streamer.window_count()) +
-                                 ",\"frames\":" + std::to_string(streamer.frames_presented()) +
-                                 ",\"transport\":\"" + (streamer.vnc_live() ? "vnc" : "screendump") + "\"}");
-        } else if (path == "/api/stream/desktop" && (method == "GET" || method == "POST")) {
-            // The Mac desktop (#109). POST "on" / "off" / "toggle"; "on" wakes macOS like opening
-            // an app, and the window opens once it is up ("open" says whether it is already).
-            bool ok = true;
-            std::string start_err;
-            if (method == "POST") {
+                std::string e; bool ok = runtime.shutdown(e);
+                resp = http_response(ok ? 200 : 500, ok ? "OK" : "Internal Server Error", ok ? "{\"ok\":true,\"state\":\"stopped\"}" : "{\"ok\":false,\"error\":\"" + json_escape_str(e) + "\"}");
+            } else if (method == "GET" && path == "/api/settings/auto-start") {
+                resp = http_response(200, "OK", std::string("{\"enabled\":") + (std::filesystem::exists(auto_start_file) ? "true" : "false") + "}");
+            } else if (method == "POST" && path == "/api/settings/auto-start") {
                 const std::string value = extract_http_body(req);
-                bool on = value == "toggle" ? !streamer.desktop_wanted() : value == "on";
-                ok = value == "on" || value == "off" || value == "toggle";
-                if (ok && on) {
-                    // Not while macOS is being set up or can't start: it would pop up whenever it next did.
-                    ++foreground_requests;
-                    const bool was_running = runtime.status().state == orchard::runtime::RtState::Running;
-                    if (provisioner.busy()) start_err = "macOS is still being set up.";
-                    else if (!runtime.ensure_running(start_err)) { if (start_err.empty()) start_err = "macOS couldn't start."; }
-                    else if (!was_running || !streamer.watching()) streamer.kick();
-                    if (!start_err.empty()) on = false;
+                if (value != "on" && value != "off") resp = http_response(400, "Bad Request", "{\"ok\":false}");
+                else {
+                    const bool enabled = value == "on";
+                    std::error_code ec;
+                    if (enabled) { std::filesystem::create_directories(std::filesystem::path(auto_start_file).parent_path(), ec); }
+                    bool ok = !ec && configure_startup(enabled);
+                    if (ok && enabled) { std::ofstream f(auto_start_file); ok = static_cast<bool>(f); }
+                    else if (ok) { std::filesystem::remove(auto_start_file, ec); ok = !ec; }
+                    if (!ok && enabled) configure_startup(false);
+                    resp = http_response(ok ? 200 : 500, ok ? "OK" : "Internal Server Error", ok ? "{\"ok\":true}" : "{\"ok\":false}");
                 }
-                if (ok && start_err.empty()) streamer.set_desktop(on);
+            } else if (method == "GET" && path == "/api/settings/ui-scale") {
+                resp = http_response(200, "OK", "{\"setting\":\"" + ui_scale_setting() + "\",\"scale\":" +
+                                     std::to_string(static_cast<int>(std::lround(compositor.ui_scale() * 100))) +
+                                     ",\"windows\":" + std::to_string(static_cast<int>(std::lround(GetDpiForSystem() * 100.0 / 96))) + "}");
+            } else if (method == "POST" && path == "/api/settings/ui-scale") {
+                std::string value = extract_http_body(req);
+                const int pct = std::atoi(value.c_str());
+                if (value == "auto" || (pct >= 100 && pct <= 300 && pct % 25 == 0)) {
+                    std::error_code uec;
+                    std::filesystem::create_directories(orchard_root + "\\runtime\\config", uec);
+                    std::ofstream(orchard_root + "\\runtime\\config\\ui-scale") << (value == "auto" ? "auto" : std::to_string(pct)) << "\n";
+                    apply_ui_scale();
+                    resp = http_response(200, "OK", "{\"ok\":true}");
+                } else {
+                    resp = http_response(400, "Bad Request", "{\"ok\":false}");
+                }
+            } else if (method == "GET" && path == "/api/settings/idle-shutdown") {
+                MEMORYSTATUSEX ms{}; ms.dwLength = sizeof(ms);
+                GlobalMemoryStatusEx(&ms);
+                resp = http_response(200, "OK", std::string("{\"enabled\":") +
+                                     (std::filesystem::exists(orchard_root + "\\runtime\\config\\idle-shutdown") ? "true" : "false") +
+                                     ",\"host_mib\":" + std::to_string(ms.ullTotalPhys >> 20) + "}");
+            } else if (method == "POST" && path == "/api/settings/idle-shutdown") {
+                const std::string value = extract_http_body(req);
+                std::error_code iec;
+                const std::string marker = orchard_root + "\\runtime\\config\\idle-shutdown";
+                if (value == "on") { std::filesystem::create_directories(orchard_root + "\\runtime\\config", iec); std::ofstream(marker) << "on\n"; }
+                else if (value == "off") std::filesystem::remove(marker, iec);
+                resp = value == "on" || value == "off" ? http_response(200, "OK", "{\"ok\":true}") : http_response(400, "Bad Request", "{\"ok\":false}");
+            } else if (method == "GET" && path == "/api/settings/graphics") {
+                // Settings > Graphics: the choice, what vm.toml has macOS on now, and what this PC can do.
+                const auto gpu = orchard::core::probe_primary_gpu();
+                const bool card_ok = gpu.vulkan_supported &&
+                    (gpu.vulkan_api_major > 1 || (gpu.vulkan_api_major == 1 && gpu.vulkan_api_minor >= 3));
+                const std::string toml = read_file_text(runtime.vm_dir() + "\\vm.toml");
+                const unsigned host_threads = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+                resp = http_response(200, "OK", std::string("{\"mode\":\"") + orchard::runtime::graphics_mode_name(orchard::runtime::read_graphics_mode(orchard_root)) +
+                    "\",\"current\":" + (toml.empty() ? std::string("null") : "\"" + std::string(orchard::runtime::graphics_name(orchard::runtime::toml_graphics(toml))) + "\"") +
+                    ",\"card\":\"" + json_escape_str(gpu.name) + "\",\"vulkan\":\"" +
+                    (gpu.vulkan_supported ? std::to_string(gpu.vulkan_api_major) + "." + std::to_string(gpu.vulkan_api_minor) : std::string()) +
+                    "\",\"card_ok\":" + (card_ok ? "true" : "false") +
+                    ",\"software_available\":" + (orchard::runtime::software_metal_available(orchard_root) ? "true" : "false") +
+                    ",\"software_refused\":" + (std::filesystem::exists(orchard::runtime::software_metal_refused_file(orchard_root)) ? "true" : "false") +
+                    ",\"limit\":" + (std::filesystem::exists(orchard::runtime::software_metal_limit_file(orchard_root)) ? "true" : "false") +
+                    ",\"limit_threads\":" + std::to_string(orchard::runtime::software_metal_thread_cap(host_threads)) +
+                    ",\"host_threads\":" + std::to_string(host_threads) +
+                    ",\"running\":" + (runtime.status().pid ? "true" : "false") + "}");
+            } else if (method == "POST" && path == "/api/settings/graphics") {
+                // Body: auto | card | software | basic. Applies at macOS's next start.
+                orchard::runtime::GraphicsMode m;
+                std::string gerr;
+                if (!orchard::runtime::parse_graphics_mode(extract_http_body(req), m)) gerr = "Unknown graphics mode.";
+                else if (m == orchard::runtime::GraphicsMode::Card) {
+                    const auto gpu = orchard::core::probe_primary_gpu();
+                    if (!(gpu.vulkan_supported && (gpu.vulkan_api_major > 1 || (gpu.vulkan_api_major == 1 && gpu.vulkan_api_minor >= 3))))
+                        gerr = (gpu.name.empty() ? std::string("This PC's graphics card") : gpu.name) + " doesn't have Vulkan 1.3, which Orchard's graphics on the card need.";
+                } else if (m == orchard::runtime::GraphicsMode::Software && !orchard::runtime::software_metal_available(orchard_root))
+                    gerr = "This installation doesn't have the software Metal files. Reinstall Orchard to get them.";
+                if (gerr.empty() && !orchard::runtime::write_graphics_mode(orchard_root, m)) gerr = "Orchard couldn't save the setting.";
+                if (gerr.empty()) {
+                    // Choosing software Metal (or Auto) again gives it another try after a refusal.
+                    if (m == orchard::runtime::GraphicsMode::Software || m == orchard::runtime::GraphicsMode::Auto) {
+                        std::error_code gec;
+                        std::filesystem::remove(orchard::runtime::software_metal_refused_file(orchard_root), gec);
+                    }
+                    resp = http_response(200, "OK", std::string("{\"ok\":true,\"restart_needed\":") + (runtime.status().pid ? "true" : "false") + "}");
+                } else {
+                    resp = http_response(400, "Bad Request", "{\"ok\":false,\"error\":\"" + json_escape_str(gerr) + "\"}");
+                }
+            } else if (method == "POST" && path == "/api/settings/software-metal-limit") {
+                const std::string value = extract_http_body(req);
+                std::error_code lec;
+                const std::string marker = orchard::runtime::software_metal_limit_file(orchard_root);
+                if (value == "on") { std::filesystem::create_directories(orchard_root + "\\runtime\\config", lec); std::ofstream(marker) << "on\n"; }
+                else if (value == "off") std::filesystem::remove(marker, lec);
+                resp = value == "on" || value == "off"
+                    ? http_response(200, "OK", std::string("{\"ok\":true,\"restart_needed\":") + (runtime.status().pid ? "true" : "false") + "}")
+                    : http_response(400, "Bad Request", "{\"ok\":false}");
+            } else if (method == "GET" && path == "/api/settings/resources") {
+                int cpus = 4; uint64_t mib = 5120;
+                runtime.resources(cpus, mib);
+                MEMORYSTATUSEX ms{}; ms.dwLength = sizeof(ms);
+                GlobalMemoryStatusEx(&ms);
+                const uint64_t host_mib = ms.ullTotalPhys >> 20;
+                const int host_cpus = static_cast<int>(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS));
+                // Leave Windows at least 4 GB (or a third of a small PC's memory); macOS needs 4 GB.
+                const uint64_t max_mib = std::max<uint64_t>(4096, std::min<uint64_t>(host_mib - std::max<uint64_t>(4096, host_mib / 3), 65536)) / 1024 * 1024;
+                const int max_cpus = std::max(2, std::min(host_cpus, 16));
+                resp = http_response(200, "OK", "{\"cpus\":" + std::to_string(cpus) + ",\"memory_mib\":" + std::to_string(mib) +
+                                     ",\"host_cpus\":" + std::to_string(host_cpus) + ",\"host_mib\":" + std::to_string(host_mib) +
+                                     ",\"max_cpus\":" + std::to_string(max_cpus) + ",\"max_mib\":" + std::to_string(max_mib) +
+                                     ",\"running\":" + (runtime.status().pid ? "true" : "false") + "}");
+            } else if (method == "POST" && path == "/api/settings/resources") {
+                // Body: "<cpus> <memory MiB>". Checked against this PC; applied at the next start.
+                std::istringstream in(extract_http_body(req));
+                long long cpus = 0, mib = 0;
+                in >> cpus >> mib;
+                MEMORYSTATUSEX ms{}; ms.dwLength = sizeof(ms);
+                GlobalMemoryStatusEx(&ms);
+                const uint64_t host_mib = ms.ullTotalPhys >> 20;
+                const long long host_cpus = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+                const long long max_mib = static_cast<long long>(std::max<uint64_t>(4096, std::min<uint64_t>(host_mib - std::max<uint64_t>(4096, host_mib / 3), 65536)));
+                std::string res_err;
+                if (cpus < 2 || cpus > std::min<long long>(16, std::max<long long>(2, host_cpus))) res_err = "Choose between 2 and " + std::to_string(std::min<long long>(16, std::max<long long>(2, host_cpus))) + " CPU cores.";
+                else if (mib < 4096 || mib > max_mib) res_err = "Choose between 4 GB and " + std::to_string(max_mib / 1024) + " GB of memory.";
+                if (res_err.empty() && runtime.set_resources(static_cast<int>(cpus), static_cast<uint64_t>(mib / 256 * 256), res_err)) {
+                    const bool running = runtime.status().pid != 0;
+                    resp = http_response(200, "OK", std::string("{\"ok\":true,\"restart_needed\":") + (running ? "true" : "false") + "}");
+                } else {
+                    resp = http_response(400, "Bad Request", "{\"ok\":false,\"error\":\"" + json_escape_str(res_err) + "\"}");
+                }
+            } else if (method == "GET" && path == "/api/update/status") {
+                resp = http_response(200, "OK", updater.state_json());
+            } else if (method == "POST" && path == "/api/update/check") {
+                updater.check_async();
+                resp = http_response(200, "OK", "{\"ok\":true}");
+            } else if (method == "POST" && path == "/api/update/auto") {
+                const std::string value = extract_http_body(req);
+                if (value != "on" && value != "off") resp = http_response(400, "Bad Request", "{\"ok\":false}");
+                else { updater.set_automatic(value == "on"); resp = http_response(200, "OK", "{\"ok\":true}"); }
+            } else if (method == "POST" && path == "/api/update/channel") {
+                // Settings > Updates > Beta versions: "beta" or "stable"; checks again for the new channel.
+                const std::string value = extract_http_body(req);
+                std::string cerr;
+                if (value != "beta" && value != "stable") resp = http_response(400, "Bad Request", "{\"ok\":false}");
+                else if (!updater.set_beta_channel(value == "beta", cerr))
+                    resp = http_response(500, "Internal Server Error", "{\"ok\":false,\"error\":\"" + json_escape_str(cerr) + "\"}");
+                else {
+                    if (updater.state().enabled) updater.check_async();
+                    resp = http_response(200, "OK", "{\"ok\":true}");
+                }
+            } else if (method == "GET" && path == "/api/update/restore-point") {
+                // The restore point taken at the first start after the last Orchard update, if any.
+                const auto snap = orchard::runtime::update_snapshot_info(orchard_root);
+                resp = http_response(200, "OK", std::string("{\"exists\":") + (snap.exists ? "true" : "false") +
+                    ",\"from_version\":\"" + json_escape_str(snap.from_version) + "\",\"to_version\":\"" + json_escape_str(snap.to_version) +
+                    "\",\"created_unix\":" + std::to_string(snap.created_unix) + "}");
+            } else if (method == "POST" && (path == "/api/update/restore-point/restore" || path == "/api/update/restore-point/remove")) {
+                // Restore puts macOS's disk and settings back as they were before the update (everything
+                // done in macOS since is lost; Orchard itself stays at its version). Remove frees the
+                // space it holds. Both need macOS shut down, which this does first.
+                const bool restore = path == "/api/update/restore-point/restore";
+                std::string rerr;
+                if (provisioner.busy() || installer.busy()) rerr = "Wait until setup or the app installation has finished.";
+                if (rerr.empty() && runtime.status().pid) {
+                    streamer.set_desktop(false);
+                    if (streamer.watching()) streamer.quick("sudo shutdown -h now", nullptr, 5000);
+                    if (!runtime.shutdown(rerr) && rerr.empty()) rerr = "macOS didn't shut down.";
+                }
+                if (rerr.empty()) {
+                    const bool ok = restore ? orchard::runtime::restore_update_snapshot(orchard_root, rerr)
+                                            : orchard::runtime::remove_update_snapshot(orchard_root, rerr);
+                    std::ofstream(orchard_root + "\\logs\\runtime.log", std::ios::app)
+                        << "Settings > Updates: restore point " << (restore ? "restored" : "removed") << (ok ? "" : " failed: " + rerr) << "\n";
+                    if (ok) rerr.clear();
+                    else if (rerr.empty()) rerr = "It didn't work.";
+                }
+                resp = rerr.empty() ? http_response(200, "OK", "{\"ok\":true}")
+                                    : http_response(409, "Conflict", "{\"ok\":false,\"error\":\"" + json_escape_str(rerr) + "\"}");
+            } else if (method == "POST" && path == "/api/update/install") {
+                // The installer replaces Orchard's programs only while macOS is stopped: shut it down
+                // the same way Settings > Shut down does, then hand over to the installer.
+                std::string upd_err;
+                if (!updater.state().enabled) upd_err = orchard::runtime::kUpdatesOffMessage;   // before macOS is shut down
+                else if (provisioner.busy() || installer.busy()) upd_err = "Wait until setup or the app installation has finished.";
+                if (upd_err.empty() && runtime.status().pid) {
+                    if (streamer.watching()) streamer.quick("sudo shutdown -h now", nullptr, 5000);
+                    if (!runtime.shutdown(upd_err) && upd_err.empty()) upd_err = "macOS didn't shut down.";
+                }
+                if (upd_err.empty() && updater.install(upd_err)) resp = http_response(200, "OK", "{\"ok\":true}");
+                else resp = http_response(409, "Conflict", "{\"ok\":false,\"error\":\"" + json_escape_str(upd_err) + "\"}");
+            } else if (method == "POST" && path == "/api/vm/compact") {
+                // Settings > Free up space: done the next time no Mac app is open for a few minutes.
+                std::ofstream(orchard_root + "\\runtime\\config\\compact-pending") << "asked\n";
+                resp = http_response(200, "OK", "{\"ok\":true,\"scheduled\":true}");
+            } else if (method == "GET" && path == "/api/vm/cmdline") {
+                std::string cmd = vm.build_qemu_command(vm_cfg);
+                std::string escaped;
+                for (char c : cmd) {
+                    if (c == '\\') escaped += "\\\\";
+                    else if (c == '"') escaped += "\\\"";
+                    else escaped.push_back(c);
+                }
+                resp = http_response(200, "OK", "{\"cmdline\":\"" + escaped + "\"}");
+            } else if (method == "POST" && path == "/api/compositor/test-window") {
+                orchard::proto::WindowDescriptor desc{};
+                desc.window_id = 9001;
+                desc.pid = GetCurrentProcessId();
+                desc.bounds = {160, 140, 560, 340};
+                desc.visible = 1;
+                compositor.create_or_update_window(desc, "Orchard Hardware Surface (RTX 3060 Ti)");
+                Sleep(120);
+                std::vector<uint8_t> px(560u * 340u * 4u, 255);
+                for (uint32_t y = 0; y < 340; ++y) {
+                    for (uint32_t x = 0; x < 560; ++x) {
+                        size_t i = (y * 560u + x) * 4u;
+                        px[i + 0] = static_cast<uint8_t>(40 + (x * 160) / 560);
+                        px[i + 1] = static_cast<uint8_t>(32 + (y * 140) / 340);
+                        px[i + 2] = 28;
+                        px[i + 3] = 255;
+                    }
+                }
+                bool ok = compositor.present_bgra_frame(9001, 560, 340, 560 * 4, px.data());
+                resp = http_response(200, "OK", std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
+            } else if (method == "POST" && path == "/api/compositor/close-test") {
+                compositor.destroy_window(9001);
+                resp = http_response(200, "OK", "{\"ok\":true}");
+            } else if (method == "GET" && path == "/api/provision/status") {
+                resp = http_response(200, "OK", provision.to_json());
+            } else if (method == "POST" && path == "/api/provision/start") {
+                // Retired: it made a runtime without Orchard's setup (no account, no auto-login, no SSH).
+                // Setup is POST /api/setup/begin (the wizard), repairs POST /api/setup/repair.
+                resp = http_response(410, "Gone", "{\"ok\":false,\"error\":\"Use /api/setup/begin.\"}");
+            } else if (method == "POST" && path == "/api/provision/delete") {
+                std::string cmd =
+                    "powershell.exe -NoProfile -Command \""
+                    "$env:XDG_DATA_HOME='" + orchard_root + "\\runtime'; $env:XDG_CACHE_HOME='" + orchard_root + "\\cache'; "
+                    "Get-Process -Name qemu-system-x86_64 -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue; "
+                    "Start-Sleep -Milliseconds 400; "
+                    "& '" + orchard_root + "\\cache\\cargo\\bin\\reims-ctl.exe' delete wsm-default --yes 2>&1; "
+                    "$vmDir='" + orchard_root + "\\runtime\\reims-ctl\\vms\\wsm-default'; "
+                    "if (Test-Path $vmDir) { Remove-Item -Recurse -Force $vmDir }; "
+                    "Write-Host 'Deleted wsm-default cleanly (cached installers preserved).'\"";
+                bool ok = provision.start_command(cmd, "Stopping QEMU and removing wsm-default via reims-ctl delete...");
+                resp = http_response(200, "OK", std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
+            } else if (method == "GET" && path == "/api/setup/frame") {
+                orchard::core::QmpUnixClient qmp;
+                std::string ppm_path = orchard::core::resolve_orchard_root() + "\\cache\\tmp\\orchard_setup_frame.ppm";
+                std::string qerr;
+                std::vector<uint8_t> bmp;
+                if (qmp.capture_screendump_ppm(ppm_path, qerr) && orchard::core::ppm_file_to_bmp_bytes(ppm_path, bmp)) {
+                    std::string body(reinterpret_cast<const char*>(bmp.data()), bmp.size());
+                    resp = http_response(200, "OK", body, "image/bmp");
+                } else {
+                    resp = http_response(503, "Service Unavailable", "{\"error\":\"" + json_escape_str(qerr) + "\"}");
+                }
+            } else if (method == "POST" && path == "/api/setup/click") {
+                std::string body = extract_http_body(req);
+                int x = 0, y = 0;
+                auto comma = body.find(',');
+                if (comma != std::string::npos) {
+                    x = std::atoi(body.substr(0, comma).c_str());
+                    y = std::atoi(body.substr(comma + 1).c_str());
+                }
+                orchard::core::QmpUnixClient qmp;
+                bool ok = qmp.send_mouse_click(x, y, "left");
+                resp = http_response(200, "OK", std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
+            } else if (method == "POST" && path == "/api/setup/key") {
+                std::string qcode = extract_http_body(req);
+                orchard::core::QmpUnixClient qmp;
+                bool ok = !qcode.empty() && qmp.send_key_qcode(qcode);
+                resp = http_response(200, "OK", std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
+            } else if (method == "GET" && path == "/api/setup/telemetry") {
+                uint64_t disk_bytes = 0;
+                std::error_code ec;
+                auto disk_p = std::filesystem::path(orchard::core::resolve_orchard_root() + "\\runtime\\reims-ctl\\vms\\wsm-default\\disk.qcow2");
+                if (std::filesystem::exists(disk_p, ec)) disk_bytes = std::filesystem::file_size(disk_p, ec);
+                bool has_template = std::filesystem::exists(orchard::core::resolve_orchard_root() + "\\runtime\\templates\\macos-base.qcow2", ec);
+                MEMORYSTATUSEX ms{}; ms.dwLength = sizeof(ms); GlobalMemoryStatusEx(&ms);
+                std::ostringstream oss;
+                oss << "{\"disk_mb\":" << (disk_bytes / (1024ULL * 1024ULL))
+                    << ",\"host_free_ram_mb\":" << (ms.ullAvailPhys / (1024ULL * 1024ULL))
+                    << ",\"has_template\":" << (has_template ? "true" : "false") << "}";
+                resp = http_response(200, "OK", oss.str());
+            } else if (method == "POST" && path == "/api/template/save") {
+                std::filesystem::create_directories(orchard::core::resolve_orchard_root() + "\\runtime\\templates");
+                std::string cmd = "powershell.exe -NoProfile -Command \"Copy-Item '" + orchard::core::resolve_orchard_root() + "\\runtime\\reims-ctl\\vms\\wsm-default\\disk.qcow2' '" + orchard::core::resolve_orchard_root() + "\\runtime\\templates\\macos-base.qcow2' -Force; Copy-Item '" + orchard::core::resolve_orchard_root() + "\\runtime\\reims-ctl\\vms\\wsm-default\\OVMF_VARS.fd' '" + orchard::core::resolve_orchard_root() + "\\runtime\\templates\\OVMF_VARS.fd' -Force; Write-Host 'Reusable runtime template saved to " + orchard::core::resolve_orchard_root() + "\\runtime\\templates'\"";
+                bool ok = provision.start_command(cmd, "Saving reusable macOS runtime template to " + orchard::core::resolve_orchard_root() + "\\runtime\\templates...");
+                resp = http_response(200, "OK", std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
+            } else if (method == "POST" && path == "/api/provision/stop") {
+                provision.cancel();
+                resp = http_response(200, "OK", "{\"ok\":true}");
+            } else if (method == "POST" && path == "/api/provision/deploy-agent") {
+                std::string user = extract_http_body(req);
+                if (user.empty()) user = "user";
+                std::string cmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"" + orchard::core::resolve_orchard_root() + "\\scripts\\provision-guest.ps1\" -DeployAgent -GuestUser \"" + user + "\"";
+                bool ok = provision.start_command(cmd, "Deploying Orchard Guest Agent over SSH...");
+                resp = http_response(200, "OK", std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
+            } else if (method == "POST" && path == "/api/fs/open") {
+                // Finder at the Windows drives inside macOS (~/Windows/C, ~/Windows/D ...).
+                std::string start_err;
+                if (!share.enabled()) {
+                    resp = http_response(409, "Conflict", "{\"ok\":false,\"error\":\"Turn on Windows drives in macOS first.\"}");
+                } else if (!runtime.ensure_running(start_err)) {
+                    resp = http_response(409, "Conflict", "{\"ok\":false,\"error\":\"" + json_escape_str(start_err) + "\"}");
+                } else {
+                    std::thread([&streamer] {
+                        for (int i = 0; i < 60 && !streamer.watching(); ++i) Sleep(1000);
+                        if (streamer.watching()) streamer.reveal_windows_drives();
+                    }).detach();
+                    resp = http_response(200, "OK", "{\"ok\":true}");
+                }
+            } else if (method == "POST" && path == "/api/dialog/pick-app") {
+                std::string picked = pick_macos_file_dialog();
+                if (picked.empty()) {
+                    resp = http_response(200, "OK", "{\"ok\":false,\"cancelled\":true}");
+                } else {
+                    resp = http_response(200, "OK", "{\"ok\":true,\"path\":\"" + json_escape_str(picked) + "\"}");
+                }
+            } else if (method == "GET" && path == "/api/apps") {
+                resp = http_response(200, "OK", apps.to_json());
+            } else if (method == "POST" && path == "/api/apps/import") {
+                std::string app_path = extract_http_body(req);
+                orchard::runtime::AppBundleInfo info;
+                std::string imp_err;
+                if (apps.register_app(app_path, info, imp_err)) {
+                    std::string ico_out = orchard::core::resolve_orchard_root() + "\\runtime\\apps\\icons\\" + info.id + ".ico";
+                    if (!info.icon_path.empty()) orchard::runtime::convert_icns_to_ico(info.icon_path, ico_out);
+                    std::string lnk;
+                    orchard::runtime::create_app_start_menu_shortcut(info.name, info.id, ico_out, lnk);
+                    resp = http_response(200, "OK", "{\"ok\":true,\"id\":\"" + json_escape_str(info.id) + "\",\"name\":\"" + json_escape_str(info.name) + "\"}");
+                } else {
+                    resp = http_response(400, "Bad Request", "{\"ok\":false,\"error\":\"" + json_escape_str(imp_err) + "\"}");
+                }
+            } else if (method == "POST" && path == "/api/apps/launch") {
+                ++foreground_requests;
+                std::string app_id = extract_http_body(req);
+                orchard::runtime::AppBundleInfo info;
+                if (!apps.find(app_id, info)) {
+                    resp = http_response(404, "Not Found", "{\"ok\":false,\"error\":\"App not found\"}");
+                } else if (const auto verdict = orchard::runtime::app_verdict(info.arch, info.min_macos);
+                           verdict != orchard::runtime::AppVerdict::Ok && query.find("force=1") == std::string::npos) {
+                    // It can't run in the runtime (#62): say why now, without booting macOS for a
+                    // launch that can only fail. "Open anyway" retries with ?force=1 (detection
+                    // can be wrong).
+                    resp = http_response(200, "OK", std::string("{\"ok\":false,\"unsupported\":\"") +
+                                         orchard::runtime::verdict_code(verdict) + "\",\"error\":\"" +
+                                         json_escape_str(orchard::runtime::verdict_message(verdict, info.name, info.min_macos)) + "\"}");
+                } else {
+                    std::string start_err;
+                    // Opens the app inside the runtime; its windows then appear on the Windows desktop.
+                    // A paused runtime resumes instantly; a cold one boots, and the open is retried
+                    // in the background so this request returns at once.
+                    auto t0 = GetTickCount64();
+                    const auto state = runtime.status().state;
+                    const bool was_running = state == orchard::runtime::RtState::Running;
+                    const bool cold = !was_running && state != orchard::runtime::RtState::Paused;
+                    // This server answers one request at a time. Opening an app on a macOS that isn't
+                    // up yet used to wait here for SSH (up to 30 s per try) and the whole Manager
+                    // stalled meanwhile. Now only a warm open (~0.2 s) runs here; a resume or a cold
+                    // start opens the app in the background once macOS's desktop is up.
+                    if (!cold) runtime.ensure_running(start_err);   // a resume takes ~0.3 s
+                    // Reconnect the window watcher only after a resume/boot. Doing it on every launch
+                    // dropped and re-created every open window (flicker) and slowed the launch.
+                    if (!cold && (!was_running || !streamer.watching())) streamer.kick();
+                    streamer.note_launch(info.id);   // "Opening…" shows now, also during a boot
+                    bool sent = false;
+                    if (was_running && streamer.watching()) {
+                        std::string launch_err;
+                        sent = streamer.launch_app(info.id, launch_err);
+                    }
+                    if (!sent) {
+                        std::string id = info.id;
+                        std::thread([&streamer, &runtime, id, cold] {
+                            std::string e;
+                            if (cold) { runtime.ensure_running(e); streamer.kick(); }
+                            // The window watcher connects once macOS's desktop is up.
+                            for (int i = 0; i < 300 && !streamer.watching(); ++i) Sleep(1000);
+                            for (int i = 0; i < 60 && !streamer.launch_app(id, e); ++i) Sleep(3000);
+                        }).detach();
+                    }
+                    // Xcode with the default 5 GB: macOS runs out of memory while it indexes or builds
+                    // and Xcode quits. Point at Settings > Resources.
+                    std::string hint;
+                    if (info.id == "com.apple.dt.Xcode") {
+                        int cpus = 4; uint64_t mib = 5120;
+                        runtime.resources(cpus, mib);
+                        if (mib < 8192) hint = ",\"hint\":\"Xcode works best with at least 8 GB of memory for macOS. You can change this in Settings > Resources.\"";
+                    }
+                    resp = http_response(200, "OK",
+                                         std::string("{\"ok\":true") + hint + ",\"dispatched\":" + (sent ? "true" : "false") +
+                                         ",\"ms\":" + std::to_string(GetTickCount64() - t0) +
+                                         ",\"runtime_state\":\"" + std::string(orchard::runtime::rt_state_name(runtime.status().state)) + "\"}");
+                }
+            } else if (method == "POST" && path == "/api/apps/check") {
+                // The app was opened but no window came (#155): why, in words the user can act on.
+                std::string app_id = extract_http_body(req);
+                orchard::runtime::AppBundleInfo info;
+                if (!apps.find(app_id, info)) {
+                    resp = http_response(404, "Not Found", "{\"ok\":false,\"error\":\"App not found\"}");
+                } else {
+                    const std::string r = streamer.check_app(info.bundle_path);
+                    const std::string reason = r.substr(0, r.find(' '));
+                    const std::string detail = r.find(' ') == std::string::npos ? "" : r.substr(r.find(' ') + 1);
+                    if (reason == "arm64" && info.arch != orchard::runtime::BinaryArch::Arm64) {
+                        // Added before Orchard recorded architectures: remember it, so the library marks
+                        // it and the next launch says why at once (#62). apps_mu is held here.
+                        info.arch = orchard::runtime::BinaryArch::Arm64;
+                        info.requires_arm64_translation = true;
+                        apps.upsert(info);
+                        apps.save();
+                    }
+                    std::string msg;
+                    if (reason == "running") msg = detail == "menu-bar" ? info.name + " is running in the macOS menu bar (it has no window)." : "";
+                    else if (reason == "arm64") msg = info.name + " is built only for Apple silicon Macs and can't run in Orchard's macOS.";
+                    else if (reason == "needs-macos") msg = info.name + " needs a newer macOS (" + detail.substr(0, detail.find(' ')) + ") than Orchard's runtime has.";
+                    else if (reason == "crashed") msg = info.name + " quit while starting (" + detail + "). It may need hardware or a macOS feature Orchard's runtime doesn't have.";
+                    else if (reason == "damaged") msg = info.name + " looks damaged (" + detail + "). Try adding it again from a fresh download.";
+                    else if (reason == "missing") msg = info.name + " is no longer installed in macOS. Add it again.";
+                    else if (reason == "unknown") msg = info.name + " didn't open a window. It may still be starting; try opening it again.";
+                    resp = http_response(200, "OK", "{\"ok\":true,\"reason\":\"" + json_escape_str(reason) + "\",\"message\":\"" + json_escape_str(msg) + "\"}");
+                }
+            } else if (method == "POST" && path == "/api/apps/remove") {
+                std::string app_id = extract_http_body(req);
+                orchard::runtime::AppBundleInfo gone;
+                if (apps.find(app_id, gone)) {
+                    orchard::runtime::remove_app_shortcuts(gone.name, gone.id);
+                    // Remove the app from the runtime too (only bundles Orchard installed in /Applications).
+                    // Apps that ship with macOS (Safari, …) are only taken off the library.
+                    if (gone.id.rfind("com.apple.", 0) != 0 &&
+                        gone.bundle_path.rfind("/Applications/", 0) == 0 && gone.bundle_path.find("..") == std::string::npos &&
+                        gone.bundle_path.size() > 18 && gone.bundle_path.find('\'') == std::string::npos) {
+                        std::string b = gone.bundle_path;
+                        std::thread([&streamer, b] {
+                            streamer.quick("pkill -f '" + b + "/Contents/MacOS/'; sudo rm -rf '" + b + "'", nullptr, 60000);
+                        }).detach();
+                    }
+                    std::error_code rec;
+                    std::filesystem::remove(orchard_root + "\\runtime\\apps\\icons\\" + gone.id + ".ico", rec);
+                    std::filesystem::remove(orchard_root + "\\runtime\\apps\\icons\\" + gone.id + ".png", rec);
+                }
+                bool removed = apps.remove_app(app_id);
+                // Taken off on purpose: the app sync mustn't bring it back (Apple's apps stay in macOS;
+                // others until their removal there has finished).
+                if (removed) std::ofstream(orchard_root + "\\runtime\\config\\hidden-apps.txt", std::ios::app) << app_id << "\n";
+                resp = http_response(200, "OK", std::string("{\"ok\":") + (removed ? "true" : "false") + "}");
+            } else if (method == "POST" && path == "/api/apps/install") {
+                std::string file = extract_http_body(req);
+                uint64_t job = installer.start(file, true);
+                resp = http_response(job ? 200 : 409, job ? "OK" : "Conflict",
+                                     job ? "{\"ok\":true,\"job\":" + std::to_string(job) + "}"
+                                         : std::string("{\"ok\":false,\"error\":\"Another app is being installed. Try again when it finishes.\"}"));
+            } else if (method == "POST" && path == "/api/apps/add-builtin") {
+                // Body: path of an app that ships with macOS, e.g. /Applications/Safari.app.
+                std::string app = extract_http_body(req);
+                while (!app.empty() && (app.back() == '\r' || app.back() == '\n' || app.back() == ' ')) app.pop_back();
+                uint64_t job = installer.start_builtin(app, true);
+                resp = http_response(job ? 200 : 409, job ? "OK" : "Conflict",
+                                     job ? "{\"ok\":true,\"job\":" + std::to_string(job) + "}"
+                                         : std::string("{\"ok\":false,\"error\":\"Orchard is busy adding another app. Try again when it finishes.\"}"));
+            } else if (method == "POST" && path == "/api/apps/preflight") {
+                // Before installing: can this app run in Orchard's macOS? (#62) Body: the file's path.
+                resp = http_response(200, "OK", orchard::runtime::preflight_json(orchard::runtime::preflight_app(extract_http_body(req))));
+            } else if (method == "GET" && path == "/api/apps/install/status") {
+                resp = http_response(200, "OK", installer.status_json());
+            } else if (method == "GET" && path == "/api/stream/status") {
+                resp = http_response(200, "OK", std::string("{\"watching\":") + (streamer.watching() ? "true" : "false") +
+                                     ",\"launching\":" + (streamer.launching() ? "true" : "false") +
+                                     ",\"setup_active\":" + (streamer.setup_active() ? "true" : "false") +
+                                     ",\"setup_needs_attention\":" + (streamer.setup_needs_attention() ? "true" : "false") +
+                                     ",\"windows\":" + std::to_string(streamer.window_count()) +
+                                     ",\"frames\":" + std::to_string(streamer.frames_presented()) +
+                                     ",\"transport\":\"" + (streamer.vnc_live() ? "vnc" : "screendump") + "\"}");
+            } else if (path == "/api/stream/desktop" && (method == "GET" || method == "POST")) {
+                // The Mac desktop (#109). POST "on" / "off" / "toggle"; "on" wakes macOS like opening
+                // an app, and the window opens once it is up ("open" says whether it is already).
+                bool ok = true;
+                std::string start_err;
+                if (method == "POST") {
+                    const std::string value = extract_http_body(req);
+                    bool on = value == "toggle" ? !streamer.desktop_wanted() : value == "on";
+                    ok = value == "on" || value == "off" || value == "toggle";
+                    if (ok && on) {
+                        // Not while macOS is being set up or can't start: it would pop up whenever it next did.
+                        ++foreground_requests;
+                        const bool was_running = runtime.status().state == orchard::runtime::RtState::Running;
+                        if (provisioner.busy()) start_err = "macOS is still being set up.";
+                        else if (!runtime.ensure_running(start_err)) { if (start_err.empty()) start_err = "macOS couldn't start."; }
+                        else if (!was_running || !streamer.watching()) streamer.kick();
+                        if (!start_err.empty()) on = false;
+                    }
+                    if (ok && start_err.empty()) streamer.set_desktop(on);
+                }
+                if (!ok) resp = http_response(400, "Bad Request", "{\"ok\":false}");
+                else if (!start_err.empty()) resp = http_response(409, "Conflict", "{\"ok\":false,\"error\":\"" + json_escape_str(start_err) + "\"}");
+                else resp = http_response(200, "OK", std::string("{\"ok\":true,\"wanted\":") + (streamer.desktop_wanted() ? "true" : "false") +
+                                                     ",\"open\":" + (streamer.desktop_open() ? "true" : "false") + "}");
+            } else if (method == "GET" && path == "/api/stream/latency") {
+                resp = http_response(200, "OK", streamer.latency_json());
+            } else if (method == "POST" && path == "/api/stream/key") {
+                // Diagnostics: body = QEMU qcode ("a", "ret"); pressed through the same path as a real key.
+                streamer.debug_key(extract_http_body(req));
+                resp = http_response(200, "OK", "{\"ok\":true}");
+            } else if (method == "GET" && path == "/api/stream/windows") {
+                resp = http_response(200, "OK", streamer.debug_json());
+            } else if (method == "POST" && path == "/api/stream/dump") {
+                // Body: runtime window id. Saves the frame last presented for it (diagnostics).
+                std::string body = extract_http_body(req);
+                std::string out = orchard_root + "\\cache\\tmp\\frame-" + std::to_string(std::strtoul(body.c_str(), nullptr, 10)) + ".bmp";
+                bool ok = streamer.debug_dump_frame(static_cast<uint32_t>(std::strtoul(body.c_str(), nullptr, 10)), out);
+                resp = http_response(ok ? 200 : 404, ok ? "OK" : "Not Found", std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
+            } else if (method == "GET" && path == "/api/windows") {
+                auto wins = compositor.list_windows();
+                std::ostringstream body;
+                body << "[";
+                for (size_t i = 0; i < wins.size(); ++i) {
+                    body << "{\"id\":" << wins[i].window_id
+                         << ",\"pid\":" << wins[i].pid
+                         << ",\"title\":\"" << wins[i].title << "\""
+                         << ",\"width\":" << wins[i].width
+                         << ",\"height\":" << wins[i].height
+                         << ",\"frames\":" << wins[i].frames_presented << "}"
+                         << (i + 1 < wins.size() ? "," : "");
+                }
+                body << "]";
+                resp = http_response(200, "OK", body.str());
+            } else {
+                resp = http_response(404, "Not Found", "{\"error\":\"not_found\"}");
             }
-            if (!ok) resp = http_response(400, "Bad Request", "{\"ok\":false}");
-            else if (!start_err.empty()) resp = http_response(409, "Conflict", "{\"ok\":false,\"error\":\"" + json_escape_str(start_err) + "\"}");
-            else resp = http_response(200, "OK", std::string("{\"ok\":true,\"wanted\":") + (streamer.desktop_wanted() ? "true" : "false") +
-                                                 ",\"open\":" + (streamer.desktop_open() ? "true" : "false") + "}");
-        } else if (method == "GET" && path == "/api/stream/latency") {
-            resp = http_response(200, "OK", streamer.latency_json());
-        } else if (method == "POST" && path == "/api/stream/key") {
-            // Diagnostics: body = QEMU qcode ("a", "ret"); pressed through the same path as a real key.
-            streamer.debug_key(extract_http_body(req));
-            resp = http_response(200, "OK", "{\"ok\":true}");
-        } else if (method == "GET" && path == "/api/stream/windows") {
-            resp = http_response(200, "OK", streamer.debug_json());
-        } else if (method == "POST" && path == "/api/stream/dump") {
-            // Body: runtime window id. Saves the frame last presented for it (diagnostics).
-            std::string body = extract_http_body(req);
-            std::string out = orchard_root + "\\cache\\tmp\\frame-" + std::to_string(std::strtoul(body.c_str(), nullptr, 10)) + ".bmp";
-            bool ok = streamer.debug_dump_frame(static_cast<uint32_t>(std::strtoul(body.c_str(), nullptr, 10)), out);
-            resp = http_response(ok ? 200 : 404, ok ? "OK" : "Not Found", std::string("{\"ok\":") + (ok ? "true" : "false") + "}");
-        } else if (method == "GET" && path == "/api/windows") {
-            auto wins = compositor.list_windows();
-            std::ostringstream body;
-            body << "[";
-            for (size_t i = 0; i < wins.size(); ++i) {
-                body << "{\"id\":" << wins[i].window_id
-                     << ",\"pid\":" << wins[i].pid
-                     << ",\"title\":\"" << wins[i].title << "\""
-                     << ",\"width\":" << wins[i].width
-                     << ",\"height\":" << wins[i].height
-                     << ",\"frames\":" << wins[i].frames_presented << "}"
-                     << (i + 1 < wins.size() ? "," : "");
-            }
-            body << "]";
-            resp = http_response(200, "OK", body.str());
-        } else {
-            resp = http_response(404, "Not Found", "{\"error\":\"not_found\"}");
+        } catch (const std::exception& e) {
+            std::cerr << "[orchardd] " << method << ' ' << path << " failed: " << e.what() << std::endl;
+            resp = http_response(500, "Internal Server Error", "{\"ok\":false,\"error\":\"internal_error\"}");
+        } catch (...) {
+            std::cerr << "[orchardd] " << method << ' ' << path << " failed" << std::endl;
+            resp = http_response(500, "Internal Server Error", "{\"ok\":false,\"error\":\"internal_error\"}");
         }
 
         send(client, resp.c_str(), static_cast<int>(resp.size()), 0);

@@ -8,6 +8,10 @@
 #include <algorithm>
 #include <cwctype>
 
+#ifndef ERROR_UNTRUSTED_MOUNT_POINT
+#define ERROR_UNTRUSTED_MOUNT_POINT 448L
+#endif
+
 namespace orchard::runtime {
 namespace fs = std::filesystem;
 namespace {
@@ -51,7 +55,8 @@ std::string utf8(const fs::path& path) {
     const auto value = path.u8string();
     return std::string(reinterpret_cast<const char*>(value.data()), value.size());
 }
-// Opens what a path names, following links: false for a link whose target is gone.
+// Opens what a path names, following links: false for a link whose target is gone. On false,
+// GetLastError() says why.
 bool directory_opens(const fs::path& path) {
     HANDLE h = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
@@ -59,9 +64,11 @@ bool directory_opens(const fs::path& path) {
     BY_HANDLE_FILE_INFORMATION info{};
     const bool directory = GetFileInformationByHandle(h, &info) && (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
     CloseHandle(h);
+    if (!directory) SetLastError(ERROR_DIRECTORY);
     return directory;
 }
-enum class LinkState { Absent, Folder, Reachable, Unreachable, Other };
+// Blocked: RedirectionGuard on this process refuses the link (see StorageProblem::LinksBlocked).
+enum class LinkState { Absent, Folder, Reachable, Unreachable, Blocked, Other };
 LinkState link_state(const fs::path& path) {
     const DWORD attrs = GetFileAttributesW(path.c_str());
     if (attrs == INVALID_FILE_ATTRIBUTES) {
@@ -70,7 +77,8 @@ LinkState link_state(const fs::path& path) {
     }
     if (!(attrs & FILE_ATTRIBUTE_DIRECTORY)) return LinkState::Other;
     if (!(attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return LinkState::Folder;
-    return directory_opens(path) ? LinkState::Reachable : LinkState::Unreachable;
+    if (directory_opens(path)) return LinkState::Reachable;
+    return GetLastError() == ERROR_UNTRUSTED_MOUNT_POINT ? LinkState::Blocked : LinkState::Unreachable;
 }
 StorageProblem problem_for(StorageTarget target) {
     switch (target) {
@@ -183,6 +191,7 @@ const char* storage_problem_id(StorageProblem problem) {
         case StorageProblem::DriveMissing: return "drive_missing";
         case StorageProblem::DriveUnavailable: return "drive_unavailable";
         case StorageProblem::FoldersMissing: return "folders_missing";
+        case StorageProblem::LinksBlocked: return "links_blocked";
         default: return "";
     }
 }
@@ -199,7 +208,14 @@ RuntimeStorageHealth check_runtime_storage(const fs::path& root,
         health.location = runtime_storage_path(root);
         for (const char* link : kStorageLinks) {
             const auto path = root / link;
-            if (link_state(path) != LinkState::Unreachable) continue;
+            const auto state = link_state(path);
+            if (state == LinkState::Blocked) {
+                // Says nothing about the drive, and explains anything else that fails here.
+                health.unreachable.push_back(path);
+                health.problem = StorageProblem::LinksBlocked;
+                continue;
+            }
+            if (state != LinkState::Unreachable) continue;
             health.unreachable.push_back(path);
             fs::path target;
             classify(read_junction_target(path, target) ? target : health.location);
@@ -220,6 +236,12 @@ RuntimeStorageHealth check_runtime_storage(const fs::path& root,
     health.retry_first = health.problem != StorageProblem::FoldersMissing;
     const auto where = utf8(health.location);
     switch (health.problem) {
+        case StorageProblem::LinksBlocked:
+            health.message = "Orchard can't open its storage location (" + where + ") in this session: the program "
+                "that started Orchard, such as an installer, doesn't let it follow the links to that folder. Your "
+                "macOS runtime is fine. Quit Orchard from its icon in the system tray, then open it again from the "
+                "Start menu.";
+            break;
         case StorageProblem::DriveMissing:
             health.message = "Orchard's storage location (" + where + ") is on a drive that isn't connected. Reconnect "
                 "the drive, then select Check again. Reset storage to the default location only if that drive "
@@ -240,8 +262,13 @@ RuntimeStorageHealth check_runtime_storage(const fs::path& root,
 }
 
 bool reset_runtime_storage(const fs::path& root, std::string& error) {
-    if (check_runtime_storage(root).ok) {
+    const auto health = check_runtime_storage(root);
+    if (health.ok) {
         error = "Orchard's storage location is reachable, so it was left as it is."; return false;
+    }
+    if (health.problem == StorageProblem::LinksBlocked) {
+        error = "Orchard's storage location is intact; this session just can't open it, so it was left as it is. "
+                "Quit Orchard from the system tray and open it again."; return false;
     }
     bool linked_left = false, vms_reset = false;
     for (size_t i = 0; i < std::size(kStorageLinks); ++i) {

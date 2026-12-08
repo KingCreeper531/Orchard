@@ -32,8 +32,13 @@ enum class StorageTarget {
 };
 StorageTarget probe_storage_target(const std::filesystem::path& target);
 
-enum class StorageProblem { None, DriveMissing, DriveUnavailable, FoldersMissing };
-const char* storage_problem_id(StorageProblem problem);   // "", "drive_missing", "drive_unavailable", "folders_missing"
+// LinksBlocked: the storage is fine, but this process may not follow its links. Windows'
+// RedirectionGuard (error 448, ERROR_UNTRUSTED_MOUNT_POINT) refuses junctions a non-elevated
+// process made, and a process inherits it from whatever started it, such as an installer. A reset
+// would cut Orchard off from an intact runtime; restarting Orchard normally is the fix.
+enum class StorageProblem { None, DriveMissing, DriveUnavailable, FoldersMissing, LinksBlocked };
+// "", "drive_missing", "drive_unavailable", "folders_missing", "links_blocked"
+const char* storage_problem_id(StorageProblem problem);
 
 struct RuntimeStorageHealth {
     bool ok = true;
@@ -50,7 +55,7 @@ RuntimeStorageHealth check_runtime_storage(const std::filesystem::path& root,
 
 // Replaces unreachable storage links with empty local folders, so Orchard can set macOS up again.
 // Removes only the links themselves: their targets, reachable links and real folders are never
-// touched. Refuses while the storage is healthy.
+// touched. Refuses while the storage is healthy, and while this process can't follow its links.
 bool reset_runtime_storage(const std::filesystem::path& root, std::string& error);
 
 // The folder a junction points to (false for anything else, e.g. a symbolic link).

@@ -1055,7 +1055,7 @@ async function checkStorageHealth(announce) {
     const again = document.createElement("button"); again.className = "btn"; again.type = "button";
     again.textContent = "Check again";
     again.onclick = async () => { again.disabled = true; await checkStorageHealth(true); again.disabled = false; };
-    const reset = document.createElement("button"); reset.className = "btn"; reset.type = "button";
+    const reset = document.createElement("button"); reset.className = "btn"; reset.type = "button"; reset.id = "storage-reset";
     reset.textContent = "Use the default location";
     reset.onclick = async () => {
       const retry = storageHealth && storageHealth.retry_first;
@@ -1071,6 +1071,9 @@ async function checkStorageHealth(announce) {
     document.querySelector("#library .lib-head").after(note);
   }
   note.firstChild.textContent = h.message;
+  // Links this session may not follow (an Orchard started by an installer): the runtime is intact,
+  // and a reset would only cut Orchard off from it.
+  $("storage-reset").hidden = h.problem === "links_blocked";
 }
 checkStorageHealth();
 setInterval(checkStorageHealth, 15000);

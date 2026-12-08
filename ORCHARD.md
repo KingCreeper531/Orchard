@@ -50,7 +50,11 @@ history lists each change and why. In short:
   and copies of its settings files are kept for 14 days; Settings > Updates can restore or remove
   it (`src/orchard-runtime/src/update_snapshot.cpp`). Free up space removes it first.
 - **Mac Desktop.** Shows the wallpaper, Dock and desktop icons while it is open.
-- **Fixes.** Settings > Storage names the drive; the Add app tile no longer blinks.
+- **Fixes.** Settings > Storage names the drive; the Add app tile no longer blinks. Setup runs
+  without Inno Setup's RedirectionGuard: the Orchard it started inherited it, couldn't follow its
+  own storage links and offered to reset storage on another drive. Should an Orchard still be
+  started that way, it says to restart it instead, refuses the reset, and a failing request no
+  longer stops `orchardd`.
 - **Earlier work in this fork.** Mac desktop window, chosen shared folders, signed updates,
   storage on missing drives, clean uninstall, Apple-silicon app checks, API lock-down,
   experimental notifications, covered windows and drag-out (see the git log).
@@ -61,7 +65,8 @@ left behind carries over:
 
 - The install folder `Programs\WSM` moves to `Programs\Orchard` when setup runs (an update that
   an older build's updater starts stays in place, and moves at the next one; so does one whose
-  folder is open in File Explorer). Shortcuts to the old programs, taskbar pins included, are
+  folder is open in File Explorer). If the registry still names `Programs\WSM` after the folder
+  moved, setup updates `Programs\Orchard`. Shortcuts to the old programs, taskbar pins included, are
   pointed at the new ones when Orchard starts, and so is the runtime registry's VM folder.
 - A storage location chosen earlier keeps its name (`WSM-Runtime`); Orchard finds it by its path.
 - Restore points taken before the rename (`wsm-pre-update`) can still be restored or removed.

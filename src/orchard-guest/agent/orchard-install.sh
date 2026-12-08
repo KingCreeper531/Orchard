@@ -61,7 +61,7 @@ fixup_app() {
         sudo "$dev/usr/bin/xcodebuild" -license accept >/dev/null 2>&1
         sudo "$dev/usr/bin/xcodebuild" -runFirstLaunch >&2 2>&1 || true
         sudo /usr/sbin/DevToolsSecurity -enable >/dev/null 2>&1
-        sudo dseditgroup -o edit -a orchard -t user _developer >/dev/null 2>&1
+        sudo dseditgroup -o edit -a "$(id -un)" -t user _developer >/dev/null 2>&1
     fi
     # Register with Launch Services so `open -b <id>` finds it at once.
     /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$a" >/dev/null 2>&1 &!

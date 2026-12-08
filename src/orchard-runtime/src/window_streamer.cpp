@@ -848,8 +848,9 @@ void WindowStreamer::watch_loop() {
         if (desktop != "READY\n" && desktop != "READY\r\n") { Sleep(2000); continue; }
         Proc p;
         // SSH can answer during boot, before a GUI session exists. AppKit calls
-        // can block indefinitely there; wait for this runtime user's console.
-        if (!spawn(ssh_base() + quote_arg("test \"$(stat -f %Su /dev/console)\" = orchard && exec osascript -l JavaScript -"), p)) { Sleep(2000); continue; }
+        // can block indefinitely there; wait for this runtime user's console (orchard, or wsm on a
+        // Mac set up before the rename: the account SSH logs in as).
+        if (!spawn(ssh_base() + quote_arg("test \"$(stat -f %Su /dev/console)\" = \"$(id -un)\" && exec osascript -l JavaScript -"), p)) { Sleep(2000); continue; }
         watch_proc_ = p.process;
         DWORD wr = 0;
         const std::string script = compose_reporter_script(kWindowScript, reporter_extensions_);

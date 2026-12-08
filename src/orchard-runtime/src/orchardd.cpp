@@ -936,10 +936,12 @@ int main() {
             const size_t windows = streamer.window_count();
             const int64_t quiet = now - streamer.last_activity_ms();
             const int64_t needed_quiet = orchard::runtime::idle_quiet_needed_ms(free_memory);
-            const bool switched_off = !std::filesystem::exists(orchard_root + "\\runtime\\config\\runtime-ready.json") ||
+            // Setup isn't finished: macOS belongs to setup (no pausing, no Keep apps warm).
+            const bool in_setup = !std::filesystem::exists(orchard_root + "\\runtime\\config\\runtime-ready.json") ||
                         std::filesystem::exists(orchard_root + "\\runtime\\config\\setup-running") ||
-                        std::filesystem::exists(orchard_root + "\\runtime\\config\\no-autopause") ||
                         [&] { std::lock_guard<std::mutex> l(provision.mutex); return provision.running; }();
+            const bool switched_off = in_setup ||
+                        std::filesystem::exists(orchard_root + "\\runtime\\config\\no-autopause");
             const bool idle = !switched_off &&
                         orchard::runtime::runtime_idle_ready(running, desktop, windows, busy, quiet, needed_quiet);
             const auto step = orchard::runtime::idle_step(idle, app_scan_busy.load());
@@ -979,7 +981,7 @@ int main() {
                 const auto warm_ids = orchard::runtime::keep_warm_parse(read_file_text(orchard_root + "\\runtime\\config\\keep-warm"));
                 if (warm_ids.empty()) g_keep_warm_kick = false;
                 else if (!warm_running.load() &&
-                         orchard::runtime::keep_warm_due(running, desktop, switched_off || busy, ready_at ? now - ready_at : 0,
+                         orchard::runtime::keep_warm_due(running, desktop, in_setup || busy, ready_at ? now - ready_at : 0,
                                                          quiet, warm_pid != rs.pid, now - warm_last, g_keep_warm_kick.load())) {
                     g_keep_warm_kick = false;
                     warm_pid = rs.pid; warm_last = now;

@@ -72,7 +72,7 @@ folders it deletes.
 | Location | What | Removed by the uninstaller |
 | --- | --- | --- |
 | Start menu `Programs\Orchard.lnk`, Desktop `Orchard.lnk` | Orchard's own shortcuts | Yes |
-| Start menu `Programs\<App>.lnk`, Desktop `<App>.lnk` (older versions: `Programs\Orchard Apps\`) | Mac app shortcuts that run `<Orchard>\bin\orchardlaunch.exe` | Yes, only those that run this installation's `orchardlaunch.exe` |
+| Start menu `Programs\<App>.lnk`, Desktop `<App>.lnk` (older versions: `Programs\WSM Apps\`) | Mac app shortcuts that run `<Orchard>\bin\orchardlaunch.exe` | Yes, only those that run this installation's `orchardlaunch.exe` |
 | `HKCU\Software\Classes\.dmg`, `.pkg`, `.app` (default value) and `HKCU\Software\Classes\WSM.MacDiskImage`, `WSM.MacPackage`, `WSM.MacAppBundle` | File associations | Yes, if they still open this installation |
 | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, value `Orchard` | Start Orchard when you sign in | Yes, if it starts this installation |
 | `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{FC777B63-3C0A-4B29-9E05-817D50AA8BA9}_is1` | The *Installed apps* entry | Yes |

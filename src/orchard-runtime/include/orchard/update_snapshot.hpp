@@ -64,15 +64,15 @@ bool create_update_snapshot(const UpdateSnapshotPaths& paths, const std::string&
 bool restore_update_snapshot(const std::string& root, std::string& err);
 bool restore_update_snapshot(const UpdateSnapshotPaths& paths, std::string& err);
 
-// Deletes every Orchard snapshot (names orchard-...) and the saved files. Snapshots Orchard
+// Deletes every Orchard snapshot (names orchard-... or wsm-...) and the saved files. Snapshots Orchard
 // didn't make are never touched. Succeeds when there is nothing to remove. macOS must be stopped.
 bool remove_update_snapshot(const std::string& root, std::string& err);
 bool remove_update_snapshot(const UpdateSnapshotPaths& paths, std::string& err);
 
 // Snapshot names in `qemu-img info --output=json` output, in order; false if it isn't that output.
 bool parse_qcow2_snapshot_names(const std::string& info_json, std::vector<std::string>& names);
-// orchard- followed only by lowercase letters, digits and dashes: Orchard's own, and safe to
-// put on a command line.
+// orchard- (or wsm-, from before the rename) followed only by lowercase letters, digits and
+// dashes: Orchard's own, and safe to put on a command line.
 bool is_orchard_snapshot_name(const std::string& name);
 
 } // namespace orchard::runtime

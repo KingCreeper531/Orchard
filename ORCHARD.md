@@ -60,13 +60,17 @@ history lists each change and why. In short:
 left behind carries over:
 
 - The install folder `Programs\WSM` moves to `Programs\Orchard` when setup runs (an update that
-  an older build's updater starts stays in place, and moves at the next one). Shortcuts to the old
-  programs, taskbar pins included, are pointed at the new ones when Orchard starts.
+  an older build's updater starts stays in place, and moves at the next one; so does one whose
+  folder is open in File Explorer). Shortcuts to the old programs, taskbar pins included, are
+  pointed at the new ones when Orchard starts, and so is the runtime registry's VM folder.
+- A storage location chosen earlier keeps its name (`WSM-Runtime`); Orchard finds it by its path.
+- Restore points taken before the rename (`wsm-pre-update`) can still be restored or removed.
 - `WSM_ROOT`, `WSM_QMP_SOCKET` and `%LOCALAPPDATA%\WSM\root.txt` are still read.
 - The macOS account `wsm` becomes `orchard`, home folder included, at macOS's next start after an
   update (`src/orchard-guest/provision/orchard-rename-account.sh`); `wsm` stays a second name of
   the account and `/Users/wsm` a hidden link, for older builds and saved paths.
 
 Kept on purpose, because installed copies depend on them and nobody sees them: the VM's id
-`wsm-default`, the update manifest's format tag `wsm-update-v1`, taskbar ids `WSM.App.<bundle>`
-and the file types `WSM.MacDiskImage`, `WSM.MacPackage` and `WSM.MacAppBundle`.
+`wsm-default`, the update manifest's format tag `wsm-update-v1`, taskbar ids `WSM.App.<bundle>`,
+the id `local.wsm.<name>` of a Mac app without a bundle id, and the file types
+`WSM.MacDiskImage`, `WSM.MacPackage` and `WSM.MacAppBundle`.

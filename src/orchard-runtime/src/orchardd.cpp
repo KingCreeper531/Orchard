@@ -618,6 +618,17 @@ int main() {
             return 1;
         }
     }
+    // An installation moved from Programs\WSM: the registry's folder path and the VM folder's
+    // marks from before the rename.
+    {
+        char registry[MAX_PATH * 2]{};
+        const DWORD n = GetEnvironmentVariableA("REIMS_CTL_CONFIG_DIR", registry, sizeof(registry));
+        if (n && n < sizeof(registry)) {
+            const int healed = orchard::runtime::heal_reims_registry(std::filesystem::path(registry), std::filesystem::path(orchard_root));
+            if (healed) std::cerr << "[orchardd] Runtime registry: " << healed << " VM folder(s) pointed at " << orchard_root << "\n";
+        }
+        orchard::runtime::rename_wsm_vm_markers(std::filesystem::path(orchard_root) / "runtime" / "reims-ctl" / "vms" / "wsm-default");
+    }
     const std::string ui_dir = std::filesystem::exists(orchard_root + "\\src\\orchard-manager\\index.html")
         ? (orchard_root + "\\src\\orchard-manager")
         : (orchard_root + "\\ui");

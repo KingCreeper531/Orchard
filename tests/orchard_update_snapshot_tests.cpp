@@ -95,6 +95,8 @@ int parsing() {
     CHECK(!is_orchard_snapshot_name("orchard-\" -d x"));
     CHECK(!is_orchard_snapshot_name("Orchard-pre-update"));
     CHECK(!is_orchard_snapshot_name("my snap"));
+    CHECK(is_orchard_snapshot_name("wsm-pre-update"));   // taken before the rename
+    CHECK(!is_orchard_snapshot_name("wsm-") && !is_orchard_snapshot_name("wsm") && !is_orchard_snapshot_name("wsm-x y"));
     return 0;
 }
 

@@ -624,7 +624,7 @@ void WindowStreamer::mount_share() {
             cmd += "if [ -d " + dq_home(target) + " ]; then ln -sfn " + dq_home(target) + " \"$HOME/" + name + "\"; elif [ -L \"$HOME/" +
                    name + "\" ]; then rm -f \"$HOME/" + name + "\"; fi; ";
         }
-        cmd += "if [ ! -e ~/Library/Caches/Orchard/.finder-sidebar ]; then "
+        cmd += "if [ ! -e ~/Library/Caches/Orchard/.finder-sidebar ] && [ ! -e ~/Library/Caches/WSM/.finder-sidebar ]; then "
                "for f in \"$HOME/Windows\" \"$HOME/Windows Desktop\" \"$HOME/Windows Documents\" \"$HOME/Windows Downloads\"; do "
                "[ -e \"$f\" ] && /usr/bin/sfltool add-item com.apple.LSSharedFileList.FavoriteItems \"file://$f/\" >/dev/null 2>&1; done; "
                "[ -d \"$HOME/Windows Documents\" ] && defaults write -g NSNavLastRootDirectory -string \"$HOME/Windows Documents\"; "

@@ -12,6 +12,8 @@ STAMP=/Library/Orchard/trim-version
 U=$(id -u)
 # Named WSM before the rename: the stamp moves along, the old caches go (rebuilt as needed).
 [[ -d /Library/WSM && ! -e /Library/Orchard ]] && sudo mv /Library/WSM /Library/Orchard
+# The Finder sidebar is set up once: keep the mark that says so.
+[[ -e ~/Library/Caches/WSM/.finder-sidebar ]] && mkdir -p ~/Library/Caches/Orchard && touch ~/Library/Caches/Orchard/.finder-sidebar
 [[ -d ~/Library/Caches/WSM ]] && rm -rf ~/Library/Caches/WSM
 [[ -d ~/Downloads/WSM && ! -e ~/Downloads/Orchard ]] && mv ~/Downloads/WSM ~/Downloads/Orchard   # files dropped in from Windows
 # Keep the Dock out of captured application pixels, including runtimes already trimmed.

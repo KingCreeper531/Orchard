@@ -241,15 +241,19 @@ int run_capture(const std::wstring& cmdline, std::string& out, DWORD timeout_ms)
 }
 
 // A process that outlives orchardd: no handle inheritance, outside orchardd's job, no console window.
+// Started in the system folder: a working folder inside the installation would keep setup from
+// moving it (Programs\WSM to Programs\Orchard).
 bool launch_detached(const std::wstring& cmdline) {
     STARTUPINFOW si{}; si.cb = sizeof(si);
     si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
     PROCESS_INFORMATION pi{};
     std::wstring cl = cmdline;
+    wchar_t sys[MAX_PATH] = {};
+    const wchar_t* cwd = GetSystemDirectoryW(sys, MAX_PATH) ? sys : nullptr;
     BOOL ok = CreateProcessW(nullptr, cl.data(), nullptr, nullptr, FALSE,
-                             CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP, nullptr, nullptr, &si, &pi);
+                             CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP, nullptr, cwd, &si, &pi);
     if (!ok) ok = CreateProcessW(nullptr, cl.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
-                                 nullptr, nullptr, &si, &pi);
+                                 nullptr, cwd, &si, &pi);
     if (!ok) return false;
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     return true;
@@ -735,9 +739,12 @@ bool Updater::install(std::string& error) {
         }
         const fs::path app = bin.parent_path();
         // /MOVE=1: an installation still in the folder from before the rename (Programs\WSM) moves
-        // to Programs\Orchard, and setup starts Orchard there; otherwise it is started here.
-        cmd = L"\"" + system_cmd() + L"\" /c \"\"" + setup.wstring() + L"\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /UPGRADE=1 /MOVE=1 /DIR=\"" +
-              app.wstring() + L"\" & if exist \"" + manager + L"\" start \"\" \"" + manager + L"\"\"";
+        // to Programs\Orchard, and setup starts Orchard there; otherwise it is started here. When
+        // the folder can't move (open in File Explorer), setup replaces nothing and fails; then it
+        // updates in place, and the move waits for the next update.
+        const std::wstring run = L"\"" + setup.wstring() + L"\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /UPGRADE=1 ";
+        cmd = L"\"" + system_cmd() + L"\" /c \"" + run + L"/MOVE=1 /DIR=\"" + app.wstring() + L"\" || " +
+              run + L"/DIR=\"" + app.wstring() + L"\" & if exist \"" + manager + L"\" start \"\" \"" + manager + L"\"\"";
     }
     if (!launch_detached(cmd)) {
         std::lock_guard<std::mutex> l(mu_);

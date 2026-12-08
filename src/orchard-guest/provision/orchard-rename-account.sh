@@ -8,6 +8,7 @@
 #     Renames the account, then turns automatic login on again for "orchard" and restarts the
 #     login window, which signs in. On any problem the account stays "wsm" and automatic login
 #     comes back for it; a failed attempt is retried at the next start, three times at most.
+#     After that it is left alone: arming does nothing while /Library/Orchard/rename-gave-up exists.
 #   sudo sh orchard-rename-account.sh --rehearse OLD NEW
 #     The same rename for a test account nobody is signed in to, now; automatic login untouched.
 #
@@ -26,6 +27,7 @@ log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG"; }
 if [ "$1" = --arm ]; then
     [ "$(id -u)" = 0 ] || { echo "needs root"; exit 1; }
     if [ "$(id -un "$OLD" 2>/dev/null)" != "$OLD" ]; then echo "NOTHING TO RENAME"; exit 0; fi
+    [ -f "$DIR/rename-gave-up" ] && { echo "GAVE UP"; exit 0; }
     mkdir -p "$DIR"
     cp "$0" "$DIR/rename-account.sh" && chown root:wheel "$DIR/rename-account.sh" && chmod 755 "$DIR/rename-account.sh" || exit 1
     cat > "$PLIST" <<EOF
@@ -58,6 +60,7 @@ finish() {
         echo $((tries + 1)) > "$DIR/rename-tries"
         log "kept for the next start (attempt $((tries + 1)))"
     else
+        [ "$2" = keep ] && { : > "$DIR/rename-gave-up"; log "giving up: the account stays $1"; }
         rm -f "$PLIST" "$DIR/rename-tries" "$DIR/autologin-before-rename"
     fi
     # The login window came up without automatic login: started again, it signs in.
@@ -87,7 +90,11 @@ home=$(dscl . -read "/Users/$OLD" NFSHomeDirectory | awk '{print $2}')
 [ ! -e "/Users/$NEW" ] && [ ! -L "/Users/$NEW" ] || fail "/Users/$NEW exists"
 [ -z "$(id -un "$NEW" 2>/dev/null)" ] || fail "an account $NEW exists"
 [ $REHEARSE = 1 ] || [ "$(stat -f %Su /dev/console)" = root ] || fail "someone is signed in"
-ps -axo uid= | awk -v u="$uid" '$1 == u { found = 1 } END { exit !found }' && fail "processes of $OLD are running"
+# Orchard may still be ending an SSH session of the account: a minute for it to go.
+i=0
+while ps -axo uid= | awk -v u="$uid" '$1 == u { found = 1 } END { exit !found }'; do
+    i=$((i + 1)); [ $i -gt 60 ] && fail "processes of $OLD are running"; sleep 1
+done
 
 # sudo matches the account's first name: allow the new one before anything changes.
 printf '%s ALL=(ALL) NOPASSWD: ALL\n' "$NEW" > "/private/etc/sudoers.d/$NEW"

@@ -1434,7 +1434,7 @@ bool Provisioner::wait_for_first_sign_in() {
                     uau_since = -1;
                     if (ssh_stalled_since < 0) ssh_stalled_since = now_s;
                 }
-                const bool buddy_running = status.find("console=orchard") == std::string::npos &&
+                const bool buddy_running = status.find("console=" + runtime_guest_user(root_, vm_) + " ") == std::string::npos &&
                     (status.find("sa=0") == std::string::npos || status.find("sb=0") == std::string::npos ||
                      status.find("console=_mbsetupuser") != std::string::npos ||
                      current_step != SetupAssistantStep::Unknown);

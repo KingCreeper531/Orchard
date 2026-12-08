@@ -120,7 +120,7 @@ int main(int argc, char** argv) {
         std::error_code ec;
         PWSTR p = nullptr;
         if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Programs, 0, nullptr, &p))) {
-            std::filesystem::path old = std::filesystem::path(p) / L"Orchard Apps";
+            std::filesystem::path old = std::filesystem::path(p) / L"WSM Apps";
             if (std::filesystem::is_empty(old, ec)) std::filesystem::remove(old, ec);
         }
         CoTaskMemFree(p);

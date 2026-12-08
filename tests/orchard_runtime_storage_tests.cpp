@@ -368,6 +368,42 @@ int wsm_migration(const fs::path& base) {
     CHECK(!orchard::runtime::save_runtime_guest_user(mac, "x y; rm"));   // never a shell word
     std::ofstream(orchard::runtime::guest_user_file(mac)) << "Bad Name\r\n";
     CHECK(orchard::runtime::runtime_guest_user(mac) == "wsm");
+
+    // The registry after the move: the gone folder of wsm-default points into the new root; a
+    // folder that exists, and a VM that isn't under the new root, stay as they are.
+    const auto registry = root / "runtime" / "config" / "reims-ctl";
+    const auto vm = root / "runtime" / "reims-ctl" / "vms" / "wsm-default";
+    fs::create_directories(registry);
+    fs::create_directories(vm / "pre-update");
+    std::ofstream(vm / "vm.toml") << "x";
+    const std::string kept = (base / "mac").string();
+    {
+        std::ofstream(registry / "vms.toml", std::ios::binary)
+            << "[[vm]]\r\nname = \"wsm-default\"\r\ndir = '" << (old_root / "runtime" / "reims-ctl" / "vms" / "wsm-default").string() << "'\r\n\r\n"
+            << "[[vm]]\nname = \"other\"\ndir = \"" << (old_root / "other").generic_string() << "\"\n"
+            << "[[vm]]\nname = \"wsm-default\"\ndir = '" << kept << "'\n";
+    }
+    CHECK(heal_reims_registry(registry, root) == 1);
+    CHECK(heal_reims_registry(registry, root) == 0);
+    {
+        std::ifstream in(registry / "vms.toml", std::ios::binary);
+        const std::string t{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+        CHECK(t == "[[vm]]\r\nname = \"wsm-default\"\r\ndir = '" + vm.lexically_normal().string() + "'\r\n\r\n" +
+                   "[[vm]]\nname = \"other\"\ndir = \"" + (old_root / "other").generic_string() + "\"\n" +
+                   "[[vm]]\nname = \"wsm-default\"\ndir = '" + kept + "'\n");
+    }
+    CHECK(heal_reims_registry(base / "no-registry", root) == 0);
+
+    // The VM folder's marks, and the restore point's copy, under their new names; never over one.
+    std::ofstream(vm / "wsm-profile") << "2\n";
+    std::ofstream(vm / "wsm-installing") << "x";
+    std::ofstream(vm / "wsm-welcome-restart") << "x";
+    std::ofstream(vm / "orchard-welcome-restart") << "new";
+    std::ofstream(vm / "pre-update" / "wsm-profile") << "1\n";
+    rename_wsm_vm_markers(vm);
+    CHECK(fs::exists(vm / "orchard-profile") && !fs::exists(vm / "wsm-profile") && fs::exists(vm / "orchard-installing"));
+    CHECK(fs::exists(vm / "wsm-welcome-restart") && fs::file_size(vm / "orchard-welcome-restart") == 3);
+    CHECK(fs::exists(vm / "pre-update" / "orchard-profile") && !fs::exists(vm / "pre-update" / "wsm-profile"));
     return 0;
 }
 

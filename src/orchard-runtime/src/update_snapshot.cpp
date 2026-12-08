@@ -218,10 +218,13 @@ void remove_restore_copies(const UpdateSnapshotPaths& p) {
 } // namespace
 
 bool is_orchard_snapshot_name(const std::string& name) {
-    static const std::string prefix = "orchard-";
-    if (name.size() <= prefix.size() || name.compare(0, prefix.size(), prefix) != 0) return false;
-    return std::all_of(name.begin() + prefix.size(), name.end(),
-                       [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'; });
+    // wsm-: taken before the rename (wsm-pre-update), and still restored or removed.
+    for (const std::string prefix : {"orchard-", "wsm-"}) {
+        if (name.size() <= prefix.size() || name.compare(0, prefix.size(), prefix) != 0) continue;
+        return std::all_of(name.begin() + prefix.size(), name.end(),
+                           [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'; });
+    }
+    return false;
 }
 
 bool parse_qcow2_snapshot_names(const std::string& s, std::vector<std::string>& names) {

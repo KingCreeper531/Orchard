@@ -76,7 +76,7 @@ bool inspect_macos_app_unchecked(const std::string& path, AppBundleInfo& out, st
         out.name = extract_plist_string(xml, "CFBundleDisplayName");
         if (out.name.empty()) out.name = extract_plist_string(xml, "CFBundleName");
         if (out.name.empty()) out.name = fs::path(path).stem().string();
-        if (out.id.empty()) out.id = "local.orchard." + out.name;
+        if (out.id.empty()) out.id = "local.wsm." + out.name;   // kept from before the rename: saved apps have it
 
         out.version = extract_plist_string(xml, "CFBundleShortVersionString");
         out.min_macos = extract_plist_string(xml, "LSMinimumSystemVersion");

@@ -1,0 +1,40 @@
+A write to memory whose protection was raised while the processor had it read-only lands.
+
+arm64run's write-protection hook maps the region again with its new protection, which flushes
+the TLB. The store path then reused its local copy of the old entry: still matching the address,
+still read-only, so the write went down the "ignore writes to ROM" path and vanished without a
+fault. tests/prot_change.c (a page made writable by another thread between a read and a write)
+lost every write. The entry is now read again after the hook.
+
+--- a/qemu/accel/tcg/cputlb.c
++++ b/qemu/accel/tcg/cputlb.c
+@@ -2333,17 +2333,19 @@
+         }
+ 
+         if (handled) {
+-            /* If the TLB entry is for a different page, reload and try again.  */
+-            if (!tlb_hit(env->uc, tlb_addr, addr)) {
+-                if (!victim_tlb_hit(env, mmu_idx, index, tlb_off,
+-                    addr & TARGET_PAGE_MASK)) {
+-                    tlb_fill(env_cpu(env), addr, size, MMU_DATA_STORE,
+-                             mmu_idx, retaddr);
+-                    index = tlb_index(env, mmu_idx, addr);
+-                    entry = tlb_entry(env, mmu_idx, addr);
+-                }
+-                tlb_addr = tlb_addr_write(entry) & ~TLB_INVALID_MASK;
++            /* arm64run: the hook may have mapped the memory again, writable now, which flushed
++             * this TLB; tlb_addr is the entry from before, which still matches the address and
++             * says read-only, so the write was dropped as one to ROM. Read the entry again. */
++            index = tlb_index(env, mmu_idx, addr);
++            entry = tlb_entry(env, mmu_idx, addr);
++            tlb_addr = tlb_addr_write(entry);
++            if (!tlb_hit(env->uc, tlb_addr, addr)) {
++                tlb_fill(env_cpu(env), addr, size, MMU_DATA_STORE,
++                         mmu_idx, retaddr);
++                index = tlb_index(env, mmu_idx, addr);
++                entry = tlb_entry(env, mmu_idx, addr);
+             }
++            tlb_addr = tlb_addr_write(entry) & ~TLB_INVALID_MASK;
+             uc->invalid_error = UC_ERR_OK;
+         } else {
+             uc->invalid_addr = paddr;

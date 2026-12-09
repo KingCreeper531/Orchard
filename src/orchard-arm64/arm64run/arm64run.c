@@ -15,6 +15,7 @@
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <mach/mach_vm.h>
+#include <mach-o/dyld.h>
 #include <mach-o/fat.h>
 #include <mach-o/loader.h>
 #include <pthread.h>
@@ -572,7 +573,7 @@ static bool mig_reply_here(const uint64_t *x) {
     int32_t id = (int32_t)(x[4] >> 32);
     kern_return_t answer = KERN_SUCCESS;
     if (id == 2884 && names_apple_silicon_only(x)) answer = (kern_return_t)0xe00002f0;   // kIOReturnNotFound
-    else if (id != 8000 && id != 8001) return false;
+    else if ((id != 8000 && id != 8001) || (mach_port_t)x[3] != mach_task_self()) return false;
     struct {
         mach_msg_header_t head;
         NDR_record_t ndr;
@@ -601,7 +602,10 @@ static struct msg_fixup msg_before(const uint64_t *x) {
     if ((x[1] & 3) != 3 || (x[1] & MACH64_MSG_VECTOR)) return f;
     f.id = (int32_t)(x[4] >> 32);
     f.buf = x[0];
-    if (f.id == 200) f.flavor = *(const int32_t *)(x[0] + 32);   // after the header and NDR
+    static mach_port_t host;
+    if (!host) host = mach_host_self();
+    if (f.id == 200 && (mach_port_t)x[3] == host) f.flavor = *(const int32_t *)(x[0] + 32);   // after the header and NDR
+    else f.id = 0;
     return f;
 }
 
@@ -657,12 +661,15 @@ static void cpu_free(struct cpu *c) {
 // Runs this thread's processor from pc until the thread ends (or returns to the workqueue).
 static void cpu_run(uint64_t pc) {
     cpu->done = 0;
-    uc_err e = uc_emu_start(uc, pc, 0, 0, 0);
-    if (e != UC_ERR_OK && !cpu->done) {
+    // Until an address no instruction can be at: Unicorn stops (successfully) when the program
+    // counter reaches it, and 0 is where a call through a null pointer goes.
+    uc_err e = uc_emu_start(uc, pc, UINT64_MAX, 0, 0);
+    if (!cpu->done) {   // only the thread's end stops it on purpose
         uint64_t at, lr;
         uc_reg_read(uc, UC_ARM64_REG_PC, &at);
         uc_reg_read(uc, UC_ARM64_REG_LR, &lr);
-        fprintf(stderr, "arm64run: thread %d stopped at pc %#llx (lr %#llx): %s\n", cpu->id, at, lr, uc_strerror(e));
+        fprintf(stderr, "arm64run: thread %d stopped at pc %#llx (lr %#llx): %s\n", cpu->id, at, lr,
+                e != UC_ERR_OK ? uc_strerror(e) : "stopped without ending");
         exit(134);
     }
 }
@@ -685,7 +692,11 @@ static qos_class_t pp_qos_class(uint64_t pp) {
 // bsdthread_create(func, arg, stack, pthread, flags), done as the kernel does it: the new thread
 // starts in libpthread's thread_start(pthread, kport, func, arg, stacksize, flags), on the stack
 // libpthread made for it, with its TSD base set.
-struct new_thread { uint64_t func, arg, stack, pthread, flags; semaphore_t ready; };
+struct new_thread { uint64_t func, arg, stack, pthread, flags; semaphore_t ready, go; };
+#define PTHREAD_START_SUSPENDED 0x20000000
+
+// One pair per creating thread, kept: the new thread's port is written, it may go on.
+static __thread semaphore_t thread_ready, thread_go;
 
 static void *thread_main(void *p) {
     struct new_thread t = *(struct new_thread *)p;
@@ -698,12 +709,17 @@ static void *thread_main(void *p) {
     // thread under it). The creator waits for this.
     *(uint64_t *)(t.pthread + arm64_tsd_offset + 3 * 8) = cpu->kport;
     semaphore_signal(t.ready);
+    // Started suspended (pthread_create_suspended_np): the creator suspends it before letting it
+    // go, so it runs once the program resumes it.
+    if (t.flags & PTHREAD_START_SUSPENDED)
+        while (semaphore_wait(t.go) == KERN_ABORTED) {}
     if (t.flags & 0x08000000 /*PTHREAD_START_QOSCLASS*/)
         pthread_set_qos_class_self_np(pp_qos_class(t.flags & 0x00ffffff), 0);
     TRACE("new thread: pthread %#llx, start %#llx(%#llx)\n", t.pthread, t.func, t.arg);
     // The kernel adds PTHREAD_START_TSD_BASE_SET once it has set the TSD base (set_regs does):
     // libpthread's _pthread_start crashes without it ("thread_set_tsd_base() wasn't called").
-    uint64_t x[6] = {t.pthread, cpu->kport, t.func, t.arg, 0, t.flags | 0x10000000};
+    // The kernel clears PTHREAD_START_SUSPENDED once it has done it.
+    uint64_t x[6] = {t.pthread, cpu->kport, t.func, t.arg, 0, (t.flags & ~(uint64_t)PTHREAD_START_SUSPENDED) | 0x10000000};
     set_regs(t.stack & ~15ull, x, 6, t.pthread + arm64_tsd_offset);
     cpu_run(arm64_thread_start);
     struct cpu *c = cpu;
@@ -713,11 +729,11 @@ static void *thread_main(void *p) {
 }
 
 static void bsdthread_create(const uint64_t *x) {
-    static __thread semaphore_t ready;   // one per creating thread, kept
-    if (!ready && semaphore_create(mach_task_self(), &ready, SYNC_POLICY_FIFO, 0) != KERN_SUCCESS)
+    if ((!thread_ready && semaphore_create(mach_task_self(), &thread_ready, SYNC_POLICY_FIFO, 0) != KERN_SUCCESS) ||
+        (!thread_go && semaphore_create(mach_task_self(), &thread_go, SYNC_POLICY_FIFO, 0) != KERN_SUCCESS))
         die("no semaphore for thread creation");
     struct new_thread *t = malloc(sizeof *t);
-    *t = (struct new_thread){x[0], x[1], x[2], x[3], x[4], ready};
+    *t = (struct new_thread){x[0], x[1], x[2], x[3], x[4], thread_ready, thread_go};
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
@@ -726,7 +742,11 @@ static void bsdthread_create(const uint64_t *x) {
     int err = pthread_create(&h, &attr, thread_main, t);
     pthread_attr_destroy(&attr);
     if (err) { free(t); bsd_return(err, 0, 1); return; }
-    while (semaphore_wait(ready) == KERN_ABORTED) {}   // its TSD port slot is written
+    while (semaphore_wait(thread_ready) == KERN_ABORTED) {}   // its TSD port slot is written
+    if (x[4] & PTHREAD_START_SUSPENDED) {
+        thread_suspend((thread_act_t)*(uint64_t *)(x[3] + arm64_tsd_offset + 3 * 8));
+        semaphore_signal(thread_go);
+    }
     bsd_return(x[3], 0, 0);
 }
 
@@ -941,6 +961,103 @@ static void on_siginfo(int sig) {
     }
 }
 
+// ---- processes
+
+static char self_path[1024];   // arm64run itself, to run arm64-only programs the program starts
+
+// fork, with the host library's own fork handlers (its malloc, its Mach ports), so that the child
+// can go on running arm64run. arm64run's threads but this one are gone in the child: their
+// processors, a lock one of them may hold, the creation semaphores (Mach names don't carry over).
+// The kernel's answer: x1 = 1 in the child (libSystem's __fork then returns 0), else the pid.
+static void fork_here(void) {
+    pid_t pid = fork();
+    if (pid < 0) { bsd_return((uint64_t)errno, 0, 1); return; }
+    if (pid == 0) {
+        pthread_mutex_init(&inval_lock, NULL);
+        for (int i = 0; i < 256; ++i)
+            if (all_cpus[i] != cpu) all_cpus[i] = NULL;
+        thread_ready = thread_go = 0;
+        cpu->kport = mach_thread_self();
+    }
+    bsd_return(pid ? (uint64_t)pid : 0, pid ? 0 : 1, 0);
+}
+
+// Which code a Mach-O file has: 1 arm64, 2 x86_64 (both for a universal file with both).
+static int file_archs(const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    union { struct fat_header fat; struct mach_header_64 mh; char bytes[4096]; } h;
+    ssize_t n = read(fd, &h, sizeof h);
+    close(fd);
+    if (n >= (ssize_t)sizeof h.mh && h.mh.magic == MH_MAGIC_64)
+        return h.mh.cputype == CPU_TYPE_ARM64 ? 1 : h.mh.cputype == CPU_TYPE_X86_64 ? 2 : 0;
+    if (n < (ssize_t)sizeof h.fat || OSSwapBigToHostInt32(h.fat.magic) != FAT_MAGIC) return 0;
+    uint32_t count = OSSwapBigToHostInt32(h.fat.nfat_arch);
+    const struct fat_arch *fa = (const struct fat_arch *)(&h.fat + 1);
+    int archs = 0;
+    for (uint32_t k = 0; k < count && (const char *)(fa + k + 1) <= h.bytes + n; ++k) {
+        cpu_type_t t = (cpu_type_t)OSSwapBigToHostInt32(fa[k].cputype);
+        archs |= t == CPU_TYPE_ARM64 ? 1 : t == CPU_TYPE_X86_64 ? 2 : 0;
+    }
+    return archs;
+}
+
+static bool has_arm64(const char *path) { return file_archs(path) & 1; }
+
+// What a program the arm64 program starts gets: its environment without the two variables
+// arm64run added for arm64 dyld (an Intel dyld would look for its libraries there), and, for a
+// program with only arm64 code, arm64run to run it (keeping its argv[0]). Freed with free_child.
+struct child { const char *path; char **argv, **envp; };
+
+static struct child child_of(const char *path, char **argv, char **envp) {
+    struct child c = {path, argv, envp};
+    size_t n = 0;
+    while (envp && envp[n]) ++n;
+    c.envp = malloc((n + 1) * sizeof *c.envp);
+    size_t k = 0;
+    for (size_t i = 0; i < n; ++i)
+        if (strncmp(envp[i], "DYLD_SHARED_REGION=", 19) && strncmp(envp[i], "DYLD_SHARED_CACHE_DIR=", 22))
+            c.envp[k++] = envp[i];
+    c.envp[k] = NULL;
+    if (path && file_archs(path) == 1 && self_path[0]) {
+        size_t m = 0;
+        while (argv && argv[m]) ++m;
+        c.argv = malloc((m + 5) * sizeof *c.argv);
+        c.argv[0] = self_path;
+        c.argv[1] = "--argv0";
+        c.argv[2] = m ? argv[0] : (char *)path;
+        c.argv[3] = (char *)path;
+        for (size_t i = 1; i < m; ++i) c.argv[3 + i] = argv[i];
+        c.argv[m ? m + 3 : 4] = NULL;
+        c.path = self_path;
+        TRACE("starts %s, which only has arm64 code: with arm64run\n", path);
+    }
+    return c;
+}
+
+static void free_child(struct child c, char **argv) {
+    free(c.envp);
+    if (c.argv != argv) free(c.argv);
+}
+
+static void exec_here(int64_t number, uint64_t *x) {
+    struct child c = child_of((const char *)x[0], (char **)x[1], (char **)x[2]);
+    uint64_t y[8] = {(uint64_t)c.path, (uint64_t)c.argv, (uint64_t)c.envp, x[3], 0, 0, 0, 0}, second = 0, carry = 0;
+    uint64_t result = host_syscall8(0x2000000 | (uint64_t)number, y, &second, &carry);
+    free_child(c, (char **)x[1]);   // still here: it failed
+    bsd_return(result, second, (int)carry);
+}
+
+static void spawn_here(uint64_t *x) {
+    struct child c = child_of((const char *)x[1], (char **)x[3], (char **)x[4]);
+    uint64_t y[8] = {x[0], (uint64_t)c.path, x[2], (uint64_t)c.argv, (uint64_t)c.envp, 0, 0, 0}, second = 0, carry = 0;
+    note_call(244, x);
+    uint64_t result = host_syscall8(0x2000000 | 244, y, &second, &carry);
+    cpu->busy = 0;
+    free_child(c, (char **)x[3]);
+    bsd_return(result, second, (int)carry);
+}
+
 static void on_svc(void) {
     uint64_t x[8], x16;
     for (int i = 0; i < 8; ++i) uc_reg_read(uc, xreg[i], &x[i]);
@@ -963,6 +1080,8 @@ static void on_svc(void) {
         int trap = (int)-number;
         uint64_t prot_asked = x[4];
         if (trap == 14) x[4] &= ~(uint64_t)VM_PROT_EXECUTE;   // as for mprotect below
+        uint64_t map_prot = x[5];
+        if (trap == 15) x[5] &= ~(uint64_t)VM_PROT_EXECUTE;   // mach_vm_map's protection
         struct msg_fixup fix = {0, 0, 0};
         if (trap == 47) fix = msg_before(x);
         if (trap == 47 && trace) trace_msg(x);
@@ -970,11 +1089,14 @@ static void on_svc(void) {
         result = host_syscall8(0x1000000 | (uint64_t)trap, x, &second, &carry);
         cpu->busy = 0;
         x[4] = prot_asked;
+        x[5] = map_prot;
         if (trap == 47 && result == MACH_MSG_SUCCESS) msg_after(fix);
         TRACE("mach trap %d(%#llx, %#llx, %#llx) -> %#llx\n", trap, x[0], x[1], x[2], result);
         if (result == KERN_SUCCESS) {
             if (trap == 12) invalidate(x[1], x[1] + x[2]);   // mach_vm_deallocate
             else if (trap == 14) invalidate(x[1], x[1] + x[2]);   // mach_vm_protect
+            else if (trap == 15 && (x[4] & VM_FLAGS_OVERWRITE) && x[1])   // mach_vm_map over memory
+                invalidate(*(const uint64_t *)x[1], *(const uint64_t *)x[1] + x[2]);
         }
         uc_reg_write(uc, UC_ARM64_REG_X0, &result);
         return;
@@ -1035,6 +1157,18 @@ static void on_svc(void) {
     case 368:   // workq_kernreturn
         if (workq_kernreturn(x)) return;
         break;
+    case 2:     // fork
+    case 66:    // vfork: as fork. The child of a real vfork would run on this host thread and its
+                // stack, and return through Unicorn on the parent's processor state.
+        fork_here();
+        return;
+    case 59:    // execve(path, argv, envp)
+    case 380:   // __mac_execve(path, argv, envp, label)
+        exec_here(number, x);
+        return;
+    case 244:   // posix_spawn(pid, path, args, argv, envp)
+        spawn_here(x);
+        return;
     case 274: { // sysctlbyname(name, namelen, old, oldlenp, new, newlen)
         int i = hw_index((const char *)x[0], x[1]);
         if (i >= 0) { hw_answer(i, x[2], x[3]); return; }
@@ -1107,31 +1241,20 @@ static void find_cache(char *cache, size_t size) {
     closedir(d);
 }
 
-// Whether a Mach-O file (universal or not) has arm64 code.
-static bool has_arm64(const char *path) {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return false;
-    union { struct fat_header fat; struct mach_header_64 mh; char bytes[4096]; } h;
-    ssize_t n = read(fd, &h, sizeof h);
-    close(fd);
-    if (n >= (ssize_t)sizeof h.mh && h.mh.magic == MH_MAGIC_64) return h.mh.cputype == CPU_TYPE_ARM64;
-    if (n < (ssize_t)sizeof h.fat || OSSwapBigToHostInt32(h.fat.magic) != FAT_MAGIC) return false;
-    uint32_t count = OSSwapBigToHostInt32(h.fat.nfat_arch);
-    const struct fat_arch *fa = (const struct fat_arch *)(&h.fat + 1);
-    for (uint32_t k = 0; k < count && (const char *)(fa + k + 1) <= h.bytes + n; ++k)
-        if ((cpu_type_t)OSSwapBigToHostInt32(fa[k].cputype) == CPU_TYPE_ARM64) return true;
-    return false;
-}
-
 int main(int argc, char **argv, char **envp) {
     char root[1024], cache[1024];
     // macOS's own dyld (Intel macOS ships it with an arm64e part) matches the system exactly.
     if (has_arm64("/usr/lib/dyld")) root[0] = 0;
     else snprintf(root, sizeof root, "%s/arm64/root", getenv("HOME") ? getenv("HOME") : "");
     find_cache(cache, sizeof cache);
+    uint32_t self_size = sizeof self_path;
+    char self[1024];
+    if (_NSGetExecutablePath(self, &self_size) != 0 || !realpath(self, self_path)) self_path[0] = 0;
+    const char *argv0 = NULL;
     int i = 1;
     for (; i < argc && argv[i][0] == '-'; ++i) {
         if (!strcmp(argv[i], "--trace")) trace = 1;
+        else if (!strcmp(argv[i], "--argv0") && i + 1 < argc) argv0 = argv[++i];   // what the program is called
         else if (!strcmp(argv[i], "--root") && i + 1 < argc) snprintf(root, sizeof root, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--cache") && i + 1 < argc) snprintf(cache, sizeof cache, "%s", argv[++i]);
         else usage();
@@ -1139,6 +1262,7 @@ int main(int argc, char **argv, char **envp) {
     if (i >= argc) usage();
     char exe[1024];
     if (!realpath(argv[i], exe)) die("can't find the program");
+    if (argv0) argv[i] = (char *)argv0;
 
     pthread_key_create(&cpu_key, cpu_destroy);
     signal(SIGINFO, on_siginfo);

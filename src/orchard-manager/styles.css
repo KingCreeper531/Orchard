@@ -154,6 +154,7 @@ body.app { display: grid; grid-template-columns: 220px 1fr; }
 .sb-item svg { width: 17px; height: 17px; color: var(--accent); flex: none; }
 .sb-item:hover { background: var(--hover); }
 .sb-item.on { background: var(--select); }
+.sb-item.sb-sub { padding-left: 26px; }   /* belongs to the item above: Xcode, iOS Simulator */
 .sb-status { margin-top: auto; }
 
 /* runtime status, at the foot of the sidebar */
@@ -446,7 +447,7 @@ body.dropping .drop { opacity: 1; }
   .sidebar { padding: 12px 6px; }
   .sb-brand b, .sb-section, .sb-item span, .pill #status-text, .pill .link { display: none; }
   .sb-brand { justify-content: center; padding: 2px 0 10px; }
-  .sb-item { justify-content: center; padding: 0; }
+  .sb-item, .sb-item.sb-sub { justify-content: center; padding: 0; }
   .pill { justify-content: center; }
   .search { width: 130px; }
 }

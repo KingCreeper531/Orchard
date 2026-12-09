@@ -120,7 +120,7 @@ std::string pick_macos_file_dialog() {
         OPENFILENAMEW ofn{};
         ofn.lStructSize = sizeof(ofn);
         ofn.hwndOwner = owner;
-        ofn.lpstrFilter = L"macOS Apps & Installers (*.dmg;*.pkg;*.zip;*.gz;*.tgz;*.mpkg)\0*.dmg;*.pkg;*.zip;*.gz;*.tgz;*.mpkg\0All Files (*.*)\0*.*\0";
+        ofn.lpstrFilter = L"macOS Apps & Installers (*.dmg;*.pkg;*.zip;*.xip;*.gz;*.tgz;*.mpkg)\0*.dmg;*.pkg;*.zip;*.xip;*.gz;*.tgz;*.mpkg\0All Files (*.*)\0*.*\0";
         ofn.lpstrFile = file_buf;
         ofn.nMaxFile = MAX_PATH * 4;
         ofn.lpstrTitle = L"Select a macOS Application (.dmg, .pkg, .zip)";
@@ -2098,6 +2098,11 @@ int main() {
                         int cpus = 4; uint64_t mib = 5120;
                         runtime.resources(cpus, mib);
                         if (mib < 8192) hint = ",\"hint\":\"Xcode works best with at least 8 GB of memory for macOS. You can change this in Settings > Resources.\"";
+                    } else if (info.id == "com.apple.iphonesimulator") {
+                        // README: the Simulator wants 8 GB and preferably 6 or more cores for macOS.
+                        int cpus = 4; uint64_t mib = 5120;
+                        runtime.resources(cpus, mib);
+                        if (mib < 8192 || cpus < 6) hint = ",\"hint\":\"The iOS Simulator works best with at least 8 GB of memory and 6 cores for macOS. You can change this in Settings > Resources.\"";
                     }
                     resp = http_response(200, "OK",
                                          std::string("{\"ok\":true") + hint + ",\"dispatched\":" + (sent ? "true" : "false") +

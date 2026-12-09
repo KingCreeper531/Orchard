@@ -274,6 +274,26 @@ $("search").addEventListener("keydown", (e) => { if (e.key === "Escape") { $("se
 $("nav-system").onclick = () => $("system-apps").showModal();
 $("nav-apps").onclick = () => { $("search").value = ""; applySearch(); $("shelf").scrollTo({ top: 0 }); };
 
+// Sidebar shortcuts: Xcode (under Applications) and the iOS Simulator (under Mac Desktop).
+const XCODE_ID = "com.apple.dt.Xcode", SIMULATOR_ID = "com.apple.iphonesimulator";
+const libraryApp = (id) => state.apps.find((a) => a.id === id);
+$("nav-xcode").onclick = () => {
+  const xcode = libraryApp(XCODE_ID);
+  if (xcode) { openApp(xcode); return; }
+  if (confirm("Xcode isn't in Orchard yet.\n\nDownload Xcode from developer.apple.com/download/applications (it's a .xip file; " +
+              "a free Apple Account is enough), then choose it in the next window. Unpacking it inside macOS takes a while.\n\n" +
+              "Choose the Xcode .xip now?")) addApp();
+};
+$("nav-simulator").onclick = () => {
+  const sim = libraryApp(SIMULATOR_ID);
+  if (sim) { openApp(sim); return; }
+  const xcode = libraryApp(XCODE_ID);
+  if (!xcode) { toast("The iOS Simulator comes with Xcode. Add Xcode first: Xcode, under Applications."); return; }
+  // It lives inside Xcode: added to the library from there, then opened.
+  const base = /^\/Applications\/[^/]+\.app$/.test(xcode.bundle_path || "") ? xcode.bundle_path : "/Applications/Xcode.app";
+  addBuiltin({ id: SIMULATOR_ID, name: "iOS Simulator", path: `${base}/Contents/Developer/Applications/Simulator.app` });
+};
+
 function renderSystemApps(shelf) {
   let folder = shelf.querySelector(".system-folder");
   if (!folder) {

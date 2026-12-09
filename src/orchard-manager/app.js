@@ -550,7 +550,7 @@ function setSettings(open) {
   $("settings").setAttribute("aria-hidden", String(!open));
   $("scrim").hidden = !open;
   requestAnimationFrame(() => $("scrim").classList.toggle("show", open));
-  if (open) { $("close-settings").focus(); refreshAutoStart(); refreshUsbDevices(); refreshResources(); refreshUpdate(); refreshIdleShutdown(); refreshKeepWarm(); refreshGraphics(); refreshRestorePoint(); refreshUiScale(); refreshShare(); }
+  if (open) { $("close-settings").focus(); refreshAutoStart(); refreshUsbDevices(); refreshResources(); refreshUpdate(); refreshIdleShutdown(); refreshKeepWarm(); refreshWindowsPrograms(); refreshGraphics(); refreshRestorePoint(); refreshUiScale(); refreshShare(); }
   else {
     $("runtime-password").value = ""; $("runtime-password").type = "password";
     $("show-runtime-password").textContent = "Show";
@@ -801,6 +801,42 @@ async function saveKeepWarm() {
   refreshKeepWarm();
 }
 KEEP_WARM_IDS.forEach((selId) => { $(selId).onchange = saveKeepWarm; });
+
+// Settings > Windows programs: Wine inside macOS, set up by orchard-wine-setup.sh.
+let winprogTimer = null;
+async function refreshWindowsPrograms() {
+  let r;
+  try { r = await api("/api/settings/windows-programs"); } catch { return; }
+  const b = $("winprog-button"), note = $("winprog-note");
+  if (!note.dataset.base) note.dataset.base = note.textContent;
+  clearTimeout(winprogTimer);
+  b.disabled = false;
+  if (r.state === "working") {
+    b.disabled = true;
+    b.textContent = "Working…";
+    note.textContent = (r.stage || "Working") + "…";
+    winprogTimer = setTimeout(refreshWindowsPrograms, 2000);
+    return;
+  }
+  b.disabled = !r.macos;
+  b.textContent = r.installed ? "Remove" : "Set up";
+  b.dataset.action = r.installed ? "remove" : "install";
+  let text = note.dataset.base;
+  if (!r.macos) text += " Start macOS to set it up.";
+  else if (r.installed) text = `Set up (${r.installed}). Open a Windows program from Finder, or open “Windows Programs” in Applications for the ones you installed.`;
+  if (r.state === "failed" && r.error) text += ` Last attempt failed: ${r.error}`;
+  note.textContent = text;
+}
+$("winprog-button").onclick = async () => {
+  const b = $("winprog-button"), action = b.dataset.action || "install";
+  if (action === "remove" && !confirm("Remove Windows programs from macOS? Programs you installed stay in their C: drive, for next time.")) return;
+  b.disabled = true;
+  try {
+    const r = await api("/api/settings/windows-programs", { method: "POST", body: action });
+    if (!r.ok) toast(r.error || "Couldn't start it.", "bad");
+  } catch { toast("Couldn't start it.", "bad"); }
+  refreshWindowsPrograms();
+};
 
 // A setting that applies at macOS's next start: restart now, or leave it for later.
 async function offerRestart(what) {

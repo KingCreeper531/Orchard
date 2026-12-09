@@ -50,6 +50,28 @@ history lists each change and why. In short:
   it (at most 60 s after the hidden start). Xcode can't be chosen: its first start asks for a
   password. macOS's running state can't be saved to disk (WHPX and the Metal device block
   migration), so this and the pause are the fast paths.
+- **Windows programs in macOS.** Settings > Windows programs runs
+  `orchard-guest/agent/orchard-wine-setup.sh` inside macOS. It installs Wine (Gcenx's
+  wine-stable 11.0_1, the build Homebrew pins) and DXVK-macOS 1.10.3, both checked against pinned
+  SHA-256s, as two apps:
+  - "Windows Programs": Finder's default for .exe, .msi, .bat and .cmd; opened by itself, it
+    lists the programs you've installed.
+  - "Open on Windows": sends a program to Windows instead.
+
+  Direct3D draws on the PC's graphics card through the virtual GPU, using MoltenVK on Orchard's
+  Metal device. Direct3D 9 goes through Wine's Vulkan renderer, 10/11 through DXVK at feature
+  level 11_0. The test programs in `src/orchard-wine/tests` check both on the RTX 3060 Ti.
+
+  Kernel anti-cheat (EasyAntiCheat, BattlEye, Vanguard and others) can't run under Wine, and
+  Orchard doesn't try to get around it. When "Windows Programs" finds one beside a game, it offers
+  "Open on Windows" instead. A request reaches Windows only as a reporter line
+  (`WINX <id> <size> <name>`), which is checked before anything happens:
+  - the name must be a plain .exe/.msi name;
+  - the file is fetched only from the handoff folder, by id;
+  - the size must match;
+  - Windows asks before running it (No is the default);
+  - the copy in `%LOCALAPPDATA%\Orchard\From macOS` is marked as downloaded from the internet, so
+    SmartScreen still applies (`windows_handoff.hpp`).
 - **Lighter defaults on small PCs.** New setups on PCs with 10 GB or less turn on "Free memory
   when idle", and with software Metal "Leave room for Windows".
 - **Beta updates.** Settings > Updates > Beta versions offers pre-releases too (the highest signed

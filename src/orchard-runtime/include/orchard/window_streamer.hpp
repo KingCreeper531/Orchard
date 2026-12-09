@@ -71,7 +71,7 @@ public:
               bool counts_as_activity = true);
     // Copies a file into / out of the runtime user's home (remote paths relative to $HOME).
     bool copy_to_guest(const std::string& local, const std::string& remote_rel) const;
-    bool copy_from_guest(const std::string& remote, const std::string& local) const;
+    bool copy_from_guest(const std::string& remote, const std::string& local, uint32_t timeout_ms = 120000) const;
     // Shared clipboard (text). on_guest_clipboard is called when a Mac app copies text;
     // set_guest_clipboard puts Windows' clipboard text on the Mac pasteboard.
     void set_on_guest_clipboard(std::function<void(const std::string&)> f) { on_guest_clipboard_ = std::move(f); }

@@ -21,6 +21,7 @@
 #include "orchard/update_snapshot.hpp"
 #include "orchard/window_streamer.hpp"
 #include "orchard/notification_bridge.hpp"
+#include "orchard/windows_handoff.hpp"
 #include "orchard/app_installer.hpp"
 #include "orchard/diagnostic_output.hpp"
 #include "orchard/reims_registry.hpp"
@@ -749,6 +750,77 @@ int main() {
         // On the bridge's own thread, which notifications.stop() (and its destructor, which
         // runs before streamer's) waits for: no launch outlives the streamer.
         [&](const std::string& bundle) { std::string e; streamer.launch_app(bundle, e); });
+
+    // "Open on Windows" (windows_handoff.hpp): a Windows program sent from macOS runs here after
+    // the user says yes. Declared after the streamer, so it stops (its worker joined) first.
+    orchard::runtime::WindowsHandoff handoff(orchard::runtime::WindowsHandoff::default_dir(), {
+        [&](const std::string& id, const std::wstring& local) {
+            // An installer of several GB over the local link: allow it 30 minutes.
+            return streamer.copy_from_guest("Library/Caches/Orchard/handoff/" + id + ".bin",
+                                            std::filesystem::path(local).string(), 30 * 60 * 1000);
+        },
+        [&](const std::string& id) {
+            streamer.quick("rm -f ~/Library/Caches/Orchard/handoff/" + id + ".bin ~/Library/Caches/Orchard/handoff/" + id + ".name");
+        },
+        [](const orchard::runtime::HandoffRequest& r) {
+            const std::wstring q = orchard::runtime::handoff_question(r);
+            return MessageBoxW(nullptr, q.c_str(), L"Orchard — Open on Windows",
+                               MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST) == IDYES;
+        },
+        [](const std::wstring& path) {
+            const std::wstring folder = std::filesystem::path(path).parent_path().wstring();
+            SHELLEXECUTEINFOW sei{sizeof(sei)};
+            sei.fMask = SEE_MASK_NOASYNC;
+            sei.lpFile = path.c_str();
+            sei.lpDirectory = folder.c_str();
+            sei.nShow = SW_SHOWNORMAL;
+            return ShellExecuteExW(&sei) != FALSE;
+        },
+        [&](const std::string& line) {
+            std::ofstream(orchard_root + "\\logs\\window-stream.log", std::ios::app) << line << "\n";
+        }});
+    handoff.attach(streamer);
+
+    // Settings > Windows programs: orchard-wine-setup.sh run inside macOS (download, check, install).
+    // One run at a time, on its own thread; joined before the streamer goes.
+    struct WineSetup {
+        std::mutex mu;
+        std::string state = "idle", stage, error;   // idle | working | done | failed
+        std::thread th;
+        ~WineSetup() { if (th.joinable()) th.join(); }
+    } wine_setup;
+    auto wine_setup_start = [&](bool remove) {
+        std::lock_guard<std::mutex> lk(wine_setup.mu);
+        if (wine_setup.state == "working") return false;
+        if (wine_setup.th.joinable()) wine_setup.th.join();
+        wine_setup.state = "working";
+        wine_setup.stage = remove ? "Removing" : "Starting";
+        wine_setup.error.clear();
+        wine_setup.th = std::thread([&, remove] {
+            std::string last_error;
+            bool ok = streamer.copy_to_guest(orchard_root + "\\src\\orchard-guest\\agent\\orchard-wine-setup.sh",
+                                             "Library/Caches/Orchard/orchard-wine-setup.sh");
+            std::string out;
+            if (ok) {
+                // A ~250 MB download on a slow line, then unpacking: allow 40 minutes.
+                const int rc = streamer.guest_exec(std::string("zsh ~/Library/Caches/Orchard/orchard-wine-setup.sh") + (remove ? " --remove" : ""),
+                    &out, 40 * 60 * 1000, [&](const std::string& line) {
+                        std::lock_guard<std::mutex> lk2(wine_setup.mu);
+                        if (line.rfind("STAGE ", 0) == 0) wine_setup.stage = line.substr(6, 200);
+                        else if (line.rfind("ERROR ", 0) == 0) last_error = line.substr(6, 300);
+                    });
+                ok = rc == 0 && out.find("OK ") != std::string::npos;
+            } else {
+                last_error = "Couldn't copy the setup script into macOS.";
+            }
+            std::lock_guard<std::mutex> lk2(wine_setup.mu);
+            wine_setup.state = ok ? "done" : "failed";
+            wine_setup.error = ok ? std::string() : (last_error.empty() ? std::string("The setup in macOS failed.") : last_error);
+            std::ofstream(orchard_root + "\\logs\\window-stream.log", std::ios::app)
+                << "Windows programs: " << (remove ? "remove " : "setup ") << (ok ? "done" : "failed: " + wine_setup.error) << "\n";
+        });
+        return true;
+    };
 
     // (The old in-guest agent bridge isn't started: windows, input and launching go through the
     // streamer, and nothing listens on the agent port, so it only spun reconnecting.)
@@ -1651,6 +1723,31 @@ int main() {
                 resp = ok ? http_response(200, "OK", "{\"ok\":true,\"apps\":" + orchard::runtime::keep_warm_json(ids) + "}")
                           : rejected ? http_response(400, "Bad Request", "{\"ok\":false,\"error\":\"Choose up to 3 Mac apps from your library.\"}")
                                      : http_response(500, "Internal Server Error", "{\"ok\":false,\"error\":\"Couldn't save the setting.\"}");
+            } else if (method == "GET" && path == "/api/settings/windows-programs") {
+                // What's installed in macOS (the app's OrchardWineVersion), and any setup running.
+                std::string installed, state, stage, error;
+                {
+                    std::lock_guard<std::mutex> lk(wine_setup.mu);
+                    state = wine_setup.state; stage = wine_setup.stage; error = wine_setup.error;
+                }
+                const bool up = streamer.watching();
+                if (up && state != "working") {
+                    std::string v;
+                    if (streamer.quick("defaults read '/Applications/Windows Programs.app/Contents/Info' OrchardWineVersion 2>/dev/null", &v, 5000, false) == 0) {
+                        while (!v.empty() && std::isspace(static_cast<unsigned char>(v.back()))) v.pop_back();
+                        installed = v.substr(0, 100);
+                    }
+                }
+                resp = http_response(200, "OK", std::string("{\"macos\":") + (up ? "true" : "false") +
+                    ",\"installed\":\"" + json_escape_str(installed) + "\",\"state\":\"" + state +
+                    "\",\"stage\":\"" + json_escape_str(stage) + "\",\"error\":\"" + json_escape_str(error) + "\"}");
+            } else if (method == "POST" && path == "/api/settings/windows-programs") {
+                // Body: "install" (or update) / "remove". macOS must be running.
+                const std::string action = extract_http_body(req);
+                if (action != "install" && action != "remove") resp = http_response(400, "Bad Request", "{\"ok\":false}");
+                else if (!streamer.watching()) resp = http_response(409, "Conflict", "{\"ok\":false,\"error\":\"Start macOS first.\"}");
+                else if (!wine_setup_start(action == "remove")) resp = http_response(409, "Conflict", "{\"ok\":false,\"error\":\"Already working on it.\"}");
+                else resp = http_response(200, "OK", "{\"ok\":true}");
             } else if (method == "GET" && path == "/api/settings/graphics") {
                 // Settings > Graphics: the choice, what vm.toml has macOS on now, and what this PC can do.
                 const auto gpu = orchard::core::probe_primary_gpu();

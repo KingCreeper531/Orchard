@@ -78,6 +78,11 @@ add_executable(orchard_notification_tests orchard_notification_tests.cpp)
 target_link_libraries(orchard_notification_tests PRIVATE orchard-appman)
 add_test(NAME orchard_notification_tests COMMAND orchard_notification_tests)
 
+# "Open on Windows": request lines from macOS validated, the worker with fake hooks, the internet mark.
+add_executable(orchard_windows_handoff_tests orchard_windows_handoff_tests.cpp)
+target_link_libraries(orchard_windows_handoff_tests PRIVATE orchard-appman)
+add_test(NAME orchard_windows_handoff_tests COMMAND orchard_windows_handoff_tests)
+
 # Covered windows (experimental): image lines from macOS validated, decoded and composited;
 # the reporter extension parsed and run under node against stubs of the ObjC bridge.
 add_executable(orchard_covered_windows_tests orchard_covered_windows_tests.cpp)

@@ -13,6 +13,7 @@ add_library(orchard-appman STATIC
     src/runtime_host.cpp
     src/window_streamer.cpp
     src/window_streamer_drag_out.cpp
+    src/windows_handoff.cpp
     src/setup_assistant.cpp
     src/runtime_storage.cpp
     src/app_installer.cpp

@@ -377,8 +377,8 @@ bool WindowStreamer::copy_to_guest(const std::string& local, const std::string& 
     return scp(local, guest_ssh_target(root_) + ":" + remote_rel, 120 * 60 * 1000) == 0;   // a 12 GB Xcode archive on a slow disk
 }
 
-bool WindowStreamer::copy_from_guest(const std::string& remote, const std::string& local) const {
-    return scp(guest_ssh_target(root_) + ":" + remote, local, 120000) == 0;
+bool WindowStreamer::copy_from_guest(const std::string& remote, const std::string& local, uint32_t timeout_ms) const {
+    return scp(guest_ssh_target(root_) + ":" + remote, local, timeout_ms) == 0;
 }
 
 void WindowStreamer::kick() {

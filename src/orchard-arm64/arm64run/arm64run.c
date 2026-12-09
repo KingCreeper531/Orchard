@@ -9,13 +9,16 @@
 // libraries from an arm64e shared cache (mapped privately: the kernel's shared region is the Intel
 // one). Memory the kernel gives the program (mmap, vm_allocate, messages) is mapped into the
 // emulated processor the first time the program touches it.
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <mach/mach_vm.h>
 #include <mach-o/fat.h>
 #include <mach-o/loader.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -62,9 +65,14 @@ struct cpu {
     uint64_t wq_self, wq_stacklow;// workqueue: the arm64 pthread and stack of this host thread
     int wq_used;                  // it ran before: the next start is a reuse
     mach_port_t kport;            // the thread's port, as the kernel gives it to libpthread
+    // What it is doing, for the SIGINFO report: the call it is in (number as in x16), if busy.
+    volatile int busy;
+    int64_t call;
+    uint64_t call_args[4], call_pc, call_lr, call_fp;
 };
 
 static __thread struct cpu *cpu;  // the processor of the calling host thread
+static struct cpu *volatile all_cpus[256];   // by id % 256, for the SIGINFO report
 #define uc (cpu->engine)
 static int next_cpu_id;
 #define TRACE(...) do { if (trace) { fprintf(stderr, "[arm64run %d] ", cpu ? cpu->id : -1); fprintf(stderr, __VA_ARGS__); } } while (0)
@@ -144,15 +152,22 @@ static void catch_up(void) {
     pthread_mutex_unlock(&inval_lock);
 }
 
+// Queues [s, e) for the other processors to forget. Returns the count with it.
+static uint64_t queue_invalidation(uint64_t s, uint64_t e) {
+    pthread_mutex_lock(&inval_lock);
+    inval[ninval % NINVAL] = (struct range){page_down(s), page_up(e)};
+    uint64_t n = ninval + 1;
+    __atomic_store_n(&ninval, n, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&inval_lock);
+    return n;
+}
+
 // The program unmapped [s, e) or changed its protection: no processor may keep its old view.
 static void invalidate(uint64_t s, uint64_t e) {
     catch_up();
     forget(s, e);
-    pthread_mutex_lock(&inval_lock);
-    inval[ninval % NINVAL] = (struct range){page_down(s), page_up(e)};
-    __atomic_store_n(&ninval, ninval + 1, __ATOMIC_RELEASE);
-    cpu->inval_seen = ninval;
-    pthread_mutex_unlock(&inval_lock);
+    uint64_t n = queue_invalidation(s, e);
+    if (cpu->inval_seen == n - 1) cpu->inval_seen = n;   // else others queued too: catch up later
 }
 
 // Host memory at exactly addr (it has to be free).
@@ -332,7 +347,17 @@ static void make_commpage(void) {
         memcpy(p + 0x038, &mem, 8);
         uint32_t family = 0x1b588bb3;   // CPUFAMILY_ARM_FIRESTORM_ICESTORM (M1)
         memcpy(p + 0x080, &family, 4);
-        p[0x090] = 1;    // mach_absolute_time() reads the counter register
+        // mach_absolute_time() reads the counter register, which is the host's mach_absolute_time()
+        // (patches/unicorn-host-clock.patch): no offset. mach_continuous_time() adds the time
+        // slept so far, as the host had it at the start (the kernel would keep it current).
+        p[0x090] = 1;
+        uint64_t slept = mach_continuous_time() - mach_absolute_time();
+        memcpy(p + 0x098, &slept, 8);
+        struct timeval boot = {0, 0};
+        len = sizeof boot;
+        sysctlbyname("kern.boottime", &boot, &len, NULL, 0);
+        uint64_t boot_usec = (uint64_t)boot.tv_sec * 1000000 + (uint64_t)boot.tv_usec;
+        memcpy(p + 0x0A0, &boot_usec, 8);
         p[0x0C8] = 0;    // no approximate time
         map_missing(base, base + 0x4000, UC_PROT_READ);
     }
@@ -526,13 +551,28 @@ static bool sysctl_here(const uint64_t *x) {
 
 // mach_msg2_trap(data, options, bits|send_size<<32, remote|local<<32, voucher|id<<32, ...): some
 // requests to the kernel are about arm64 features the Intel kernel lacks; they're answered here.
-//   8000 task_restartable_ranges_register, 8001 task_restartable_ranges_synchronize: the ranges
+// - 8000 task_restartable_ranges_register, 8001 task_restartable_ranges_synchronize: the ranges
 //   (objc_msgSend's cache lookup) only matter when a thread is interrupted inside one, which is
 //   up to arm64run's own thread switching.
+// - IOKit's io_service_add_notification (2884) for a service only Apple silicon has: refused
+//   (kIOReturnNotFound) here. Registered, it would never fire on an Intel Mac, and a library
+//   that waits for it (MobileGestalt, for the machine's colour) would wait for good.
+static const char *const apple_silicon_only[] = {"AppleDiagnosticDataAccess", NULL};
+
+static bool names_apple_silicon_only(const uint64_t *x) {
+    uint32_t size = (uint32_t)(x[2] >> 32);
+    const char *m = (const char *)x[0];
+    for (int k = 0; apple_silicon_only[k]; ++k)
+        if (memmem(m, size, apple_silicon_only[k], strlen(apple_silicon_only[k]))) return true;
+    return false;
+}
+
 static bool mig_reply_here(const uint64_t *x) {
     if ((x[1] & 3) != 3 || (x[1] & MACH64_MSG_VECTOR)) return false;   // a request with a reply, in one buffer
     int32_t id = (int32_t)(x[4] >> 32);
-    if (id != 8000 && id != 8001) return false;
+    kern_return_t answer = KERN_SUCCESS;
+    if (id == 2884 && names_apple_silicon_only(x)) answer = (kern_return_t)0xe00002f0;   // kIOReturnNotFound
+    else if (id != 8000 && id != 8001) return false;
     struct {
         mach_msg_header_t head;
         NDR_record_t ndr;
@@ -545,8 +585,8 @@ static bool mig_reply_here(const uint64_t *x) {
     reply->head.msgh_local_port = reply_port;
     reply->head.msgh_id = id + 100;
     reply->ndr = NDR_record;
-    reply->ret = KERN_SUCCESS;
-    TRACE("mach message %d answered here\n", id);
+    reply->ret = answer;
+    TRACE("mach message %d answered here (%#x)\n", id, (unsigned)answer);
     uint64_t ok = MACH_MSG_SUCCESS;
     uc_reg_write(uc, UC_ARM64_REG_X0, &ok);
     return true;
@@ -591,15 +631,24 @@ static struct cpu *cpu_new(void) {
     uc_err e = uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &c->engine);
     if (e != UC_ERR_OK) die_uc("starting an ARM processor", e);
     uc_ctl_set_cpu_model(c->engine, UC_CPU_ARM64_MAX);
+    // Top byte ignored in data addresses, as xnu sets it for user programs (TCR_EL1.TBI0, and
+    // TBID0: not for instruction addresses). macOS's libraries keep tags there.
+    uc_arm64_cp_reg tcr = {.crn = 2, .crm = 0, .op0 = 3, .op1 = 0, .op2 = 2};
+    uc_reg_read(c->engine, UC_ARM64_REG_CP_REG, &tcr);
+    tcr.val |= 1ull << 37 | 1ull << 51;
+    e = uc_reg_write(c->engine, UC_ARM64_REG_CP_REG, &tcr);
+    if (e != UC_ERR_OK) die_uc("setting the processor's address tags", e);
     uc_hook h;
     uc_hook_add(c->engine, &h, UC_HOOK_INTR, hook_intr, NULL, 1, 0);
     uc_hook_add(c->engine, &h, UC_HOOK_MEM_UNMAPPED, hook_unmapped, NULL, 1, 0);
     uc_hook_add(c->engine, &h, UC_HOOK_MEM_PROT, hook_prot, NULL, 1, 0);
     c->inval_seen = __atomic_load_n(&ninval, __ATOMIC_ACQUIRE);   // it has nothing mapped yet
+    all_cpus[c->id % 256] = c;
     return c;
 }
 
 static void cpu_free(struct cpu *c) {
+    if (all_cpus[c->id % 256] == c) all_cpus[c->id % 256] = NULL;
     uc_close(c->engine);
     free(c->mapped);
     free(c);
@@ -691,7 +740,19 @@ static void bsdthread_terminate(const uint64_t *x) {
     }
     if (x[2]) mach_port_deallocate(mach_task_self(), (mach_port_t)x[2]);
     if (x[3]) semaphore_signal((semaphore_t)x[3]);
-    cpu->kport = MACH_PORT_NULL;
+    if (cpu->wq_self) {
+        // A workqueue thread that exits (libpthread narrowing the pool): its stack and pthread were
+        // freed above, but its host thread goes back to the host pool and may be handed work
+        // again. Then it starts over as a new thread: new memory (cpu_destroy mustn't free this
+        // again either), no reuse flag, its port asked for anew.
+        cpu->wq_self = cpu->wq_stacklow = 0;
+        cpu->wq_used = 0;
+        cpu->ret_events = 0;
+        cpu->ret_nevents = 0;
+        cpu->kport = mach_thread_self();
+    } else {
+        cpu->kport = MACH_PORT_NULL;
+    }
     cpu->done = 1;
     uc_emu_stop(uc);
 }
@@ -720,8 +781,11 @@ extern int _pthread_workqueue_init_with_workloop(wq_func_t, wq_kevent_func_t, wq
 
 static void cpu_destroy(void *p) {   // a workqueue thread ended
     struct cpu *c = p;
-    if (c->wq_self)
-        mach_vm_deallocate(mach_task_self(), c->wq_stacklow - PAGE * 4, PAGE * 4 + (512 << 10) + page_up(arm64_pthread_size));
+    if (c->wq_self) {
+        uint64_t s = c->wq_stacklow - PAGE * 4, size = PAGE * 4 + (512 << 10) + page_up(arm64_pthread_size);
+        mach_vm_deallocate(mach_task_self(), s, size);
+        queue_invalidation(s, s + size);   // other processors may have its pages mapped
+    }
     if (c->kport) mach_port_deallocate(mach_task_self(), c->kport);
     cpu_free(c);
 }
@@ -759,7 +823,7 @@ static void wq_enter(uint32_t kind, void **events, int *nevents) {
     uint64_t x[6] = {cpu->wq_self, cpu->kport, cpu->wq_stacklow, ev, flags, (uint64_t)nev};
     set_regs((cpu->wq_self - 64) & ~15ull, x, 6, cpu->wq_self + arm64_tsd_offset);
     cpu_run(arm64_wqthread);
-    cpu->wq_used = 1;
+    cpu->wq_used = cpu->wq_self != 0;   // not after the thread exited (bsdthread_terminate)
     if (events) { *events = (void *)cpu->ret_events; *nevents = cpu->ret_nevents; }
 }
 
@@ -801,6 +865,82 @@ static void workq_open(void) {
     bsd_return(workq_err, 0, workq_err != 0);
 }
 
+// --trace: a message being sent (mach_msg2, not vector): its id, ports and the text in it.
+static void trace_msg(const uint64_t *x) {
+    if (!(x[1] & 1) || (x[1] & MACH64_MSG_VECTOR) || !x[0]) return;
+    uint32_t size = (uint32_t)(x[2] >> 32);
+    if (size > 65536) size = 65536;
+    const unsigned char *m = (const unsigned char *)x[0];
+    char text[400];
+    size_t t = 0;
+    for (uint32_t i = 24, run = 0; i < size && t < sizeof text - 2; ++i) {
+        bool printable = m[i] >= 0x20 && m[i] < 0x7f;
+        if (printable) ++run;
+        if (!printable || i == size - 1) {
+            if (run >= 5) {
+                uint32_t start = i - run + (printable ? 1 : 0);
+                for (uint32_t k = start; k < start + run && t < sizeof text - 2; ++k) text[t++] = (char)m[k];
+                text[t++] = '|';
+            }
+            run = 0;
+        }
+    }
+    text[t] = 0;
+    TRACE("msg id %d to port %#x, %u bytes: %s\n", (int)(x[4] >> 32), (unsigned)x[3], size, text);
+}
+
+// The call this thread is about to wait in, for the SIGINFO report.
+static void note_call(int64_t number, const uint64_t *x) {
+    cpu->call = number;
+    memcpy(cpu->call_args, x, sizeof cpu->call_args);
+    uc_reg_read(uc, UC_ARM64_REG_PC, &cpu->call_pc);
+    uc_reg_read(uc, UC_ARM64_REG_LR, &cpu->call_lr);
+    uc_reg_read(uc, UC_ARM64_REG_FP, &cpu->call_fp);
+    cpu->busy = 1;
+}
+
+// SIGINFO (Ctrl-T, or kill -INFO): what every arm64 thread is doing, to see where a program waits.
+static void on_siginfo(int sig) {
+    (void)sig;
+    char line[256];
+    for (int i = 0; i < 256; ++i) {
+        struct cpu *c = all_cpus[i];
+        if (!c) continue;
+        int n;
+        if (c->busy)
+            n = snprintf(line, sizeof line, "arm64run: thread %d in %s %lld(%#llx, %#llx, %#llx, %#llx) from pc %#llx, lr %#llx\n",
+                         c->id, c->call < 0 ? "mach trap" : "syscall", c->call < 0 ? -c->call : c->call,
+                         c->call_args[0], c->call_args[1], c->call_args[2], c->call_args[3], c->call_pc, c->call_lr);
+        else {
+            // Where it last left translated code (the program counter isn't kept up to date while
+            // it runs from block to chained block): a rough place, enough to find a loop.
+            uint64_t pc = 0, lr = 0;
+            if (!c->done) {
+                uc_reg_read(c->engine, UC_ARM64_REG_PC, &pc);
+                uc_reg_read(c->engine, UC_ARM64_REG_LR, &lr);
+            }
+            n = snprintf(line, sizeof line, "arm64run: thread %d %s, near pc %#llx, lr %#llx\n", c->id,
+                         c->done ? "ended" : "running arm64 code", pc, lr & 0x7fffffffffffull);
+        }
+        if (n > 0) write(2, line, (size_t)n < sizeof line ? (size_t)n : sizeof line - 1);
+        if (!c->busy) continue;
+        // Its callers, along the frame pointer chain (each frame: the caller's fp, then lr),
+        // pointer signatures dropped. Only a chain that climbs the stack is followed.
+        n = snprintf(line, sizeof line, "  called from");
+        uint64_t fp = c->call_fp;
+        for (int depth = 0; depth < 16 && fp && !(fp & 15) && n < (int)sizeof line - 24; ++depth) {
+            const uint64_t *frame = (const uint64_t *)fp;
+            uint64_t next = frame[0], ret = frame[1] & 0x7fffffffffffull;
+            if (!ret) break;
+            n += snprintf(line + n, sizeof line - (size_t)n, " %#llx", ret);
+            if (next <= fp || next - fp > (1u << 24)) break;
+            fp = next;
+        }
+        if (n < (int)sizeof line - 1) line[n++] = '\n';
+        write(2, line, (size_t)n);
+    }
+}
+
 static void on_svc(void) {
     uint64_t x[8], x16;
     for (int i = 0; i < 8; ++i) uc_reg_read(uc, xreg[i], &x[i]);
@@ -825,7 +965,10 @@ static void on_svc(void) {
         if (trap == 14) x[4] &= ~(uint64_t)VM_PROT_EXECUTE;   // as for mprotect below
         struct msg_fixup fix = {0, 0, 0};
         if (trap == 47) fix = msg_before(x);
+        if (trap == 47 && trace) trace_msg(x);
+        note_call(number, x);
         result = host_syscall8(0x1000000 | (uint64_t)trap, x, &second, &carry);
+        cpu->busy = 0;
         x[4] = prot_asked;
         if (trap == 47 && result == MACH_MSG_SUCCESS) msg_after(fix);
         TRACE("mach trap %d(%#llx, %#llx, %#llx) -> %#llx\n", trap, x[0], x[1], x[2], result);
@@ -901,7 +1044,9 @@ static void on_svc(void) {
     // The host never runs the program's memory, only the emulated processor does: ask the kernel
     // for memory without execute permission (it would check Intel code signatures for it).
     if (number == 74 || number == 197) x[2] &= ~(uint64_t)PROT_EXEC;
+    note_call(number, x);
     result = host_syscall8(0x2000000 | (uint64_t)number, x, &second, &carry);
+    cpu->busy = 0;
     TRACE("syscall %lld(%#llx, %#llx, %#llx, %#llx) -> %#llx%s\n", number, x[0], x[1], x[2], x[3], result,
           carry ? " (error)" : "");
     if (trace && number == 202 && x[1] >= 2) {
@@ -943,10 +1088,47 @@ static void usage(void) {
     exit(2);
 }
 
+// The mounted arm64e system cryptex (/Volumes/<train><build>.arm64eSystemCryptex): the one of this
+// macOS's own build if it is there, else any.
+static void find_cache(char *cache, size_t size) {
+    char build[32] = "";
+    size_t len = sizeof build;
+    sysctlbyname("kern.osversion", build, &len, NULL, 0);
+    snprintf(cache, size, "/Volumes/arm64eSystemCryptex/System/Library/dyld");   // reported if none
+    DIR *d = opendir("/Volumes");
+    if (!d) return;
+    bool exact = false;
+    for (struct dirent *e; !exact && (e = readdir(d));) {
+        const char *suffix = strstr(e->d_name, ".arm64eSystemCryptex");
+        if (!suffix || suffix[sizeof ".arm64eSystemCryptex" - 1]) continue;
+        exact = build[0] && strstr(e->d_name, build) != NULL;
+        snprintf(cache, size, "/Volumes/%s/System/Library/dyld", e->d_name);
+    }
+    closedir(d);
+}
+
+// Whether a Mach-O file (universal or not) has arm64 code.
+static bool has_arm64(const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return false;
+    union { struct fat_header fat; struct mach_header_64 mh; char bytes[4096]; } h;
+    ssize_t n = read(fd, &h, sizeof h);
+    close(fd);
+    if (n >= (ssize_t)sizeof h.mh && h.mh.magic == MH_MAGIC_64) return h.mh.cputype == CPU_TYPE_ARM64;
+    if (n < (ssize_t)sizeof h.fat || OSSwapBigToHostInt32(h.fat.magic) != FAT_MAGIC) return false;
+    uint32_t count = OSSwapBigToHostInt32(h.fat.nfat_arch);
+    const struct fat_arch *fa = (const struct fat_arch *)(&h.fat + 1);
+    for (uint32_t k = 0; k < count && (const char *)(fa + k + 1) <= h.bytes + n; ++k)
+        if ((cpu_type_t)OSSwapBigToHostInt32(fa[k].cputype) == CPU_TYPE_ARM64) return true;
+    return false;
+}
+
 int main(int argc, char **argv, char **envp) {
     char root[1024], cache[1024];
-    snprintf(root, sizeof root, "%s/arm64/root", getenv("HOME") ? getenv("HOME") : "");
-    snprintf(cache, sizeof cache, "%s", "/Volumes/CheerG25G83.arm64eSystemCryptex/System/Library/dyld");
+    // macOS's own dyld (Intel macOS ships it with an arm64e part) matches the system exactly.
+    if (has_arm64("/usr/lib/dyld")) root[0] = 0;
+    else snprintf(root, sizeof root, "%s/arm64/root", getenv("HOME") ? getenv("HOME") : "");
+    find_cache(cache, sizeof cache);
     int i = 1;
     for (; i < argc && argv[i][0] == '-'; ++i) {
         if (!strcmp(argv[i], "--trace")) trace = 1;
@@ -959,6 +1141,7 @@ int main(int argc, char **argv, char **envp) {
     if (!realpath(argv[i], exe)) die("can't find the program");
 
     pthread_key_create(&cpu_key, cpu_destroy);
+    signal(SIGINFO, on_siginfo);
     cpu = cpu_new();
     cpu->kport = mach_thread_self();
 
@@ -971,6 +1154,12 @@ int main(int argc, char **argv, char **envp) {
         snprintf(path, sizeof path, "%s/usr/lib/dyld", root);
         load_image(path, DYLD_BASE, &dyld);
         char env_cache[1100];
+        snprintf(env_cache, sizeof env_cache, "%s/dyld_shared_cache_arm64e", cache);
+        if (access(env_cache, R_OK) != 0) {
+            fprintf(stderr, "arm64run: no arm64 system libraries at %s: attach the arm64e system cryptex "
+                            "(hdiutil attach -readonly -nobrowse <image>) or name its dyld folder with --cache\n", cache);
+            exit(127);
+        }
         snprintf(env_cache, sizeof env_cache, "DYLD_SHARED_CACHE_DIR=%s", cache);
         char *extra[] = {"DYLD_SHARED_REGION=private", env_cache, NULL};
         sp = build_stack(prog.base, argc - i, argv + i, envp, extra, exe);

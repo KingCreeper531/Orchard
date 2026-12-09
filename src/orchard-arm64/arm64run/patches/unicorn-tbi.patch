@@ -1,0 +1,20 @@
+Top byte ignore for data addresses, done in the translated code.
+
+macOS on Apple silicon runs user programs with TCR_EL1.TBI0 set, and its libraries keep tags in
+the top byte of data pointers. In system mode QEMU leaves the tag in the address and drops it in
+the page-table walk; arm64run has no page tables (memory is mapped as the program touches it), so
+a tagged address was an unmapped one. Like QEMU's user-only mode, the tag is now dropped as the
+address is formed, when TCR_EL1 asks for it (arm64run sets TBI0 and TBID0).
+
+--- a/qemu/target/arm/translate-a64.c
++++ b/qemu/target/arm/translate-a64.c
+@@ -232,7 +232,8 @@
+      * the TLB, dropping the TBI during translation.  But for user-only
+      * mode we don't have that option, and must remove the top byte now.
+      */
+-    tcg_gen_mov_i64(tcg_ctx, clean, addr);
++    /* arm64run: no page tables to drop the tag in, so it goes here, as in user-only mode. */
++    gen_top_byte_ignore(s, clean, addr, s->tbid);
+     return clean;
+ }
+ 

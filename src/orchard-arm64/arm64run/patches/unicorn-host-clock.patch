@@ -1,0 +1,38 @@
+The counter register (CNTVCT_EL0) reads the host kernel's clock.
+
+macOS's arm64 libraries read mach_absolute_time() straight from the counter register (the
+commpage says they may) and hand the times to the kernel as deadlines: kevent timers, which
+libdispatch, run loops and networking use, and mach_wait_until. Unicorn's counter ran at 62.5 MHz
+from its own start, the Intel kernel counts nanoseconds since boot, so every deadline was long
+past and timers fired at once (a networking thread spun on them). On macOS the counter is now
+mach_absolute_time() itself, which is what the kernel compares with; mach_timebase_info comes
+from the kernel too (1/1 on Intel), so times also convert to nanoseconds rightly.
+
+--- a/qemu/target/arm/helper.c
++++ b/qemu/target/arm/helper.c
+@@ -8,6 +8,9 @@
+ 
+ #include "qemu/osdep.h"
+ #include "qemu/units.h"
++#ifdef __APPLE__
++#include <mach/mach_time.h>
++#endif
+ #include "cpu.h"
+ #include "internals.h"
+ #include "exec/helper-proto.h"
+@@ -2271,9 +2274,15 @@
+ 
+ static uint64_t gt_get_countervalue(CPUARMState *env)
+ {
++#ifdef __APPLE__
++    /* arm64run: the host kernel's clock (mach_absolute_time), which the program's times are
++     * compared with when it hands them to the kernel (timers, deadlines). */
++    return mach_absolute_time();
++#else
+     ARMCPU *cpu = env_archcpu(env);
+ 
+     return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / gt_cntfrq_period_ns(cpu);
++#endif
+ }
+ 
+ static void gt_recalc_timer(ARMCPU *cpu, int timeridx)

@@ -34,4 +34,7 @@ done
 for t in tests/*.c(N); do
     clang -arch arm64 -O1 "$t" -o "out/${${t:t}%.c}"
 done
+for t in tests/*.m(N); do
+    clang -arch arm64 -O1 -fobjc-arc "$t" -framework AppKit -o "out/${${t:t}%.m}"
+done
 echo built

@@ -7,6 +7,8 @@ Orchard runs macOS in the background on your PC and shows each Mac app in its ow
 
 Orchard is still being worked on. Most things work, some don't yet, and results depend on your PC and the app.
 
+[![Watch the Orchard trailer (0:56)](docs/media/orchard-trailer-poster.jpg)](docs/media/orchard-trailer.mp4)
+
 ![The Orchard library: Safari, App Store and the System Apps folder, with Xcode and iOS Simulator in the sidebar](docs/media/orchard-library.png)
 
 ## What it does

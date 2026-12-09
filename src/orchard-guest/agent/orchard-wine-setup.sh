@@ -241,6 +241,16 @@ ident() { /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $2" "$1" 2>/dev/nu
 P="$work/Windows Programs.app/Contents/Info.plist"; H="$work/Open on Windows.app/Contents/Info.plist"
 ident "$P" com.orchard.windows-programs; ident "$H" com.orchard.open-on-windows
 /usr/libexec/PlistBuddy -c "Add :OrchardWineVersion string '$VERSION'" "$P"
+# macOS asks once per protected folder (Downloads, Desktop, Documents ...) before a program there
+# can be read; the program starts as soon as the user allows it. These say why, in that prompt.
+usage() {   # key text
+    /usr/libexec/PlistBuddy -c "Set :$1 '$2'" "$P" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :$1 string '$2'" "$P"
+}
+usage NSDownloadsFolderUsageDescription "Windows programs you open from Downloads run from there, and can save files there."
+usage NSDesktopFolderUsageDescription "Windows programs you open from the Desktop run from there, and can save files there."
+usage NSDocumentsFolderUsageDescription "Windows programs you open from Documents run from there, and can save files there."
+usage NSRemovableVolumesUsageDescription "Windows programs you open from a removable disk run from there."
+usage NSNetworkVolumesUsageDescription "Windows programs you open from a network disk run from there."
 types "$P" Owner
 types "$H" Alternate
 codesign --force --deep --sign - "$work/Windows Programs.app" >/dev/null 2>&1 || fail "Couldn't sign Windows Programs.app"

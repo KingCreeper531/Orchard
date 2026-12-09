@@ -986,7 +986,8 @@ void WindowStreamer::watch_loop() {
                 } else if (line == "A 0") {
                     setup_detection_known_.store(true);
                     if (setup_active_.exchange(false) && !last_list.empty()) apply_window_list(last_list);
-                } else if (line.rfind("W", 0) == 0) {
+                } else if (line == "W" || line.rfind("W ", 0) == 0) {
+                    // Exactly the W tag: extension tags may start with W too (WINX, windows_handoff).
                     last_list = line.size() > 2 ? line.substr(2) : std::string();
                     if (!setup_active_ || setup_unhandled_) apply_window_list(last_list);
                 } else if (line == "K") {

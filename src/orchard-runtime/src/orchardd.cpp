@@ -650,6 +650,17 @@ int main() {
     orchard::services::SharedFolderManager shared_folders;
     orchard::runtime::AppRegistry apps(orchard_root + "\\runtime\\config\\apps.json");
     apps.load();
+    // Orchard's own helper apps in macOS (com.orchard.*: "Windows Programs", "Open on Windows") aren't
+    // library apps. Ones an earlier build added are taken off the library and the Start menu here,
+    // and stay in macOS; the app sync below skips them.
+    for (const auto& a : apps.list()) {
+        if (a.id.rfind("com.orchard.", 0) != 0) continue;
+        orchard::runtime::remove_app_shortcuts(a.name, a.id);
+        std::error_code hec;
+        std::filesystem::remove(orchard_root + "\\runtime\\apps\\icons\\" + a.id + ".ico", hec);
+        std::filesystem::remove(orchard_root + "\\runtime\\apps\\icons\\" + a.id + ".png", hec);
+        apps.remove_app(a.id);
+    }
     // Storage on a drive that is gone (#148): keep running; the Manager offers a reset.
     if (const auto storage = orchard::runtime::check_runtime_storage(orchard_root); !storage.ok)
         std::cerr << "[orchardd] " << storage.message << "\n";
@@ -1170,7 +1181,7 @@ int main() {
                 size_t bar = l.find('|', 4);
                 if (bar == std::string::npos) continue;
                 std::string id = l.substr(4, bar - 4), path = l.substr(bar + 1);
-                if (id.empty() || hidden.count(id)) continue;
+                if (id.empty() || hidden.count(id) || id.rfind("com.orchard.", 0) == 0) continue;   // Orchard's own helpers
                 orchard::runtime::AppBundleInfo known;
                 bool have;
                 { std::lock_guard<std::mutex> lk(apps_mu); have = apps.find(id, known); }
